@@ -156,6 +156,18 @@ def early_config_prune(  # noqa: C901
             named_args["N"],
         )
 
+        if (
+            torch.version.hip
+            and driver.active.get_current_target().arch == "gfx950"
+            and dtype == torch.bfloat16
+            and named_args["a_ptr"].dtype == torch.bfloat16
+            and N % BLOCK_N != 0
+            and (BLOCK_M, BLOCK_N, BLOCK_K) == (128, 256, 256)
+            and config.num_warps == 8
+            and num_stages == 1
+        ):
+            continue
+
         # 1. make sure we have enough smem
         max_shared_memory = driver.active.utils.get_device_properties(device)[
             "max_shared_mem"
