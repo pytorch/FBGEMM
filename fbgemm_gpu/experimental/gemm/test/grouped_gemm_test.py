@@ -223,6 +223,9 @@ class TestGroupedGEMM(unittest.TestCase):
             )
 
     @example(
+        G=16, M=16384, N=451, K=256, warp_specialization=False, fuse_scatter_add=False
+    )
+    @example(
         G=1, M=2048, N=256, K=256, warp_specialization=False, fuse_scatter_add=True
     )
     @example(
