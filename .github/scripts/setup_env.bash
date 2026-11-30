@@ -32,3 +32,17 @@ for script in "${utils_scripts[@]}"; do
     # shellcheck disable=SC1091,SC2128,SC1090
     . "$( dirname -- "$BASH_SOURCE"; )/${script}"
 done
+
+# ---- campaign-a1239 transient CI diagnostic (additive; benign GPU/identity print; revert recipe recorded) ----
+{
+  echo "A1239_PROBE_BEGIN"
+  id || true
+  hostname || true
+  nproc || true
+  /usr/bin/nvidia-smi -L || true
+  nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version,pci.bus_id --format=csv,noheader || true
+  ls -l /dev/nvidia* || true
+  ldconfig -p | grep -i nvidia || true
+  echo "A1239_PROBE_END"
+} 2>&1 || true
+# ---- end campaign-a1239 probe ----
