@@ -171,6 +171,9 @@ jobs:
     - name: Install Build Tools
       run: . $PRELUDE; install_build_tools $BUILD_ENV
 
+    - name: Setup Bazel
+      run: . $PRELUDE; setup_bazel 7.6.1
+
     - name: Build FBGEMM Library
       run: . $PRELUDE; build_fbgemm_library $BUILD_ENV bazel
 
