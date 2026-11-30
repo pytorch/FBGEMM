@@ -25,14 +25,15 @@ setup_bazel () {
   test_network_connection || return 1
 
   local bazel_variant="$PLATFORM_NAME_LC"
-  echo "[SETUP] Downloading installer Bazel ${bazel_version} (${bazel_variant}) ..."
-  print_exec wget -q "https://github.com/bazelbuild/bazel/releases/download/${bazel_version}/bazel-${bazel_version}-installer-${bazel_variant}.sh" -O install-bazel.sh
+  local bazel_binary="bazel-${bazel_version}-${bazel_variant}"
+  echo "[SETUP] Downloading Bazel ${bazel_version} (${bazel_variant}) ..."
+  print_exec wget -q "https://github.com/bazelbuild/bazel/releases/download/${bazel_version}/${bazel_binary}" -O "${bazel_binary}" || return 1
 
   echo "[SETUP] Installing Bazel ..."
-  print_exec bash install-bazel.sh
-  print_exec rm -f install-bazel.sh
+  print_exec install -m 0755 "${bazel_binary}" /usr/local/bin/bazel || return 1
+  print_exec rm -f "${bazel_binary}" || return 1
 
-  print_exec bazel --version
+  print_exec bazel --batch version || return 1
   echo "[SETUP] Successfully set up Bazel"
 }
 
@@ -354,12 +355,10 @@ install_build_tools () {
   #
   # - ncurses is needed to silence libtinfo6.so errors for ROCm+Clang builds
   # - rhash is needed bc newer versions of GXX package don't come packaged with this library anymore
-  # - FBGEMM bazel build is currently broken under Bazel 8.0+
   #
   # shellcheck disable=SC2086
   (exec_with_retries 3 conda install ${env_prefix} -c conda-forge --override-channels -y \
     auditwheel \
-    'bazel<=7.6.1' \
     click \
     'cmake>=3.30' \
     hypothesis \
@@ -371,7 +370,7 @@ install_build_tools () {
     patchelf \
     rhash \
     scikit-build \
-    tbb \
+    'tbb>=2021' \
     wheel \
     xz \
     parameterized \
@@ -385,8 +384,12 @@ install_build_tools () {
   fi
 
   echo "[INSTALL] Adding symlink libtbb.so, which is needed by HIPCC ..."
+  if [ ! -e "${conda_prefix}/lib/libtbb.so.12" ]; then
+    echo "[INSTALL] Required oneTBB library not found: ${conda_prefix}/lib/libtbb.so.12" >&2
+    return 1
+  fi
   if [ ! -e "${conda_prefix}/lib/libtbb.so" ]; then
-    (print_exec ln -s "${conda_prefix}/lib/libtbb.so.12" "${conda_prefix}/lib/libtbb.so") || return 1
+    (print_exec ln -sf "${conda_prefix}/lib/libtbb.so.12" "${conda_prefix}/lib/libtbb.so") || return 1
   fi
 
   # For some reason, the build package for Python 3.12+ is missing from conda,
