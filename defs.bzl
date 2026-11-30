@@ -421,7 +421,7 @@ def get_fbgemm_inline_avx512_srcs(msvc = False, buck = False):
         })
     return asm_srcs if not msvc else intrinsics_srcs
 
-def get_fbgemm_inline_sve_srcs(msvc = False, buck = False):
+def get_fbgemm_inline_sve_srcs(buck = False):
     srcs = [
         "src/FbgemmFP16UKernelsSve128.cc",
         "src/UtilsSve.cc",
