@@ -186,9 +186,10 @@ Functions</h2></td></tr>
 <tr class="memitem:afb00b526459a0db53a2c6ffe0276dd3e" id="r_afb00b526459a0db53a2c6ffe0276dd3e"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#afb00b526459a0db53a2c6ffe0276dd3e">Bfloat16ToFloat_simd</a> (const bfloat16 *src, float *dst, size_t size)</td></tr>
 <tr class="memitem:af44c584c974f95f4866806cee3798742" id="r_af44c584c974f95f4866806cee3798742"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#af44c584c974f95f4866806cee3798742">FloatToFloat16_ref</a> (const float *src, float16 *dst, size_t size, bool do_clip=false)</td></tr>
 <tr class="memitem:afc22ec6e38a38c7f41484f844dbfbeac" id="r_afc22ec6e38a38c7f41484f844dbfbeac"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#afc22ec6e38a38c7f41484f844dbfbeac">Float16ToFloat_ref</a> (const float16 *src, float *dst, size_t size)</td></tr>
-<tr class="memitem:a53a50b113345c09b89b45834f31d52df" id="r_a53a50b113345c09b89b45834f31d52df"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#a53a50b113345c09b89b45834f31d52df">FloatToFloat16_simd</a> (const float *src, float16 *dst, size_t size, bool do_clip=false)</td></tr>
+<tr class="memitem:a1203d9a5db1f4947d7c29655443bea51" id="r_a1203d9a5db1f4947d7c29655443bea51"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#a1203d9a5db1f4947d7c29655443bea51">FloatToFloat16_simd</a> (const float *src, float16 *dst, size_t size)</td></tr>
+<tr class="memitem:a6e9a4fce502753afafa15589fa94cc3e" id="r_a6e9a4fce502753afafa15589fa94cc3e"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#a6e9a4fce502753afafa15589fa94cc3e">FloatToFloat16_simd</a> (const float *src, float16 *dst, size_t size, bool do_clip)</td></tr>
 <tr class="memitem:af066434e23720ecd4ddcc51d7a616aef" id="r_af066434e23720ecd4ddcc51d7a616aef"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#af066434e23720ecd4ddcc51d7a616aef">Float16ToFloat_simd</a> (const float16 *src, float *dst, size_t size)</td></tr>
-<tr class="memitem:a36e2ef6fea3636a1cc807f8639942c6c" id="r_a36e2ef6fea3636a1cc807f8639942c6c"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#a36e2ef6fea3636a1cc807f8639942c6c">FloatToFloat16_neon</a> (const float *src, float16 *dst, size_t size, bool do_clip=false)</td></tr>
+<tr class="memitem:a43fe0b0d4ee491d84875b14cad0a490b" id="r_a43fe0b0d4ee491d84875b14cad0a490b"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#a43fe0b0d4ee491d84875b14cad0a490b">FloatToFloat16_avx2</a> (const float *src, float16 *dst, size_t size, bool do_clip)</td></tr>
 <tr class="memitem:adae031345bd684632080628aeca81a15" id="r_adae031345bd684632080628aeca81a15"><td class="memTemplParams" colspan="2">template&lt;typename InType, typename IndexType, typename OffsetType = std::int32_t, typename OutType = float, bool THREAD_LOCAL = false&gt; </td></tr>
 <tr class="memitem:adae031345bd684632080628aeca81a15 template"><td class="memItemLeft">EmbeddingSpMDMKernel&lt; InType, IndexType, OffsetType, OutType &gt;&#160;</td><td class="memItemRight"><a class="el" href="#adae031345bd684632080628aeca81a15">GenerateEmbeddingSpMDM</a> (const std::int64_t block_size, bool has_weight, bool normalize_by_lengths, int prefetch=16, bool is_weight_positional=false, bool use_offsets=true)</td></tr>
 <tr class="memitem:a9589fe12d42dbc5a58afb21139ea9cd9" id="r_a9589fe12d42dbc5a58afb21139ea9cd9"><td class="memTemplParams" colspan="2">template&lt;typename InType, typename IndexType, typename OffsetType = std::int32_t, typename OutType = float, bool THREAD_LOCAL = false&gt; </td></tr>
@@ -348,6 +349,9 @@ Variables</h2></td></tr>
 
 <div class="memitem">
 <div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
       <table class="memname">
         <tr>
           <td class="memname">void Bfloat16ToFloat_simd </td>
@@ -365,6 +369,11 @@ Variables</h2></td></tr>
           <td class="paramtype">size_t</td>          <td class="paramname"><span class="paramname"><em>size</em></span>&#160;)</td>
         </tr>
       </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span></span>  </td>
+  </tr>
+</table>
 </div><div class="memdoc">
 <p>@ Transform all entries in a matrix from bfloat16 to fp32: simd implementation. </p>
 
@@ -1272,6 +1281,9 @@ template&lt;typename packingAMatrix, typename packingBMatrix, typename cT, typen
 
 <div class="memitem">
 <div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
       <table class="memname">
         <tr>
           <td class="memname">void Float16ToFloat_simd </td>
@@ -1289,6 +1301,11 @@ template&lt;typename packingAMatrix, typename packingBMatrix, typename cT, typen
           <td class="paramtype">size_t</td>          <td class="paramname"><span class="paramname"><em>size</em></span>&#160;)</td>
         </tr>
       </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span></span>  </td>
+  </tr>
+</table>
 </div><div class="memdoc">
 <p>@ Transform all entries in a matrix from float16 to fp32: simd implementation. </p>
 
@@ -1439,6 +1456,9 @@ template&lt;typename InputType&gt; </div>
 
 <div class="memitem">
 <div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
       <table class="memname">
         <tr>
           <td class="memname">void FloatToBfloat16_simd </td>
@@ -1456,19 +1476,27 @@ template&lt;typename InputType&gt; </div>
           <td class="paramtype">size_t</td>          <td class="paramname"><span class="paramname"><em>size</em></span>&#160;)</td>
         </tr>
       </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span></span>  </td>
+  </tr>
+</table>
 </div><div class="memdoc">
 <p>@ Transform all entries in a matrix from fp32 to bfloat16: simd implementation. </p>
 
 </div>
 </div>
-<a id="a36e2ef6fea3636a1cc807f8639942c6c" name="a36e2ef6fea3636a1cc807f8639942c6c"></a>
-<h2 class="memtitle"><span class="permalink"><a href="#a36e2ef6fea3636a1cc807f8639942c6c">&#9670;&#160;</a></span>FloatToFloat16_neon()</h2>
+<a id="a43fe0b0d4ee491d84875b14cad0a490b" name="a43fe0b0d4ee491d84875b14cad0a490b"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a43fe0b0d4ee491d84875b14cad0a490b">&#9670;&#160;</a></span>FloatToFloat16_avx2()</h2>
 
 <div class="memitem">
 <div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
       <table class="memname">
         <tr>
-          <td class="memname">void FloatToFloat16_neon </td>
+          <td class="memname">void FloatToFloat16_avx2 </td>
           <td>(</td>
           <td class="paramtype">const float *</td>          <td class="paramname"><span class="paramname"><em>src</em></span>, </td>
         </tr>
@@ -1485,12 +1513,17 @@ template&lt;typename InputType&gt; </div>
         <tr>
           <td class="paramkey"></td>
           <td></td>
-          <td class="paramtype">bool</td>          <td class="paramname"><span class="paramname"><em>do_clip</em></span><span class="paramdefsep"> = </span><span class="paramdefval">false</span>&#160;)</td>
+          <td class="paramtype">bool</td>          <td class="paramname"><span class="paramname"><em>do_clip</em></span>&#160;)</td>
         </tr>
       </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span></span>  </td>
+  </tr>
+</table>
 </div><div class="memdoc">
 
-<p>NEON implementation to convert fp32 numbers to fp16 numbers. </p>
+<p>Same as FloatToFloat16_simd, kept for existing callers. </p>
 <dl class="params"><dt>Parameters</dt><dd>
   <table class="params">
     <tr><td class="paramname">do_clip</td><td>if true we saturate to fp16 min and max instead of generating infinities. </td></tr>
@@ -1538,11 +1571,49 @@ template&lt;typename InputType&gt; </div>
 
 </div>
 </div>
-<a id="a53a50b113345c09b89b45834f31d52df" name="a53a50b113345c09b89b45834f31d52df"></a>
-<h2 class="memtitle"><span class="permalink"><a href="#a53a50b113345c09b89b45834f31d52df">&#9670;&#160;</a></span>FloatToFloat16_simd()</h2>
+<a id="a1203d9a5db1f4947d7c29655443bea51" name="a1203d9a5db1f4947d7c29655443bea51"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a1203d9a5db1f4947d7c29655443bea51">&#9670;&#160;</a></span>FloatToFloat16_simd() <span class="overload">[1/2]</span></h2>
 
 <div class="memitem">
 <div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">void FloatToFloat16_simd </td>
+          <td>(</td>
+          <td class="paramtype">const float *</td>          <td class="paramname"><span class="paramname"><em>src</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">float16 *</td>          <td class="paramname"><span class="paramname"><em>dst</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">size_t</td>          <td class="paramname"><span class="paramname"><em>size</em></span>&#160;)</td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>@ Transform all entries in a matrix from fp32 to float16: simd implementation. </p>
+
+</div>
+</div>
+<a id="a6e9a4fce502753afafa15589fa94cc3e" name="a6e9a4fce502753afafa15589fa94cc3e"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a6e9a4fce502753afafa15589fa94cc3e">&#9670;&#160;</a></span>FloatToFloat16_simd() <span class="overload">[2/2]</span></h2>
+
+<div class="memitem">
+<div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
       <table class="memname">
         <tr>
           <td class="memname">void FloatToFloat16_simd </td>
@@ -1562,9 +1633,14 @@ template&lt;typename InputType&gt; </div>
         <tr>
           <td class="paramkey"></td>
           <td></td>
-          <td class="paramtype">bool</td>          <td class="paramname"><span class="paramname"><em>do_clip</em></span><span class="paramdefsep"> = </span><span class="paramdefval">false</span>&#160;)</td>
+          <td class="paramtype">bool</td>          <td class="paramname"><span class="paramname"><em>do_clip</em></span>&#160;)</td>
         </tr>
       </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span></span>  </td>
+  </tr>
+</table>
 </div><div class="memdoc">
 <p>@ Transform all entries in a matrix from fp32 to float16: simd implementation.</p>
 <dl class="params"><dt>Parameters</dt><dd>
