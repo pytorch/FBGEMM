@@ -115,7 +115,7 @@ Tensor split_embedding_nobag_codegen_forward_cpu(
   Tensor output = at::empty({num_indices, D}, options);
 
   // Dispatch based on indices, offsets, and output types
-  FBGEMM_DISPATCH_FLOAT_AND_HALF(
+  FBGEMM_DISPATCH_FLOATING_TYPES(
       output.scalar_type(), "split_embedding_nobag_cpu_forward_1", [&]() {
         using output_t = scalar_t;
 

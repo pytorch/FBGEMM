@@ -100,6 +100,31 @@ class LookupModule(torch.nn.Module):
         )
 
 
+class CpuNobagOutputTest(unittest.TestCase):
+    def test_cpu_nobag_bf16_output(self) -> None:
+        indices = torch.tensor([2, 0, 2], dtype=torch.int64)
+        offsets = torch.tensor([0, 0, 2, 3], dtype=torch.int64)
+        for dtype in [torch.float32, torch.float16]:
+            with self.subTest(weights_dtype=dtype):
+                weights = torch.tensor(
+                    [[1.003, -2.007, 0.125], [3.25, 4.5, -0.25], [5.01, -6.02, 7.03]],
+                    dtype=dtype,
+                )
+                output = torch.ops.fbgemm.split_embedding_nobag_codegen_forward_cpu(
+                    weights.flatten(),
+                    torch.tensor([0], dtype=torch.int64),
+                    weights.shape[1],
+                    torch.tensor([0, weights.shape[0]], dtype=torch.int64),
+                    indices,
+                    offsets,
+                    SparseType.BF16.as_int(),
+                )
+                self.assertEqual(output.dtype, torch.bfloat16)
+                torch.testing.assert_close(
+                    output, weights[indices].to(torch.bfloat16), rtol=0, atol=0
+                )
+
+
 class GpuCompatibleCpuTest(unittest.TestCase):
     def test_mixed_tables(self) -> None:
         indices = torch.tensor([0, 1, 0, 1], dtype=torch.int64)
