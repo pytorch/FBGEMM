@@ -132,6 +132,11 @@ struct SelectingKernels final : PlatformSpecificKernels {
     initializePlatformDispatch();
     platformKernels().Float32ToFloat16Clipping(src, dst, size);
   }
+
+  size_t CountTrue(const bool* mask, size_t size) const noexcept override {
+    initializePlatformDispatch();
+    return platformKernels().CountTrue(mask, size);
+  }
 };
 
 constinit SelectingKernels defaultKernels;
