@@ -607,6 +607,16 @@ def int_nbit_split_embedding_codegen_lookup_function_meta(
     return output
 
 
+def permute_sequence_embeddings_abstract(
+    permute: Tensor, lengths: Tensor, embeddings: Tensor
+) -> tuple[Tensor, Tensor]:
+    # The native compatibility entry point delegates to this same operator.
+    permuted_lengths, permuted_embeddings, _ = permute_2D_sparse_data_meta(
+        permute, lengths, embeddings
+    )
+    return permuted_lengths, permuted_embeddings
+
+
 def block_bucketize_sparse_features_meta(
     lengths: torch.Tensor,
     indices: torch.Tensor,
@@ -1654,6 +1664,10 @@ def _setup() -> None:
         impl_abstract(
             "fbgemm::int_nbit_split_embedding_codegen_lookup_function_epo_gpu_compatible_cpu",
             int_nbit_split_embedding_codegen_lookup_function_meta,
+        )
+        impl_abstract(
+            "fbgemm::permute_sequence_embeddings",
+            permute_sequence_embeddings_abstract,
         )
         impl_abstract(
             "fbgemm::block_bucketize_sparse_features",

@@ -22,10 +22,10 @@ from .common import extend_test_class, open_source, permute_indices_ref_
 
 if open_source:
     # pyre-ignore[21]
-    from test_utils import gpu_available, on_oss_clang
+    from test_utils import gpu_available, gpu_unavailable, on_oss_clang
 else:
     import fbgemm_gpu.sparse_ops  # noqa: F401, E402
-    from fbgemm_gpu.test.test_utils import gpu_available, on_oss_clang
+    from fbgemm_gpu.test.test_utils import gpu_available, gpu_unavailable, on_oss_clang
 
 
 class PermuteEmbeddingsTest(unittest.TestCase):
@@ -129,6 +129,16 @@ class PermuteEmbeddingsTest(unittest.TestCase):
         permute_fn: Callable[..., tuple[torch.Tensor, ...]],
     ) -> None:
         self._run_permute_embeddings(B, T, L, long_index, permute_fn)
+
+    @unittest.skipIf(*on_oss_clang)
+    @unittest.skipIf(*gpu_unavailable)
+    @given(permute_fn=st.just(torch.ops.fbgemm.permute_sequence_embeddings))
+    @settings(max_examples=1, deadline=None)
+    def test_permute_embeddings_seq_gpu(
+        self, permute_fn: Callable[..., tuple[torch.Tensor, ...]]
+    ) -> None:
+        for long_index in (False, True):
+            self._run_permute_embeddings(2, 3, 4, long_index, permute_fn)
 
     @given(
         weights_dtype=st.sampled_from([torch.float, torch.double, torch.half]),
