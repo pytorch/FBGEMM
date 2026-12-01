@@ -29,6 +29,27 @@ else:
 
 
 class ReorderBatchedTest(unittest.TestCase):
+    @optests.dontGenerateOpCheckTests("Exercises FakeTensor error handling directly")
+    def test_reorder_batched_ad_lengths_fake_invalid_batch_sizes(self) -> None:
+        with torch._subclasses.fake_tensor.FakeTensorMode():
+            lengths = torch.empty(0, dtype=torch.int32)
+            for num_offsets in (0, 1):
+                with self.subTest(num_offsets=num_offsets), self.assertRaisesRegex(
+                    RuntimeError, "broadcast_lengths requires at least one batch"
+                ):
+                    torch.ops.fbgemm.reorder_batched_ad_lengths(
+                        lengths,
+                        torch.empty(num_offsets, dtype=torch.int32),
+                        0,
+                        True,
+                    )
+            with self.assertRaisesRegex(
+                RuntimeError, "max_batch_size requires positive num_ads_in_batch"
+            ):
+                torch.ops.fbgemm.reorder_batched_ad_lengths(
+                    lengths, torch.empty(1, dtype=torch.int32), 0, False, 1
+                )
+
     @unittest.skipIf(*gpu_unavailable)
     @given(
         B=st.integers(min_value=1, max_value=20),
