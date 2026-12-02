@@ -2508,6 +2508,11 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         )
         self.eviction_free_mem_floor_bytes: int = 0
         self.eviction_ttl_sweep_interval_s: float | None = None
+        # Bulk init writes every row up front, so the per-shard random-init row
+        # pools (num_shards x 32K x max_D) would never be read.
+        self._ssd_disable_random_init: bool = (
+            self._embedding_cache_mode or self.bulk_init_chunk_size > 0
+        )
         stats_dump_options = (
             {"stats_dump_period_sec": ssd_rocksdb_stats_dump_period_sec}
             if ssd_rocksdb_stats_dump_period_sec is not None
@@ -2569,7 +2574,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                     else None
                 ),
                 flushing_block_size,
-                self._embedding_cache_mode,  # disable_random_init
+                self._ssd_disable_random_init,  # disable_random_init
                 **stats_dump_options,
             )
             if self.bulk_init_chunk_size > 0:
