@@ -13,7 +13,7 @@
 SSD/KVZCH-specific type definitions for TBE.
 
 Contains EvictionPolicy, EnrichmentType, RowStoragePolicy, EnrichmentPolicy,
-KVZCHParams, KVZCHTBEConfig, and BackendType.
+KVZCHParams, KVZCHTBEConfig, KVFound, and BackendType.
 """
 
 import enum
@@ -293,12 +293,13 @@ class RowStoragePolicy(NamedTuple):
     a row, dim being the table dimension, and need FP16 weights."""
 
     # Rowwise bit rate the table is published at (0 = off). When set, the rows
-    # of enrichment writes and of the trainer's row writes
-    # (set_embedding_cache_rows_async, enriched tables only) are stored as the
-    # values serving decodes from that publish, and rows restored from a
-    # checkpoint are rewritten as them (serving_qdq_existing_rows). set and
-    # set_cuda writes (e.g. ssd_db.set, direct_write_embedding, a flush's
-    # write-back) store their rows as given, unless packed_storage.
+    # of enrichment writes, of the trainer's row writes
+    # (set_embedding_cache_rows_async, enriched tables only) and of
+    # set_rows_with_feature_score are stored as the values serving decodes from
+    # that publish, and rows restored from a checkpoint are rewritten as them
+    # (serving_qdq_existing_rows). set and set_cuda writes (e.g. ssd_db.set,
+    # direct_write_embedding, a flush's write-back) store their rows as given,
+    # unless packed_storage.
     serving_qdq_bit_rate: int = 0
     # 0: the publish is rowwise (fp16 scale and bias per row). Otherwise the
     # publish is group-wise INT4 with one float8_e4m3fn scale per this many dims
@@ -672,6 +673,21 @@ class KVZCHTBEConfig(NamedTuple):
         # from row_storage_policy on out while at their defaults keeps both
         # unchanged for configs that do not set them.
         return _repr_without_defaults_from(self, "row_storage_policy")
+
+
+class KVFound(enum.IntEnum):
+    """The values of the found mask of a DRAM KV read (get_with_found_mask,
+    get_int8_payloads)."""
+
+    ABSENT = 0
+    FOUND = 1
+    # Present, but only in the exclusive HBM tier (C++ kFoundOnlyInHbm). Only
+    # get_with_found_mask reports it: get_int8_payloads reports ABSENT.
+    ONLY_IN_HBM = 2
+    # A packed row kept as fp16 for want of a serving fixed point, whose
+    # stored bytes get_int8_payloads reads as zeros (C++ kFoundFp16Fallback).
+    # Only get_int8_payloads reports it: get_with_found_mask reports FOUND.
+    FP16_FALLBACK = 3
 
 
 class BackendType(enum.IntEnum):

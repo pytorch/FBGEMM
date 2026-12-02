@@ -121,6 +121,18 @@ class DramKVEmbeddingCacheWrapper : public torch::jit::CustomClassHolder {
     impl_->get_cuda_with_found_mask(indices, weights, count, found_mask);
   }
 
+  /// get_cuda_with_found_mask on CPU tensors, on the caller's thread. With
+  /// scores, adds them to the rows found, as add_feature_scores_existing_only
+  /// does, in the same pass.
+  void get_with_found_mask(
+      at::Tensor indices,
+      at::Tensor weights,
+      at::Tensor count,
+      at::Tensor found_mask,
+      std::optional<at::Tensor> scores = std::nullopt) {
+    impl_->get_with_found_mask(indices, weights, count, found_mask, scores);
+  }
+
   void set(at::Tensor indices, at::Tensor weights, at::Tensor count) {
     impl_->set(indices, weights, count);
   }
@@ -418,15 +430,72 @@ class DramKVEmbeddingCacheWrapper : public torch::jit::CustomClassHolder {
         std::move(indices_cpu), std::move(rows_cpu), std::move(count_cpu));
   }
 
+  /// found_mask gets DramKVEmbeddingCache::kFoundFp16Fallback (3,
+  /// KVFound.FP16_FALLBACK in Python) for the packed rows kept as fp16, which
+  /// read as zeros. With scores, adds them to the rows present, the fp16 ones
+  /// included, as add_feature_scores_existing_only does, in the same pass.
   void get_int8_payloads(
       const at::Tensor& indices,
       const at::Tensor& rows,
-      const at::Tensor& count) {
-    half_impl().get_int8_payloads(indices, rows, count);
+      const at::Tensor& count,
+      const std::optional<at::Tensor>& found_mask = std::nullopt,
+      const std::optional<at::Tensor>& scores = std::nullopt) {
+    half_impl().get_int8_payloads(indices, rows, count, found_mask, scores);
   }
 
   std::vector<int64_t> get_int8_write_counts() {
     return half_impl().get_int8_write_counts();
+  }
+
+  void check_feature_score_writes() {
+    impl_->check_feature_score_writes();
+  }
+
+  /// EmbeddingKVDB::set_rows_with_feature_score, which round-trips the rows it
+  /// writes in place in `weights` through the table's serving QDQ. Returns the
+  /// counts keyed inserted, overwritten, skipped_existing, skipped_zero and
+  /// rescored.
+  c10::Dict<std::string, int64_t> set_rows_with_feature_score(
+      at::Tensor indices,
+      at::Tensor weights,
+      at::Tensor count,
+      at::Tensor init_scores,
+      bool overwrite,
+      bool replace_scores,
+      bool trainer_rows) {
+    return impl_
+        ->set_rows_with_feature_score(
+            indices,
+            weights,
+            count,
+            init_scores,
+            overwrite,
+            replace_scores,
+            trainer_rows)
+        .to_dict();
+  }
+
+  int64_t add_feature_scores_existing_only(
+      at::Tensor indices,
+      at::Tensor count,
+      at::Tensor scores) {
+    return impl_->add_feature_scores_existing_only(indices, count, scores);
+  }
+
+  void set_external_feature_score_decay(bool enabled) {
+    impl_->set_external_feature_score_decay(enabled);
+  }
+
+  void decay_feature_scores(double factor) {
+    impl_->decay_feature_scores(factor);
+  }
+
+  void apply_queued_feature_score_decay() {
+    impl_->apply_queued_feature_score_decay();
+  }
+
+  double pending_feature_score_decay() {
+    return impl_->pending_feature_score_decay();
   }
 
  private:

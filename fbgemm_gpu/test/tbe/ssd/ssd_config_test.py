@@ -34,6 +34,7 @@ class SsdConfigImportTest(unittest.TestCase):
             EnrichmentResponseFormat,
             EnrichmentType,
             EvictionPolicy,
+            KVFound,
             KVZCHParams,
             KVZCHTBEConfig,
             RowStoragePolicy,
@@ -44,6 +45,7 @@ class SsdConfigImportTest(unittest.TestCase):
         self.assertIsNotNone(EnrichmentResponseFormat)
         self.assertIsNotNone(EnrichmentType)
         self.assertIsNotNone(EvictionPolicy)
+        self.assertIsNotNone(KVFound)
         self.assertIsNotNone(KVZCHParams)
         self.assertIsNotNone(KVZCHTBEConfig)
         self.assertIsNotNone(RowStoragePolicy)
@@ -52,6 +54,17 @@ class SsdConfigImportTest(unittest.TestCase):
         from fbgemm_gpu.tbe.ssd import EnrichmentType
 
         self.assertEqual(EnrichmentType.ONEFLOW_OPENTAB_ID_LIST.value, 6)
+
+    def test_found_mask_codes(self) -> None:
+        from fbgemm_gpu.tbe.ssd import KVFound
+
+        # As DramKVEmbeddingCache::kFoundOnlyInHbm and kFoundFp16Fallback define
+        # them, which this target does not load; kv_backend_test reads
+        # FP16_FALLBACK from a native read.
+        self.assertEqual(
+            [(code.name, code.value) for code in KVFound],
+            [("ABSENT", 0), ("FOUND", 1), ("ONLY_IN_HBM", 2), ("FP16_FALLBACK", 3)],
+        )
 
 
 class EvictionPolicyValidateTest(unittest.TestCase):

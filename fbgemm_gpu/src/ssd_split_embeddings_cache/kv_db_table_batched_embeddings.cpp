@@ -275,13 +275,10 @@ void EmbeddingKVDB::get_cuda(
   rec->record.end();
 }
 
-void EmbeddingKVDB::get_cuda_with_found_mask(
+void EmbeddingKVDB::check_found_mask_read(
     const at::Tensor& indices,
     const at::Tensor& weights,
-    const at::Tensor& count,
     const at::Tensor& found_mask) {
-  auto rec = torch::autograd::profiler::record_function_enter_new(
-      "## EmbeddingKVDB::get_cuda_with_found_mask ##");
   check_tensor_type_consistency(indices, weights);
   TORCH_CHECK(
       supports_found_mask_reads(),
@@ -290,15 +287,43 @@ void EmbeddingKVDB::get_cuda_with_found_mask(
   TORCH_CHECK(
       l2_cache_ == nullptr,
       "Found-mask reads do not support the generic L2 cache");
-  TORCH_CHECK(found_mask.device().is_cpu(), "Found mask must be on CPU");
+  checked_found_mask(found_mask, indices.numel());
+}
+
+uint8_t* EmbeddingKVDB::checked_found_mask(
+    const at::Tensor& found_mask,
+    int64_t n) {
   TORCH_CHECK(
-      found_mask.scalar_type() == at::ScalarType::Byte,
-      "Found mask must have dtype uint8");
-  TORCH_CHECK(found_mask.dim() == 1, "Found mask must be one-dimensional");
-  TORCH_CHECK(
-      found_mask.numel() >= indices.numel(),
-      "Found mask must have at least as many elements as indices");
-  TORCH_CHECK(found_mask.is_contiguous(), "Found mask must be contiguous");
+      found_mask.device().is_cpu() && found_mask.is_contiguous() &&
+          found_mask.scalar_type() == at::ScalarType::Byte &&
+          found_mask.dim() == 1 && found_mask.numel() >= n,
+      "Found mask must be a contiguous CPU uint8 1D tensor of at least ",
+      n,
+      " entries");
+  return found_mask.mutable_data_ptr<uint8_t>();
+}
+
+void EmbeddingKVDB::get_with_found_mask(
+    const at::Tensor& indices,
+    const at::Tensor& weights,
+    const at::Tensor& count,
+    const at::Tensor& found_mask,
+    const std::optional<at::Tensor>& scores) {
+  auto rec = torch::autograd::profiler::record_function_enter_new(
+      "## EmbeddingKVDB::get_with_found_mask ##");
+  check_found_mask_read(indices, weights, found_mask);
+  get_impl(indices, weights, count, found_mask, 0, scores);
+  rec->record.end();
+}
+
+void EmbeddingKVDB::get_cuda_with_found_mask(
+    const at::Tensor& indices,
+    const at::Tensor& weights,
+    const at::Tensor& count,
+    const at::Tensor& found_mask) {
+  auto rec = torch::autograd::profiler::record_function_enter_new(
+      "## EmbeddingKVDB::get_cuda_with_found_mask ##");
+  check_found_mask_read(indices, weights, found_mask);
   auto self = shared_from_this();
   std::function<void()>* functor = new std::function<void()>(
       [=]() { self->get_impl(indices, weights, count, found_mask, 0); });
@@ -596,7 +621,8 @@ void EmbeddingKVDB::get_impl(
     const at::Tensor& weights,
     const at::Tensor& count,
     const std::optional<at::Tensor>& found_mask,
-    int64_t sleep_ms) {
+    int64_t sleep_ms,
+    const std::optional<at::Tensor>& scores) {
   if (auto num_lookups = get_maybe_uvm_scalar(count); num_lookups <= 0) {
     XLOG_EVERY_MS(INFO, 60000)
         << "[TBE_ID" << unique_id_ << "]skip get_cuda since number lookups is "
@@ -679,7 +705,7 @@ void EmbeddingKVDB::get_impl(
   } else { // no l2 cache
     if (found_mask.has_value()) {
       get_kv_db_async_with_found_mask(
-          indices, weights, count, found_mask.value())
+          indices, weights, count, found_mask.value(), scores)
           .wait();
     } else {
       get_kv_db_async_with_guard(indices, weights, count, read_guard).wait();

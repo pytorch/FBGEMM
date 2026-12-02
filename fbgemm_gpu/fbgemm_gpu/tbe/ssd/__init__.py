@@ -15,6 +15,7 @@ from .ssd_config import (  # noqa: F401
     EnrichmentResponseFormat,
     EnrichmentType,
     EvictionPolicy,
+    KVFound,
     KVZCHParams,
     KVZCHTBEConfig,
     RowStoragePolicy,

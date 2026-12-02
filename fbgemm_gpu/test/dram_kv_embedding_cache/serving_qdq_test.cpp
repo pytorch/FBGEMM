@@ -12,8 +12,10 @@
 
 #include <ATen/ATen.h>
 #include <c10/util/Float8_e4m3fn.h>
+#include <c10/util/bit_cast.h>
 #include <fbgemm/QuantUtils.h>
 #include <folly/coro/BlockingWait.h>
+#include <folly/system/EnvUtil.h>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
@@ -517,6 +519,50 @@ void write_rows(
       cache.set_kv_db_async(ids, rows, at::tensor({ids.size(0)}, at::kLong)));
 }
 
+// set_rows_with_feature_score of rows not stored yet, each at score 1.
+kv_db::FeatureScoreWriteCounts write_with_scores(
+    DramKVEmbeddingCache<at::Half>& cache,
+    const at::Tensor& ids,
+    const at::Tensor& rows) {
+  const int64_t n = ids.size(0);
+  return cache.set_rows_with_feature_score(
+      ids,
+      rows,
+      at::tensor({n}, at::kLong),
+      at::ones({n}, at::kFloat),
+      /*overwrite=*/false,
+      /*replace_scores=*/false,
+      /*trainer_rows=*/false);
+}
+
+// The feature scores of keys, from their MetaHeaders.
+std::vector<float> feature_scores_of(
+    DramKVEmbeddingCache<at::Half>& cache,
+    const at::Tensor& keys) {
+  const auto meta = cache.get_kv_zch_eviction_metadata_impl(
+      keys, at::tensor({keys.size(0)}, at::kLong));
+  std::vector<float> scores;
+  scores.reserve(keys.size(0));
+  for (int64_t i = 0; i < keys.size(0); ++i) {
+    scores.push_back(
+        c10::bit_cast<float>(static_cast<uint32_t>(
+            (meta[i].item<int64_t>() >> 32) & 0x7FFFFFFF)));
+  }
+  return scores;
+}
+
+// The first kDim columns of each stored row are the grouped serving fixed point
+// of the original row.
+void expect_fixed_points(const at::Tensor& stored, const at::Tensor& original) {
+  for (int64_t r = 0; r < stored.size(0); ++r) {
+    EXPECT_TRUE(same_bits(
+        row_ptr(stored, r),
+        grouped_fixed_point_ref(row_ptr(original, r)).data(),
+        kDim))
+        << "row " << r;
+  }
+}
+
 at::Tensor read_rows(
     DramKVEmbeddingCache<at::Half>& cache,
     const at::Tensor& ids,
@@ -672,6 +718,104 @@ TEST(PackedStorageTest, UnquantizedRowsAreStoredAsTheirServingFixedPoints) {
   }
   EXPECT_EQ(cache->get_packed_write_counts(), std::make_pair(not_fixed, 0L));
   EXPECT_EQ(cache->serving_qdq_existing_rows(), 0);
+}
+
+TEST(PackedStorageTest, RowsWithFeatureScoresArePacked) {
+  auto cache = make_packed_cache();
+  const auto original = dex_like_rows(256, /*seed=*/18);
+  auto gen = at::make_generator<at::CPUGeneratorImpl>(19);
+  const auto tail = at::randn({256, kTail}, gen, at::kFloat).to(at::kHalf);
+  const auto ids = at::randperm(100000, gen, at::kLong).slice(0, 0, 256);
+
+  // Round-tripped in place, by the table's serving QDQ, as the side channel
+  // hands over a staging tensor.
+  auto rows = at::cat({original, tail}, 1);
+  const auto stats = write_with_scores(*cache, ids, rows);
+
+  EXPECT_EQ(stats, (kv_db::FeatureScoreWriteCounts{.inserted = 256}));
+  const auto stored = read_rows(*cache, ids, kPackedMaxD);
+  expect_fixed_points(stored, original);
+  EXPECT_TRUE(
+      same_bits(stored.narrow(1, kDim, kTail).contiguous(), tail.contiguous()));
+  // Every row was a fixed point by the time it was packed.
+  EXPECT_EQ(cache->get_packed_write_counts(), std::make_pair(0L, 0L));
+}
+
+TEST(PackedStorageTest, RowsWithFeatureScoresRoundTripOnlyTheRowsWritten) {
+  auto cache = make_packed_cache();
+  const auto original = dex_like_rows(64, /*seed=*/24);
+  auto gen = at::make_generator<at::CPUGeneratorImpl>(25);
+  auto rows = at::cat(
+      {original, at::randn({64, kTail}, gen, at::kFloat).to(at::kHalf)}, 1);
+  const auto ids = at::randperm(100000, gen, at::kLong).slice(0, 0, 64);
+  // The first half is stored already, so the write below keeps it.
+  write_with_scores(*cache, ids.slice(0, 0, 32), rows.slice(0, 0, 32).clone());
+  const auto staged = rows.clone();
+
+  EXPECT_EQ(
+      write_with_scores(*cache, ids, rows),
+      (kv_db::FeatureScoreWriteCounts{.inserted = 32, .skipped_existing = 32}));
+
+  // In the staging tensor, the rows kept are as they were, and the rows
+  // written are their serving fixed points.
+  EXPECT_TRUE(same_bits(rows.slice(0, 0, 32), staged.slice(0, 0, 32)));
+  expect_fixed_points(rows.slice(0, 32, 64), original.slice(0, 32, 64));
+  EXPECT_FALSE(same_bits(rows.slice(0, 32, 64), staged.slice(0, 32, 64)));
+  EXPECT_EQ(cache->get_packed_write_counts(), std::make_pair(0L, 0L));
+}
+
+TEST(PackedStorageTest, FeatureScoreOverwritesMoveRowsToAndFromTheFallback) {
+  auto cache = make_packed_cache();
+  const auto key = at::tensor({7}, at::kLong);
+  const auto packable = fixed_rows_with_tail(1, /*seed=*/66);
+  auto no_fixed_point = packable.clone();
+  no_fixed_point[0][5] = std::numeric_limits<float>::infinity();
+  const auto overwrite = [&](const at::Tensor& row) {
+    return cache->set_rows_with_feature_score(
+        key,
+        row.clone(),
+        at::tensor({1}, at::kLong),
+        at::ones({1}, at::kFloat),
+        /*overwrite=*/true,
+        /*replace_scores=*/false,
+        /*trainer_rows=*/false);
+  };
+
+  // A row with no serving fixed point is kept as fp16 outside its block, until
+  // a packable row overwrites it, and the reverse.
+  EXPECT_EQ(
+      overwrite(no_fixed_point),
+      (kv_db::FeatureScoreWriteCounts{.inserted = 1}));
+  EXPECT_EQ(cache->packed_fallback_stats(), (std::vector<int64_t>{1, 0}));
+  EXPECT_EQ(
+      overwrite(packable), (kv_db::FeatureScoreWriteCounts{.overwritten = 1}));
+  EXPECT_EQ(cache->packed_fallback_stats(), (std::vector<int64_t>{0, 0}));
+  EXPECT_TRUE(same_bits(read_rows(*cache, key, kPackedMaxD), packable));
+  EXPECT_EQ(
+      overwrite(no_fixed_point),
+      (kv_db::FeatureScoreWriteCounts{.overwritten = 1}));
+  EXPECT_EQ(cache->packed_fallback_stats(), (std::vector<int64_t>{1, 0}));
+  EXPECT_TRUE(same_bits(read_rows(*cache, key, kPackedMaxD), no_fixed_point));
+}
+
+// Feature score writes and payload reads pause and resume an ongoing eviction
+// round only: the laser write pause of a TBE forward stays, also where gets
+// resume eviction (as a cache-mode TBE has them).
+TEST(PackedStorageTest, AccessesOutsideTheTbeLeaveTheLaserWritePause) {
+  auto cache = make_packed_cache();
+  cache->set_resume_eviction_after_get(true);
+  const auto ids = at::arange(4, at::kLong);
+  cache->pause_laser_write();
+
+  EXPECT_EQ(
+      write_with_scores(*cache, ids, fixed_rows_with_tail(4, /*seed=*/67)),
+      (kv_db::FeatureScoreWriteCounts{.inserted = 4}));
+  EXPECT_TRUE(cache->is_laser_write_interrupted());
+  auto payload = at::zeros({4, cache->hbm_written_row_bytes()}, at::kByte);
+  cache->get_int8_payloads(ids, payload, at::tensor({4}, at::kLong));
+  EXPECT_TRUE(cache->is_laser_write_interrupted());
+  cache->resume_laser_write();
+  EXPECT_FALSE(cache->is_laser_write_interrupted());
 }
 
 TEST(PackedStorageTest, RowsWithoutFixedPointAreKeptExactly) {
@@ -875,6 +1019,24 @@ TEST(PackedStorageTest, UnsupportedConfigsAreRefused) {
       make_packed_cache({.feature_evict_config = l2_config}), c10::Error);
 }
 
+TEST(RowStorageTest, RowsWithFeatureScoresArePackedWithoutEnrichment) {
+  auto cache = make_packed_cache({.without_enrichment = true});
+  const auto original = dex_like_rows(256, /*seed=*/58);
+  auto gen = at::make_generator<at::CPUGeneratorImpl>(59);
+  const auto ids = at::randperm(100000, gen, at::kLong).slice(0, 0, 256);
+  auto rows = at::cat(
+      {original, at::randn({256, kTail}, gen, at::kFloat).to(at::kHalf)}, 1);
+
+  const auto stats = write_with_scores(*cache, ids, rows);
+
+  EXPECT_EQ(stats, (kv_db::FeatureScoreWriteCounts{.inserted = 256}));
+  EXPECT_EQ(
+      cache->get_raw_row_bytes(), make_packed_cache()->get_raw_row_bytes());
+  const auto stored = read_rows(*cache, ids, kPackedMaxD);
+  expect_fixed_points(stored, original);
+  EXPECT_EQ(cache->get_packed_write_counts(), std::make_pair(0L, 0L));
+}
+
 TEST(RowStorageTest, StoresTheSameBytesWithAndWithoutEnrichment) {
   const auto ids = at::arange(64, at::kLong);
   const auto rows = fixed_rows_with_tail(64, /*seed=*/60);
@@ -888,6 +1050,138 @@ TEST(RowStorageTest, StoresTheSameBytesWithAndWithoutEnrichment) {
   }
   EXPECT_TRUE(same_bits(payloads[0], payloads[1]));
   EXPECT_GT(payloads[0].count_nonzero().item<int64_t>(), 0);
+}
+
+TEST(RowStorageTest, PayloadReadsPrefetchAndReportTheRowsFound) {
+  // Keys in random order, the first half of them written; enough keys for a
+  // segmented read. The first row has no serving fixed point, so it is kept as
+  // fp16 outside its block, and the last key is negative: both read as zeros,
+  // the first reported as present.
+  constexpr int64_t kKeys = 20000;
+  auto gen = at::make_generator<at::CPUGeneratorImpl>(63);
+  auto ids = at::randperm(kKeys, gen, at::kLong) * 4 + 1;
+  ids[kKeys - 1] = -1;
+  auto rows = fixed_rows_with_tail(kKeys / 2, /*seed=*/62);
+  rows[0][3] = std::numeric_limits<float>::infinity();
+  const auto count = at::tensor({kKeys}, at::kLong);
+  auto expected_found = at::cat(
+      {at::ones({kKeys / 2}, at::kByte), at::zeros({kKeys / 2}, at::kByte)});
+  expected_found[0] = DramKVEmbeddingCache<at::Half>::kFoundFp16Fallback;
+  std::vector<at::Tensor> payloads;
+  for (const auto& [distance, segmented] :
+       std::vector<std::pair<const char*, const char*>>{
+           {"0", "0"}, {"8", "0"}, {"8", "1"}}) {
+    std::shared_ptr<DramKVEmbeddingCache<at::Half>> cache;
+    {
+      folly::test::EnvVarSaver env_saver;
+      // Prefetch and segmented reads need the perf timing off, and segmented
+      // reads parallel sharding.
+      setenv("KVZCH_SKIP_DRAM_PERF_TIMING", "1", /*overwrite=*/1);
+      setenv("KVZCH_PARALLEL_DRAM_SHARD_INPUT", "1", /*overwrite=*/1);
+      setenv("KVZCH_DRAM_LOOKUP_PREFETCH_DISTANCE", distance, /*overwrite=*/1);
+      setenv("KVZCH_DRAM_SEGMENTED_SHARD_READS", segmented, /*overwrite=*/1);
+      cache = make_packed_cache({.without_enrichment = true});
+    }
+    const auto config =
+        std::string("distance ") + distance + ", segmented " + segmented;
+    ASSERT_EQ(cache->get_dram_lookup_prefetch_distance(), std::stoi(distance))
+        << config;
+    ASSERT_EQ(
+        cache->get_segmented_shard_reads_enabled(),
+        std::string_view(segmented) == "1")
+        << config;
+    write_rows(*cache, ids.slice(0, 0, kKeys / 2), rows);
+    // Stale bytes the read overwrites, misses included.
+    auto payload =
+        at::full({kKeys, cache->hbm_written_row_bytes()}, 0xAB, at::kByte);
+    auto found = at::full({kKeys}, 7, at::kByte);
+    cache->get_int8_payloads(ids, payload, count, found);
+    EXPECT_TRUE(at::equal(found, expected_found)) << config;
+    EXPECT_EQ(payload[0].count_nonzero().item<int64_t>(), 0) << config;
+    EXPECT_EQ(payload.slice(0, kKeys / 2).count_nonzero().item<int64_t>(), 0)
+        << config;
+    // The bytes of the stored rows, as the promotion read returns them.
+    auto plain = at::zeros_like(payload);
+    cache->get_int8_payloads(ids, plain, count);
+    EXPECT_TRUE(same_bits(payload, plain)) << config;
+    payloads.push_back(payload);
+  }
+  EXPECT_TRUE(same_bits(payloads[0], payloads[1]));
+  EXPECT_TRUE(same_bits(payloads[0], payloads[2]));
+  EXPECT_GT(payloads[0].count_nonzero().item<int64_t>(), 0);
+}
+
+TEST(RowStorageTest, PayloadReadsAddScoresToTheRowsPresent) {
+  // A feature score table that no round evicts from.
+  auto score_config = c10::make_intrusive<FeatureEvictConfig>(
+      /*trigger_mode=*/static_cast<int64_t>(EvictTriggerMode::MANUAL),
+      /*trigger_strategy=*/
+      static_cast<int64_t>(EvictTriggerStrategy::BY_FEATURE_SCORE),
+      /*trigger_step_interval=*/std::nullopt,
+      /*mem_util_threshold_in_GB=*/std::nullopt,
+      /*ttls_in_mins=*/std::vector<int64_t>{0},
+      /*counter_thresholds=*/std::nullopt,
+      /*counter_decay_rates=*/std::nullopt,
+      /*feature_score_counter_decay_rates=*/std::vector<double>{1.0},
+      /*training_id_eviction_trigger_count=*/std::vector<int64_t>{1000},
+      /*training_id_keep_count=*/std::vector<int64_t>{1000},
+      /*enable_eviction_for_feature_score_eviction_policy=*/
+      std::vector<int8_t>{1},
+      /*l2_weight_thresholds=*/std::nullopt,
+      /*embedding_dims=*/std::nullopt,
+      /*threshold_calculation_bucket_stride=*/1.0,
+      /*threshold_calculation_bucket_num=*/1000);
+  std::shared_ptr<DramKVEmbeddingCache<at::Half>> cache;
+  {
+    folly::test::EnvVarSaver env_saver;
+    // set_rows_with_feature_score into a count-bound table needs it.
+    setenv("KVZCH_FS_INCREMENTAL_HISTOGRAM", "1", /*overwrite=*/1);
+    cache = make_packed_cache(
+        {.feature_evict_config = score_config, .without_enrichment = true});
+  }
+  // Keys 0-7 at scores 1-8. Key 3's row has no serving fixed point, so it is
+  // kept as fp16 outside its block.
+  const auto keys = at::arange(8, at::kLong);
+  auto rows = fixed_rows_with_tail(8, /*seed=*/64);
+  rows[3][5] = std::numeric_limits<float>::infinity();
+  ASSERT_EQ(
+      cache->set_rows_with_feature_score(
+          keys,
+          rows,
+          at::tensor({8}, at::kLong),
+          at::arange(1, 9, at::kFloat),
+          /*overwrite=*/false,
+          /*replace_scores=*/false,
+          /*trainer_rows=*/false),
+      (kv_db::FeatureScoreWriteCounts{.inserted = 8}));
+
+  // Key 100 is absent and key -1 negative; key 0's negative score adds 0.
+  const auto read_keys = at::tensor({5, 100, 3, 0, -1, 7}, at::kLong);
+  const auto count = at::tensor({6}, at::kLong);
+  auto payload = at::full({6, cache->hbm_written_row_bytes()}, 0xAB, at::kByte);
+  auto found = at::full({6}, 7, at::kByte);
+  cache->get_int8_payloads(
+      read_keys,
+      payload,
+      count,
+      found,
+      at::tensor({0.5f, 9.0f, 0.25f, -2.0f, 4.0f, 1.5f}));
+
+  auto expected_found = at::tensor({1, 0, 0, 1, 0, 1}, at::kByte);
+  expected_found[2] = DramKVEmbeddingCache<at::Half>::kFoundFp16Fallback;
+  EXPECT_TRUE(at::equal(found, expected_found));
+  // The bytes a read without scores returns: zeros for all but the g8 rows.
+  auto plain = at::zeros_like(payload);
+  cache->get_int8_payloads(read_keys, plain, count);
+  EXPECT_TRUE(same_bits(payload, plain));
+  for (const int64_t r : {1, 2, 4}) {
+    EXPECT_EQ(payload[r].count_nonzero().item<int64_t>(), 0) << "row " << r;
+  }
+  // Each key present took its score once, and the absent key stays absent.
+  EXPECT_EQ(
+      feature_scores_of(*cache, keys),
+      (std::vector<float>{1, 2, 3, 4.25f, 5, 6.5f, 7, 9.5f}));
+  EXPECT_EQ(static_cast<int64_t>(cache->get_num_rows()), 8);
 }
 
 TEST(RowStorageTest, RestoredRowsAreRewrittenWithoutEnrichment) {
@@ -1132,17 +1426,30 @@ TEST(PackedStorageTest, Benchmark) {
            {"KVZCH_SKIP_DRAM_PERF_TIMING", "1"}}) {
     setenv(name, value, /*overwrite=*/0);
   }
+  const std::string prefetch_distance =
+      std::getenv("KVZCH_DRAM_LOOKUP_PREFETCH_DISTANCE");
   for (const int64_t num_rows : {kRows, int64_t{5'000'000}}) {
     const auto table =
         num_rows == kRows ? rows : fixed_rows_with_tail(num_rows, /*seed=*/23);
     auto fp16 = make_cache(
         kBitRate, kGroupSize, {.num_shards = 32, .max_D = kPackedMaxD});
     auto packed_cache = make_packed_cache({.num_shards = 32});
+    // The g8 payload read without the lookup prefetch, for comparison.
+    setenv("KVZCH_DRAM_LOOKUP_PREFETCH_DISTANCE", "0", /*overwrite=*/1);
+    auto unprefetched = make_packed_cache({.num_shards = 32});
+    setenv(
+        "KVZCH_DRAM_LOOKUP_PREFETCH_DISTANCE",
+        prefetch_distance.c_str(),
+        /*overwrite=*/1);
     const auto ids = at::randperm(num_rows, at::kLong);
     write_rows(*fp16, ids, table);
     write_rows(*packed_cache, ids, table);
+    write_rows(*unprefetched, ids, table);
     // Faulted in up front, so the timing is the read path alone.
     auto weights = at::zeros({num_rows, kPackedMaxD}, at::kHalf);
+    auto payloads =
+        at::zeros({num_rows, packed_cache->hbm_written_row_bytes()}, at::kByte);
+    auto found = at::zeros({num_rows}, at::kByte);
     for (int rep = 0; rep < 3; ++rep) {
       for (auto* cache : {fp16.get(), packed_cache.get()}) {
         const auto lookup = at::randperm(num_rows, at::kLong);
@@ -1153,6 +1460,16 @@ TEST(PackedStorageTest, Benchmark) {
                   << num_rows << " rows (" << cache->get_executor_num_threads()
                   << " threads, 32 shards): " << seconds_since(start) * 1e3
                   << " ms" << '\n';
+      }
+      for (auto* cache : {packed_cache.get(), unprefetched.get()}) {
+        const auto lookup = at::randperm(num_rows, at::kLong);
+        const auto start = Clock::now();
+        cache->get_int8_payloads(
+            lookup, payloads, at::tensor({num_rows}, at::kLong), found);
+        std::cout << "packed get_int8_payloads() of " << num_rows
+                  << " rows, prefetch "
+                  << cache->get_dram_lookup_prefetch_distance() << ": "
+                  << seconds_since(start) * 1e3 << " ms" << '\n';
       }
     }
   }
@@ -1878,6 +2195,84 @@ TEST(ExclusiveHbmTest, WriteToAnHbmRowMovesItBackAndEmptiesTheSlot) {
       200 - static_cast<int64_t>(moved.size()) + 1);
   EXPECT_TRUE(same_bits(
       row_ptr(read_rows(*cache, key, kDim, 0), 0), row_ptr(fresh, 0), kDim));
+}
+
+TEST(ExclusiveHbmTest, FeatureScoreWritesTreatAnHbmRowAsStored) {
+  FakeHbm hbm(kHbmSlots);
+  auto cache = make_exclusive_cache(hbm);
+  auto gen = at::make_generator<at::CPUGeneratorImpl>(38);
+  const auto ids = at::randperm(100000, gen, at::kLong).slice(0, 0, 200);
+  const auto moved =
+      write_and_promote(*cache, hbm, ids, dex_like_rows(200, /*seed=*/36));
+  const auto in_dram = 200 - static_cast<int64_t>(moved.size());
+  const auto key = at::tensor({moved[0]}, at::kLong);
+  const auto fresh = dex_like_rows(1, /*seed=*/37);
+  const auto write = [&](bool overwrite, bool replace_scores, float score) {
+    return cache->set_rows_with_feature_score(
+        key,
+        fresh.clone(),
+        at::tensor({1}, at::kLong),
+        at::tensor({score}, at::kFloat),
+        overwrite,
+        replace_scores,
+        /*trainer_rows=*/false);
+  };
+
+  // Without overwrite, the HBM row stays, and takes the new score.
+  EXPECT_EQ(
+      write(/*overwrite=*/false, /*replace_scores=*/true, 5.0f),
+      (kv_db::FeatureScoreWriteCounts{.skipped_existing = 1, .rescored = 1}));
+  cache->exclusive_hbm_wait();
+  EXPECT_EQ(hbm.tag(moved[0]), moved[0]);
+  EXPECT_EQ(cache->exclusive_hbm_stats()[5], 0);
+  EXPECT_EQ(static_cast<int64_t>(cache->get_num_rows()), in_dram);
+  EXPECT_TRUE(same_bits(
+      row_ptr(read_rows(*cache, key, kDim, 0), 0),
+      hbm.decode(moved[0]).data(),
+      kDim));
+  EXPECT_EQ(feature_scores_of(*cache, key), std::vector<float>{5.0f});
+
+  // With overwrite, the row written replaces it, keeping its score.
+  EXPECT_EQ(
+      write(/*overwrite=*/true, /*replace_scores=*/false, 1.0f),
+      (kv_db::FeatureScoreWriteCounts{.overwritten = 1}));
+  cache->exclusive_hbm_wait();
+  EXPECT_EQ(hbm.tag(moved[0]), -1);
+  EXPECT_EQ(cache->exclusive_hbm_stats()[5], 1);
+  EXPECT_EQ(static_cast<int64_t>(cache->get_num_rows()), in_dram + 1);
+  EXPECT_TRUE(same_bits(
+      row_ptr(read_rows(*cache, key, kDim, 0), 0), row_ptr(fresh, 0), kDim));
+  EXPECT_EQ(feature_scores_of(*cache, key), std::vector<float>{5.0f});
+}
+
+// A shard task that fails after overwriting an HBM row still empties its slot.
+TEST(ExclusiveHbmTest, FailedFeatureScoreWriteStillEmptiesTheHbmSlot) {
+  FakeHbm hbm(kHbmSlots);
+  auto cache = make_exclusive_cache(hbm);
+  const auto moved = write_and_promote(
+      *cache,
+      hbm,
+      at::arange(200, at::kLong),
+      dex_like_rows(200, /*seed=*/103));
+  ASSERT_FALSE(moved.empty());
+  cache->set_feature_score_write_hook_for_test(
+      [](int /*shard_id*/) { throw std::runtime_error("shard task failed"); });
+
+  EXPECT_THROW(
+      cache->set_rows_with_feature_score(
+          at::tensor({moved[0]}, at::kLong),
+          dex_like_rows(1, /*seed=*/104),
+          at::tensor({1}, at::kLong),
+          at::tensor({1.0f}, at::kFloat),
+          /*overwrite=*/true,
+          /*replace_scores=*/false,
+          /*trainer_rows=*/false),
+      std::runtime_error);
+  cache->set_feature_score_write_hook_for_test(nullptr);
+  cache->exclusive_hbm_wait();
+
+  EXPECT_EQ(hbm.tag(moved[0]), -1);
+  EXPECT_EQ(cache->exclusive_hbm_stats()[5], 1);
 }
 
 TEST(ExclusiveHbmTest, EnrichmentDoesNotRefetchHbmRows) {
@@ -3454,6 +3849,69 @@ TEST(PackedStorageTest, RawCheckpointPacksRowsKeptAsFp16) {
   EXPECT_TRUE(same_bits(
       stored.narrow(1, kDim, kTail).contiguous(),
       rows.narrow(1, kDim, kTail).contiguous()));
+}
+
+// The raw-row restore of rows that exist recounts them with the incremental
+// histogram: keys 0-4 come back above keys 5-9, so the next round evicts keys
+// 5-9 and the row count stays.
+TEST(PackedStorageTest, RawRestoreRecountsTheIncrementalHistogram) {
+  folly::test::EnvVarSaver env_saver;
+  setenv("KVZCH_FS_INCREMENTAL_HISTOGRAM", "1", /*overwrite=*/1);
+  constexpr int64_t kRows = 10;
+  // One-wide score buckets; a round keeps half of the rows.
+  auto score_config = c10::make_intrusive<FeatureEvictConfig>(
+      /*trigger_mode=*/static_cast<int64_t>(EvictTriggerMode::MANUAL),
+      /*trigger_strategy=*/
+      static_cast<int64_t>(EvictTriggerStrategy::BY_FEATURE_SCORE),
+      /*trigger_step_interval=*/std::nullopt,
+      /*mem_util_threshold_in_GB=*/std::nullopt,
+      /*ttls_in_mins=*/std::vector<int64_t>{0},
+      /*counter_thresholds=*/std::nullopt,
+      /*counter_decay_rates=*/std::nullopt,
+      /*feature_score_counter_decay_rates=*/std::vector<double>{1.0},
+      /*training_id_eviction_trigger_count=*/std::vector<int64_t>{kRows / 2},
+      /*training_id_keep_count=*/std::vector<int64_t>{kRows / 2},
+      /*enable_eviction_for_feature_score_eviction_policy=*/
+      std::vector<int8_t>{1},
+      /*l2_weight_thresholds=*/std::nullopt,
+      /*embedding_dims=*/std::nullopt,
+      /*threshold_calculation_bucket_stride=*/1.0,
+      /*threshold_calculation_bucket_num=*/1000);
+  auto cache = make_packed_cache({.feature_evict_config = score_config});
+  const auto ids = at::arange(kRows, at::kLong);
+  // Keys 0-9 at scores 0.5-9.5.
+  cache->set_rows_with_feature_score(
+      ids,
+      fixed_rows_with_tail(kRows, /*seed=*/82),
+      at::tensor({kRows}, at::kLong),
+      at::arange(kRows, at::kFloat) + 0.5,
+      /*overwrite=*/false,
+      /*replace_scores=*/false,
+      /*trainer_rows=*/false);
+  auto saved = read_raw_rows(*cache, ids.slice(0, 0, kRows / 2));
+  for (int64_t r = 0; r < saved.size(0); ++r) {
+    FixedBlockPool::set_feature_score_rate(saved[r].data_ptr(), 100.5f + r);
+  }
+  cache->set_range_to_storage(saved, 0, saved.size(0));
+
+  EXPECT_EQ(
+      cache->get_feature_evict()->count_bound_rows_per_table(),
+      std::vector<int64_t>{kRows});
+  cache->trigger_feature_evict();
+  cache->resume_ongoing_eviction(/*force_resume=*/true);
+  for (int attempt = 0; attempt < 1000 && cache->is_evicting(); ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  cache->wait_until_eviction_done();
+  auto payload = at::zeros({kRows, cache->hbm_written_row_bytes()}, at::kByte);
+  auto found = at::zeros({kRows}, at::kByte);
+  cache->get_int8_payloads(ids, payload, at::tensor({kRows}, at::kLong), found);
+  EXPECT_TRUE(
+      at::equal(
+          found,
+          at::cat(
+              {at::ones({kRows / 2}, at::kByte),
+               at::zeros({kRows / 2}, at::kByte)})));
 }
 
 TEST(PackedStorageTest, Fp16AndInt8CheckpointsLoadIntoAPackedTable) {

@@ -12,11 +12,14 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <functional>
+#include <limits>
 #include <memory_resource>
 #include <numeric>
 #include <ranges>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -24,6 +27,8 @@
 #include <fmt/chrono.h>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <folly/ExceptionString.h>
+#include <folly/ScopeGuard.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/futures/Future.h>
 #include <gtest/gtest_prod.h>
@@ -552,19 +557,17 @@ class FeatureEvict {
   }
 
   virtual ~FeatureEvict() {
-    {
-      std::unique_lock<std::mutex> lock(mutex_);
-      // set shutdown flag before setting evict_interrupt to guarantee when
-      // evict_interrupt check happens shutdown flag is set already
-      shutdown_.store(true);
-      evict_interrupt_.store(true);
-
-      evict_cv_.notify_all();
-    } // release mutex before waiting
-
-    // wait until futures all finished
-    folly::collectAll(futures_).wait();
-    futures_.clear();
+    std::unique_lock<std::mutex> lock(mutex_);
+    // set shutdown flag before setting evict_interrupt to guarantee when
+    // evict_interrupt check happens shutdown flag is set already
+    shutdown_.store(true);
+    evict_interrupt_.store(true);
+    evict_cv_.notify_all();
+    // Joins the last round's shard tasks with mutex_ released, which they take
+    // to finish.
+    auto futures = std::exchange(futures_, {});
+    lock.unlock();
+    folly::collectAll(futures).wait();
   };
 
   void reset_ut_specific() {
@@ -589,31 +592,10 @@ class FeatureEvict {
   // decided across ranks to start a round; an ongoing task still returns.
   void trigger_evict(bool force = false) {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (trigger_suspensions_ > 0) {
-      return;
-    }
     if (!force && !reach_interval_to_trigger_new_round()) {
       return;
     }
-
-    if (evict_state_.load() == EvictState::Evict_Ongoing) {
-      return;
-    }
-    evict_state_.store(EvictState::Evict_Ongoing);
-    sanity_check_before_new_round();
-    prepare_evict();
-    // Decide should decay or not.
-    if (reach_interval_to_decay_feature_statistics()) {
-      should_decay_.store(true);
-    } else {
-      should_decay_.store(false);
-    }
-
-    LOG(INFO) << "trigger new round of eviction with decay="
-              << should_decay_.load();
-    for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
-      submit_shard_task(shard_id);
-    }
+    try_start_round(/*decay_only=*/false);
   }
 
   // Get feature eviction metric.
@@ -625,22 +607,8 @@ class FeatureEvict {
   // resume task execution
   void resume() {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (trigger_suspensions_ > 0) {
-      if (evict_state_.load() != EvictState::Idle) {
-        resume_after_suspensions_ = true;
-      }
-      return;
-    }
-    auto evict_state = evict_state_.load();
-    if (evict_state == EvictState::Idle)
-      return;
-    if (thresholds_need_computation_.exchange(false)) {
-      compute_thresholds();
-    }
-    evict_interrupt_.store(false);
-    evict_cv_.notify_all();
-    return;
-  };
+    resume_locked();
+  }
 
   // Pause the eviction process. Returns true if there is an ongoing task,
   // false otherwise. During the pause phase, check whether the eviction is
@@ -654,13 +622,20 @@ class FeatureEvict {
     if (trigger_suspensions_ > 0) {
       resume_after_suspensions_ = false;
     }
-    evict_interrupt_.store(true);
+    // finish_round_locked waits for a pause to park every shard task; shard
+    // tasks that a resume woke but the pause beat to mutex_ park again without
+    // notifying. A pause of a paused round changes nothing a waiter checks.
+    if (!evict_interrupt_.exchange(true)) {
+      evict_cv_.notify_all();
+    }
     return true;
   }
 
   void suspend_triggers() {
     std::unique_lock<std::mutex> lock(mutex_);
     ++trigger_suspensions_;
+    // finish_round_locked returns once triggers are suspended.
+    evict_cv_.notify_all();
     bool interrupted_eviction = false;
     try {
       if (evict_state_.load() == EvictState::Idle) {
@@ -715,25 +690,22 @@ class FeatureEvict {
 
   // Rows per table for strategies that track them, indexed like
   // sub_table_hash_cumsum_; empty otherwise. Callers must not be evicting: a
-  // round resets and rebuilds the counts without the shard lock.
+  // round resets and rebuilds the counts.
   virtual std::vector<int64_t> count_bound_rows_per_table() {
     return {};
   }
 
-  // wait until eviction round finishes
+  // Resumes the ongoing round, if any (with triggers suspended, once they
+  // resume), and waits until it ends. Every concurrent caller waits for it,
+  // and none for a round started after its call.
   void wait_until_eviction_done() {
-    resume();
-
-    folly::collectAll(futures_).wait();
-    futures_.clear();
+    std::unique_lock<std::mutex> lock(mutex_);
+    resume_locked();
+    const uint64_t round = rounds_started_;
+    evict_cv_.wait(lock, [this, round] { return round_ended_since(round); });
   }
 
   virtual void update_feature_statistics(weight_type* block) = 0;
-
-  void wait_completion() {
-    folly::collectAll(futures_).wait();
-    futures_.clear();
-  }
 
   // Set the writeback callback for eviction-to-SSD writeback.
   // Must be public so the composite backend (DramSsdKVEmbeddingCache)
@@ -771,12 +743,20 @@ class FeatureEvict {
     untracked_rows_counter_ = std::move(counter);
   }
 
+  /// Tests: runs on each shard task of a round once it first resumes, after
+  /// its reset_shard_histogram (a no-op with the incremental histogram) and
+  /// before its scan takes the shard lock. Set with no round ongoing.
+  void set_histogram_reset_hook_for_test(std::function<void()> hook) {
+    histogram_reset_hook_ = std::move(hook);
+  }
+
  protected:
   int64_t untracked_rows() const {
     return untracked_rows_counter_ ? untracked_rows_counter_() : 0;
   }
 
   std::function<int64_t()> untracked_rows_counter_;
+  std::function<void()> histogram_reset_hook_;
 
   void sanity_check_before_new_round() {
     CHECK_EQ(num_waiting_evicts_.load(), 0)
@@ -822,9 +802,84 @@ class FeatureEvict {
   void submit_shard_task(int shard_id) {
     futures_.emplace_back(
         folly::via(executor_.get()).thenValue([this, shard_id](auto&&) {
-          process_shard(shard_id);
-          update_evict_finish_flags(shard_id);
+          // A shard that throws still finishes, so that its round ends rather
+          // than hang every wait for it. Without the incremental histogram,
+          // the shard's histogram then misses the blocks its scan did not
+          // reach, so the next round evicts too few rows, and rebuilds it. In
+          // every mode, those blocks also miss the round's decay, which no
+          // later round makes up, and with SSD writeback, the dirty rows the
+          // shard freed but had not written back yet are lost. A scope guard,
+          // as the log below allocates and may throw too, e.g. when the heap
+          // is exhausted.
+          SCOPE_EXIT {
+            update_evict_finish_flags(shard_id);
+          };
+          try {
+            process_shard(shard_id);
+          } catch (...) {
+            LOG(ERROR) << "Feature evict shard " << shard_id << " failed: "
+                       << folly::exceptionStr(std::current_exception());
+          }
         }));
+  }
+
+  // With mutex_ held: whether the round ongoing when rounds_started_ was
+  // `round`, if any, has ended. Its last shard task ends it with mutex_ held
+  // and notifies evict_cv_.
+  bool round_ended_since(uint64_t round) const {
+    return evict_state_.load() == EvictState::Idle || rounds_started_ != round;
+  }
+
+  // Starts a round, with mutex_ held, unless triggers are suspended or a round
+  // is ongoing; returns whether it started one. A decay_only round applies the
+  // decay and evicts nothing (FeatureScoreBasedEvict::apply_queued_decay).
+  bool try_start_round(bool decay_only) {
+    if (trigger_suspensions_ > 0 ||
+        evict_state_.load() == EvictState::Evict_Ongoing) {
+      return false;
+    }
+    evict_state_.store(EvictState::Evict_Ongoing);
+    ++rounds_started_;
+    sanity_check_before_new_round();
+    prepare_evict();
+    should_decay_.store(on_round_start(decay_only));
+    LOG(INFO) << "trigger new round of eviction with decay="
+              << should_decay_.load() << " decay_only=" << decay_only;
+    for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
+      submit_shard_task(shard_id);
+    }
+    return true;
+  }
+
+  // Called as a round starts, with mutex_ held and before its shard tasks are
+  // submitted: returns whether the round decays. By default it does once
+  // interval_for_feature_statistics_decay_s has passed since the last decay.
+  virtual bool on_round_start(bool /*decay_only*/) {
+    return reach_interval_to_decay_feature_statistics();
+  }
+
+  // Whether the ongoing round was started decay_only; only
+  // FeatureScoreBasedEvict starts such rounds.
+  virtual bool is_decay_only_round() const {
+    return false;
+  }
+
+  // resume(), with mutex_ held.
+  void resume_locked() {
+    if (trigger_suspensions_ > 0) {
+      if (evict_state_.load() != EvictState::Idle) {
+        resume_after_suspensions_ = true;
+      }
+      return;
+    }
+    if (evict_state_.load() == EvictState::Idle) {
+      return;
+    }
+    if (thresholds_need_computation_.exchange(false)) {
+      compute_thresholds();
+    }
+    evict_interrupt_.store(false);
+    evict_cv_.notify_all();
   }
 
   bool reach_interval_to_trigger_new_round() {
@@ -919,6 +974,7 @@ class FeatureEvict {
               }
             }
             wlock->erase(key);
+            on_block_evicted(block, sub_table_id, shard_id);
             pool->template deallocate_t<weight_type>(block);
             evicted_counts[sub_table_id]++;
           }
@@ -977,11 +1033,18 @@ class FeatureEvict {
       }
     }
 
-    // 2nd step: drop keys from the map under wlock (excludes readers).
+    // 2nd step: drop keys from the map under wlock (excludes readers), only
+    // those that still map to their victims, as the training loop does: a
+    // throw in an earlier round's 3rd step leaves victims allocated but out of
+    // the map, and their keys may map to newer rows by now. No
+    // on_block_evicted: the incremental histogram is training only.
     {
       auto shard_map_wlock = kv_store_.by(shard_id).wlock();
-      for (int64_t key : evicting_blocks | std::views::keys) {
-        shard_map_wlock->erase(key);
+      for (const auto& [key, block] : evicting_blocks) {
+        auto it = shard_map_wlock->find(key);
+        if (it != shard_map_wlock->end() && it->second == block) {
+          shard_map_wlock->erase(it);
+        }
       }
     }
 
@@ -1049,6 +1112,9 @@ class FeatureEvict {
         // in resume() can still read the old histogram before we rebuild it.
         reset_shard_histogram(shard_id);
         shard_histogram_reset = true;
+        if (histogram_reset_hook_) {
+          histogram_reset_hook_();
+        }
       }
       auto start_time = std::chrono::high_resolution_clock::now();
       if (is_training_) {
@@ -1094,6 +1160,12 @@ class FeatureEvict {
       int /*sub_table_id*/,
       int /*shard_id*/) {}
 
+  // Called for each block the training scan evicts, before it is freed.
+  virtual void on_block_evicted(
+      weight_type* /*block*/,
+      int /*sub_table_id*/,
+      int /*shard_id*/) {}
+
   // Check and reset the eviction state .
   void update_evict_finish_flags(int /*shard_id*/) {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -1102,16 +1174,28 @@ class FeatureEvict {
     if (!has_running_evict()) {
       bool all_finished = finished_evictions_.load() == num_shards_;
       if (all_finished && evict_state_.load() == EvictState::Evict_Ongoing) {
-        record_metrics_to_report_tensor();
-        int64_t num_evicts = 0;
-        for (long evicted_count : metrics_.evicted_counts) {
-          num_evicts += evicted_count;
+        // A decay-only round evicts nothing by design, so it leaves the last
+        // eviction round's metrics, sufficiency and time, which the eviction
+        // backoff and the interval trigger read.
+        if (!is_decay_only_round()) {
+          // Caught: the shard task's SCOPE_EXIT runs this noexcept, so a
+          // throw, e.g. a failed allocation, would terminate the process.
+          try {
+            record_metrics_to_report_tensor();
+          } catch (...) {
+            LOG(ERROR) << "Feature evict metrics failed: "
+                       << folly::exceptionStr(std::current_exception());
+          }
+          int64_t num_evicts = 0;
+          for (long evicted_count : metrics_.evicted_counts) {
+            num_evicts += evicted_count;
+          }
+          is_last_eviction_sufficient_.store(num_evicts > 100);
+          last_eviction_ts_ =
+              std::chrono::duration_cast<std::chrono::seconds>(
+                  std::chrono::high_resolution_clock::now().time_since_epoch())
+                  .count();
         }
-        is_last_eviction_sufficient_.store(num_evicts > 100);
-        last_eviction_ts_ =
-            std::chrono::duration_cast<std::chrono::seconds>(
-                std::chrono::high_resolution_clock::now().time_since_epoch())
-                .count();
         // update evict_state_ in the last place, making sure the future
         // finishes around the same time as evict_state_ reset
         evict_state_.store(EvictState::Idle);
@@ -1137,32 +1221,27 @@ class FeatureEvict {
   void record_metrics_to_report_tensor() {
     std::unique_lock<std::mutex> lock(metric_mtx_);
     metrics_.update_duration(num_shards_);
-    metric_tensors_.evicted_counts =
+    // Replaces the last round's tensors only once all are built, so that a
+    // throw leaves them whole.
+    metric_tensors_ = FeatureEvictMetricTensors(
         at::from_blob(
             const_cast<int64_t*>(metrics_.evicted_counts.data()),
             {static_cast<int64_t>(metrics_.evicted_counts.size())},
             at::kLong)
-            .clone();
-
-    metric_tensors_.processed_counts =
+            .clone(),
         at::from_blob(
             const_cast<int64_t*>(metrics_.processed_counts.data()),
             {static_cast<int64_t>(metrics_.processed_counts.size())},
             at::kLong)
-            .clone();
-
-    metric_tensors_.eviction_threshold_with_dry_run =
+            .clone(),
         at::from_blob(
             const_cast<float*>(metrics_.eviction_threshold_with_dry_run.data()),
             {static_cast<int64_t>(
                 metrics_.eviction_threshold_with_dry_run.size())},
             at::kFloat)
-            .clone();
-
-    metric_tensors_.full_duration_ms =
-        at::scalar_tensor(metrics_.full_duration_ms, at::kLong);
-    metric_tensors_.exec_duration_ms =
-        at::scalar_tensor(metrics_.exec_duration_ms, at::kLong);
+            .clone(),
+        at::scalar_tensor(metrics_.exec_duration_ms, at::kLong),
+        at::scalar_tensor(metrics_.full_duration_ms, at::kLong));
     std::vector<float> evict_rates(metrics_.evicted_counts.size());
     for (size_t i = 0; i < metrics_.evicted_counts.size(); ++i) {
       evict_rates[i] = metrics_.processed_counts[i] > 0
@@ -1209,8 +1288,12 @@ class FeatureEvict {
   std::atomic<int> num_waiting_evicts_{0};
   std::atomic<int> finished_evictions_{0};
 
-  // Records of shard tasks.
+  // The last round's shard tasks, read and written with mutex_ held:
+  // prepare_evict clears them as the next round starts, and the destructor
+  // joins them, as a wait can return before they do.
   std::vector<folly::Future<folly::Unit>> futures_;
+  // Rounds started, read and written with mutex_ held.
+  uint64_t rounds_started_{0};
   // Interface lock to ensure thread safety for public methods.
   std::mutex mutex_;
   // Number of concurrent tasks.
@@ -1362,6 +1445,9 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
     LOG(WARNING)
         << "FeatureScoreBasedEvict is not supported for Non-UT cases for now, "
         << "make sure you know what you are doing";
+    if (incremental_histogram_) {
+      LOG(INFO) << "KVZCH incremental feature score histogram enabled";
+    }
 
     local_buckets_per_shard_per_table_ =
         std::vector<std::vector<std::vector<size_t>>>(
@@ -1405,12 +1491,44 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
       double old_ratio = FixedBlockPool::get_feature_score_rate(block);
       double new_ratio = old_ratio + ratio;
       FixedBlockPool::set_feature_score_rate(block, new_ratio);
+      // Moved in both modes, unlike in add_feature_score: this keeps the
+      // updates between rounds, which the next thresholds read, exact, at the
+      // price of a count off in the rebuilt histogram for an update during a
+      // paused round to a block its scan has not reached yet.
+      move_bucket(block, sub_table_id, shard_id, old_ratio);
+    }
+  }
 
-      int64_t new_idx = get_bucket_id_from_ratio(new_ratio);
-      int64_t old_idx = get_bucket_id_from_ratio(old_ratio);
+  // Recounts a block whose score was overwritten, e.g. by a restore into an
+  // existing row, from old_ratio. As in add_feature_score, only the
+  // incremental histogram moves its bucket.
+  void update_feature_score_bucket(
+      weight_type* block,
+      double old_ratio,
+      int shard_id) {
+    if (!incremental_histogram_) {
+      return;
+    }
+    int sub_table_id = this->get_sub_table_id(FixedBlockPool::get_key(block));
+    if (ttls_in_mins_[sub_table_id] > 0) {
+      return;
+    }
+    move_bucket(block, sub_table_id, shard_id, old_ratio);
+  }
 
-      local_buckets_per_shard_per_table_[sub_table_id][shard_id][new_idx]++;
-      local_buckets_per_shard_per_table_[sub_table_id][shard_id][old_idx]--;
+  // Adds ratio to the feature score of a block the table holds. Only the
+  // incremental histogram moves its bucket: otherwise each round's scan counts
+  // the new score, and a paused round may not have counted the block yet, so
+  // its old bucket has nothing to leave.
+  void add_feature_score(weight_type* block, double ratio, int shard_id) {
+    int sub_table_id = this->get_sub_table_id(FixedBlockPool::get_key(block));
+    if (ttls_in_mins_[sub_table_id] > 0) {
+      return;
+    }
+    const double old_ratio = FixedBlockPool::get_feature_score_rate(block);
+    FixedBlockPool::set_feature_score_rate(block, old_ratio + ratio);
+    if (incremental_histogram_) {
+      move_bucket(block, sub_table_id, shard_id, old_ratio);
     }
   }
 
@@ -1435,8 +1553,100 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
     num_buckets_ = num_buckets;
   }
 
+  // Whether a row inserted while a round is paused is counted once in the
+  // histogram the next round's thresholds come from: with the incremental
+  // histogram, with a TTL on every table, which then uses no histogram, or
+  // outside training, where no scan rebuilds the histogram that each round
+  // resets, so that it is partial anyway.
+  bool counts_inserts_during_rounds() const {
+    return incremental_histogram_ || !this->is_training_ ||
+        std::ranges::all_of(ttls_in_mins_, [](int64_t ttl) { return ttl > 0; });
+  }
+
+  // With enabled, rounds decay the feature scores by the factors
+  // decay_feature_scores queues only, no longer every
+  // interval_for_feature_statistics_decay_s, so that a caller can decay them
+  // on its own clock (e.g. training data time). A round takes the setting as
+  // it starts.
+  void set_external_decay(bool enabled) {
+    std::unique_lock<std::mutex> lock(this->mutex_);
+    external_decay_ = enabled;
+  }
+
+  bool external_decay() {
+    std::unique_lock<std::mutex> lock(this->mutex_);
+    return external_decay_;
+  }
+
+  // Queues a decay of the feature scores by factor for the next round with
+  // external decay, on top of the factors of earlier calls no round has
+  // taken yet. The product stops at the smallest normal double rather than
+  // underflow to 0, so that pending_feature_score_decay() stays a factor that
+  // can be queued again, e.g. at a checkpoint restore; the float scores are
+  // zero long before.
+  void decay_feature_scores(double factor) {
+    std::unique_lock<std::mutex> lock(this->mutex_);
+    pending_decay_factor_ = std::max(
+        pending_decay_factor_ * factor, std::numeric_limits<double>::min());
+  }
+
+  // The factor decay_feature_scores queued that no round has taken yet, 1.0 if
+  // none. A round takes it as it starts, so the scores owe it on top of the
+  // ongoing round's.
+  double pending_feature_score_decay() {
+    std::unique_lock<std::mutex> lock(this->mutex_);
+    return pending_decay_factor_;
+  }
+
+  // Applies the decay queued by decay_feature_scores now, in a round of its own
+  // that evicts nothing, and waits for it, so that the rows written afterwards
+  // escape it, unlike in the next round. Without external decay, nothing
+  // happens. Otherwise it finishes the ongoing rounds first, including any that
+  // another thread starts meanwhile, as each can take the queued decay. With
+  // triggers suspended, it returns early, and the decay stays queued, or
+  // finishes once they resume, in its own round or in one another thread
+  // started, which may also evict. A wait_until_eviction_done on another thread
+  // waits only for the round ongoing when it is called, so it may return
+  // before this round ends.
+  void apply_queued_decay() {
+    std::unique_lock<std::mutex> lock(this->mutex_);
+    // With external decay, rounds take the queued decay as they start, so this
+    // waits until none is ongoing, not just the one ongoing now.
+    while (external_decay_ && this->evict_state_.load() != EvictState::Idle) {
+      if (!finish_round_locked(lock)) {
+        return;
+      }
+    }
+    // Started under the lock, so that no other round can start in its place,
+    // or take its decay-only setting.
+    if (!external_decay_ || pending_decay_factor_ == 1.0 ||
+        !this->try_start_round(/*decay_only=*/true)) {
+      return;
+    }
+    // This round only: a round started after it takes none of this decay.
+    finish_round_locked(lock);
+  }
+
  protected:
-  bool evict_block(weight_type* block, int sub_table_id, int /*shard_id*/)
+  // With external decay, the round decays by the factor decay_feature_scores
+  // queued instead of on the decay interval.
+  bool on_round_start(bool decay_only) override {
+    decay_only_round_.store(decay_only);
+    round_external_decay_.store(external_decay_);
+    if (!external_decay_) {
+      return FeatureEvict<weight_type>::on_round_start(decay_only);
+    }
+    decay_factor_.store(pending_decay_factor_);
+    pending_decay_factor_ = 1.0;
+    LOG(INFO) << "feature score round decay_factor=" << decay_factor_.load();
+    return decay_factor_.load() != 1.0;
+  }
+
+  bool is_decay_only_round() const override {
+    return decay_only_round_.load();
+  }
+
+  bool evict_block(weight_type* block, int sub_table_id, int shard_id)
       override {
     int8_t enable_eviction =
         enable_eviction_for_feature_score_eviction_policy_[sub_table_id];
@@ -1447,6 +1657,9 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
 
     double ttls_threshold = ttls_in_mins_[sub_table_id];
     if (ttls_threshold > 0) {
+      if (decay_only_round_.load()) {
+        return false;
+      }
       auto current_time = FixedBlockPool::current_timestamp();
       return current_time - FixedBlockPool::get_timestamp(block) >
           ttls_threshold * 60;
@@ -1470,8 +1683,14 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
     }
 
     if (!should_evict && this->should_decay_) {
-      FixedBlockPool::set_feature_score_rate(
-          block, ratio * decay_rates_[sub_table_id]);
+      // decay_feature_scores replaces the per-table rates with its factor.
+      const double decayed = ratio *
+          (round_external_decay_.load() ? decay_factor_.load()
+                                        : decay_rates_[sub_table_id]);
+      FixedBlockPool::set_feature_score_rate(block, decayed);
+      if (incremental_histogram_) {
+        move_bucket(block, sub_table_id, shard_id, ratio);
+      }
     }
     return should_evict;
   }
@@ -1481,15 +1700,24 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
   }
 
   void reset_shard_histogram(int shard_id) override {
+    if (incremental_histogram_) {
+      return;
+    }
     for (int table_id = 0; table_id < num_tables_; ++table_id) {
       if (ttls_in_mins_[table_id] > 0) {
-        // TTL tables don't use the feature score histogram;
-        // their block counts are maintained incrementally.
+        // TTL tables use no histogram and count no blocks.
         continue;
       }
-      std::ranges::fill(
-          local_buckets_per_shard_per_table_[table_id][shard_id], 0);
-      local_blocks_num_per_shard_per_table_[table_id][shard_id] = 0;
+      // Zeroed outside the shard lock, which the histogram's other writers
+      // hold, and swapped in under it; the old buckets are freed outside it.
+      // Freeing them relies on compute_thresholds_from_buckets, the one reader
+      // without the lock, running before any reset of its round.
+      std::vector<size_t> zeroed(num_buckets_, 0);
+      {
+        auto wlock = this->kv_store_.by(shard_id).wlock();
+        local_buckets_per_shard_per_table_[table_id][shard_id].swap(zeroed);
+        local_blocks_num_per_shard_per_table_[table_id][shard_id] = 0;
+      }
     }
   }
 
@@ -1497,7 +1725,7 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
       weight_type* block,
       int sub_table_id,
       int shard_id) override {
-    if (ttls_in_mins_[sub_table_id] > 0) {
+    if (incremental_histogram_ || ttls_in_mins_[sub_table_id] > 0) {
       return;
     }
     double ratio = FixedBlockPool::get_feature_score_rate(block);
@@ -1506,7 +1734,94 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
     local_blocks_num_per_shard_per_table_[sub_table_id][shard_id]++;
   }
 
+  void on_block_evicted(weight_type* block, int sub_table_id, int shard_id)
+      override {
+    if (!incremental_histogram_ || ttls_in_mins_[sub_table_id] > 0) {
+      return;
+    }
+    remove_from_bucket(
+        sub_table_id,
+        shard_id,
+        get_bucket_id_from_ratio(
+            FixedBlockPool::get_feature_score_rate(block)));
+    auto& num_blocks =
+        local_blocks_num_per_shard_per_table_[sub_table_id][shard_id];
+    if (num_blocks == 0) {
+      histogram_drift_++;
+      LOG_EVERY_N(ERROR, 10000)
+          << "Feature score block count of table " << sub_table_id << " shard "
+          << shard_id << " is already 0";
+      return;
+    }
+    num_blocks--;
+  }
+
+ public:
+  // Decrements of an empty bucket or block count the incremental histogram
+  // skipped: each a block some path changed without counting it.
+  int64_t histogram_drift() const {
+    return histogram_drift_.load();
+  }
+
  private:
+  // Drives the round ongoing when called, if any, to its end, resuming it
+  // whenever it is paused, and returns true once it has ended; returns false,
+  // the round still ongoing, once triggers are suspended, which hold it until
+  // they resume. With mutex_ held in `lock`.
+  bool finish_round_locked(std::unique_lock<std::mutex>& lock) {
+    const uint64_t round = this->rounds_started_;
+    const auto round_done = [this, round] {
+      return this->round_ended_since(round);
+    };
+    while (!round_done()) {
+      if (this->trigger_suspensions_ > 0) {
+        return false;
+      }
+      this->resume_locked();
+      // Also wakes once a pause by another thread parks every shard task,
+      // which a pause without a resume would otherwise leave parked.
+      this->evict_cv_.wait(lock, [this, &round_done] {
+        return round_done() || this->trigger_suspensions_ > 0 ||
+            (this->evict_interrupt_.load() && !this->has_running_evict());
+      });
+    }
+    return true;
+  }
+
+  // Moves a block from old_ratio's bucket to its stored score's: every later
+  // read of the block buckets the stored float, not the double it came from.
+  void move_bucket(
+      weight_type* block,
+      int sub_table_id,
+      int shard_id,
+      double old_ratio) {
+    auto& buckets = local_buckets_per_shard_per_table_[sub_table_id][shard_id];
+    buckets[get_bucket_id_from_ratio(
+        FixedBlockPool::get_feature_score_rate(block))]++;
+    remove_from_bucket(
+        sub_table_id, shard_id, get_bucket_id_from_ratio(old_ratio));
+  }
+
+  void remove_from_bucket(int sub_table_id, int shard_id, int64_t idx) {
+    auto& bucket_count =
+        local_buckets_per_shard_per_table_[sub_table_id][shard_id][idx];
+    // Never below zero: the wrapped size_t would count as -1 in the thresholds
+    // until a round's scan rebuilds the bucket, and for good in the
+    // incremental histogram. Rebuilt in each round's scan, the histogram has
+    // not counted a block ahead of the cursor yet; incrementally, an empty
+    // bucket means some path changed a block without counting it.
+    if (bucket_count == 0) {
+      if (incremental_histogram_) {
+        histogram_drift_++;
+        LOG_EVERY_N(ERROR, 10000)
+            << "Feature score histogram bucket " << idx << " of table "
+            << sub_table_id << " shard " << shard_id << " is already empty";
+      }
+      return;
+    }
+    bucket_count--;
+  }
+
   int64_t get_bucket_id_from_ratio(double ratio) {
     int64_t idx = 0;
     constexpr double EPSILON = 1e-9;
@@ -1558,8 +1873,31 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
         : 0.0;
   }
 
+  // Runs with mutex_ held at a round's first resume, before the round's shard
+  // tasks touch the histogram, and sums it without the shard locks its other
+  // writers (inserts and score changes) hold. As pause() counts no pausers,
+  // and a writer that started before the round paused nothing, that resume can
+  // come from another thread while a writer is still writing; the sums then
+  // miss or double count the rows it changes meanwhile, which shifts the
+  // round's boundary a little. Tolerated: taking the shard locks here would
+  // hold up the resume, which can run on a CUDA host callback, behind those
+  // writers.
   void compute_thresholds_from_buckets() {
     round_salt_ = mix64(++round_count_);
+    // At most once a round, as the per-event logs are rate-limited, and only
+    // when it grew.
+    if (const int64_t drift = histogram_drift_.load();
+        drift > logged_histogram_drift_) {
+      LOG(ERROR) << "Feature score histogram drift so far: " << drift
+                 << " decrements of an empty bucket or block count";
+      logged_histogram_drift_ = drift;
+    }
+    if (decay_only_round_.load()) {
+      std::ranges::fill(thresholds_, 0.0);
+      std::ranges::fill(evict_modes_, EvictMode::NONE);
+      LOG(INFO) << "[Dry Run Result] decay only, no eviction";
+      return;
+    }
     for (size_t table_id = 0; table_id < num_tables_; ++table_id) {
       int8_t enable_eviction =
           enable_eviction_for_feature_score_eviction_policy_[table_id];
@@ -1699,6 +2037,22 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
   uint64_t round_count_{static_cast<uint64_t>(
       std::chrono::system_clock::now().time_since_epoch().count())};
   uint64_t round_salt_{0};
+  // set_external_decay; decay_factor_ is the factor of the ongoing round,
+  // pending_decay_factor_ that of the next one, set by decay_feature_scores.
+  // external_decay_ and pending_decay_factor_ are guarded by mutex_.
+  bool external_decay_{false};
+  double pending_decay_factor_ = 1.0;
+  std::atomic<double> decay_factor_{1.0};
+  // The ongoing round decays by decay_factor_ rather than the per-table rates,
+  // as decided when it started: set_external_decay can switch external_decay_
+  // during it.
+  std::atomic<bool> round_external_decay_{false};
+  // The ongoing round only decays (apply_queued_decay).
+  std::atomic<bool> decay_only_round_{false};
+  // histogram_drift().
+  std::atomic<int64_t> histogram_drift_{0};
+  // The histogram_drift_ the last round logged, guarded by mutex_.
+  int64_t logged_histogram_drift_{0};
 
   const std::vector<int64_t>&
       training_id_eviction_trigger_count_; // training id num for trigger
@@ -1715,6 +2069,18 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
 
   const double threshold_calculation_bucket_stride_; // stride for bucketing
   int num_buckets_; // number of buckets for threshold calculation
+  // Opt-in: training keeps the histogram exact on every insert, score update,
+  // decay and eviction instead of rebuilding it in each round's scan, which
+  // counts twice every block inserted or rescored ahead of the scan cursor.
+  // DramKVEmbeddingCache::set_rows_with_feature_score, which inserts during
+  // paused rounds, requires it (counts_inserts_during_rounds).
+  // Const like the members above, which already make the class unassignable.
+  // NOLINTNEXTLINE(cppcoreguidelines-avoid-const-or-ref-data-members)
+  const bool incremental_histogram_ = [this] {
+    const char* value = std::getenv("KVZCH_FS_INCREMENTAL_HISTOGRAM");
+    return this->is_training_ && value != nullptr &&
+        std::string_view(value) == "1";
+  }();
 };
 
 template <typename weight_type>

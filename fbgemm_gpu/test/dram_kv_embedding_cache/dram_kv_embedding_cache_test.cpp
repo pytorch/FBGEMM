@@ -21,7 +21,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <future>
+#include <limits>
 #include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -601,6 +605,21 @@ class DramKVEmbeddingCacheTest : public ::testing::Test {
     return readTimestamp(cache, id).has_value();
   }
 
+  // Like readTimestamp, for the row's feature score.
+  std::optional<float> readFeatureScore(
+      DramKVEmbeddingCache<float>& cache,
+      int64_t id) {
+    auto& kv_store = cache.get_kv_store();
+    for (int shard = 0; shard < cache.get_num_shards(); ++shard) {
+      auto rlmap = kv_store.by(shard).rlock();
+      auto it = rlmap->find(id);
+      if (it != rlmap->end()) {
+        return FixedBlockPool::get_feature_score_rate(it->second);
+      }
+    }
+    return std::nullopt;
+  }
+
   uint32_t getTimestamp(DramKVEmbeddingCache<float>& cache, int64_t id) {
     const auto timestamp = readTimestamp(cache, id);
     EXPECT_TRUE(timestamp.has_value()) << "key " << id << " not found";
@@ -1156,6 +1175,171 @@ TEST_F(DramKVEmbeddingCacheTest, EnrichmentWritesCountTowardBoundRows) {
   EXPECT_EQ(cache->get_feature_evict()->count_bound_rows_per_table(), expected);
 }
 
+// Test: with KVZCH_FS_INCREMENTAL_HISTOGRAM, which no round rebuilds, the
+// writes that replace a stored row's score recount it: replace_scores rescores
+// keys 0-2 and a restore keys 3-4, above keys 5-9. The row count stays, and the
+// next round evicts by the new scores; counted at their old scores, keys 0-4
+// would fill the buckets the round evicts, and keys 5-9 would all stay.
+TEST_F(DramKVEmbeddingCacheTest, IncrementalHistogramRecountsReplacedScores) {
+  folly::test::EnvVarSaver env_saver;
+  setenv("KVZCH_FS_INCREMENTAL_HISTOGRAM", "1", /*overwrite=*/1);
+  constexpr int64_t kRows = 10;
+  // One-wide score buckets; a round keeps half of the rows.
+  auto feature_evict_config = c10::make_intrusive<FeatureEvictConfig>(
+      /*trigger_mode=*/static_cast<int64_t>(EvictTriggerMode::MANUAL),
+      /*trigger_strategy=*/
+      static_cast<int64_t>(EvictTriggerStrategy::BY_FEATURE_SCORE),
+      /*trigger_step_interval=*/std::nullopt,
+      /*mem_util_threshold_in_GB=*/std::nullopt,
+      /*ttls_in_mins=*/std::vector<int64_t>{0},
+      /*counter_thresholds=*/std::nullopt,
+      /*counter_decay_rates=*/std::nullopt,
+      /*feature_score_counter_decay_rates=*/std::vector<double>{1.0},
+      /*training_id_eviction_trigger_count=*/std::vector<int64_t>{kRows / 2},
+      /*training_id_keep_count=*/std::vector<int64_t>{kRows / 2},
+      /*enable_eviction_for_feature_score_eviction_policy=*/
+      std::vector<int8_t>{1},
+      /*l2_weight_thresholds=*/std::nullopt,
+      /*embedding_dims=*/std::nullopt,
+      /*threshold_calculation_bucket_stride=*/1.0,
+      /*threshold_calculation_bucket_num=*/1000);
+  auto cache = std::make_shared<DramKVEmbeddingCache<float>>(
+      EMBEDDING_DIM,
+      /*uniform_init_lower=*/-0.1,
+      /*uniform_init_upper=*/0.1,
+      feature_evict_config,
+      NUM_SHARDS,
+      /*num_threads=*/4,
+      /*row_storage_bitwidth=*/32,
+      /*backend_return_whole_row=*/false,
+      /*enable_async_update=*/false,
+      /*table_dims=*/std::nullopt,
+      /*hash_size_cumsum=*/at::tensor({0, 100000}, at::kLong),
+      /*is_training=*/true,
+      /*disable_random_init=*/true);
+  const auto write = [&](const at::Tensor& ids,
+                         const at::Tensor& scores,
+                         bool replace_scores) {
+    return cache->set_rows_with_feature_score(
+        ids,
+        at::ones({ids.size(0), EMBEDDING_DIM}, at::kFloat),
+        at::tensor({ids.size(0)}, at::kLong),
+        scores,
+        /*overwrite=*/false,
+        replace_scores,
+        /*trainer_rows=*/false);
+  };
+  // Keys 0-9 at scores 0.5-9.5.
+  write(
+      at::arange(kRows, at::kLong),
+      at::arange(kRows, at::kFloat) + 0.5,
+      /*replace_scores=*/false);
+  EXPECT_EQ(
+      write(
+          at::arange(3, at::kLong),
+          at::arange(3, at::kFloat) + 100.5,
+          /*replace_scores=*/true),
+      (kv_db::FeatureScoreWriteCounts{.skipped_existing = 3, .rescored = 3}));
+  const auto metaheader_dim =
+      static_cast<int64_t>(FixedBlockPool::get_metaheader_dim<float>());
+  auto saved = at::ones({2, metaheader_dim + EMBEDDING_DIM}, at::kFloat);
+  for (int64_t r = 0; r < 2; ++r) {
+    FixedBlockPool::set_key(saved[r].data_ptr(), 3 + r);
+    FixedBlockPool::set_feature_score_rate(saved[r].data_ptr(), 103.5f + r);
+  }
+  cache->set_kv_with_metaheader_to_storage(saved);
+
+  EXPECT_EQ(
+      cache->get_feature_evict()->count_bound_rows_per_table(),
+      std::vector<int64_t>{kRows});
+  runEvictionRound(*cache);
+  for (int64_t key = 0; key < kRows; ++key) {
+    EXPECT_EQ(hasRow(*cache, key), key < kRows / 2) << key;
+  }
+}
+
+// Test: a key past the tables' hash size fails the write before any row is
+// stored, rather than aborting in feature score eviction.
+TEST_F(DramKVEmbeddingCacheTest, FeatureScoreWritesRejectKeysPastTheTables) {
+  auto cache = makeCacheWithFeatureScoreEvict(
+      /*enable_ssd_backend=*/false, /*ttl_in_mins=*/0);
+  EXPECT_THROW(
+      cache->set_rows_with_feature_score(
+          at::tensor({5, 100000}, at::kLong),
+          at::ones({2, EMBEDDING_DIM}, at::kFloat),
+          at::tensor({2}, at::kLong),
+          at::ones({2}, at::kFloat),
+          /*overwrite=*/false,
+          /*replace_scores=*/false,
+          /*trainer_rows=*/false),
+      c10::Error);
+  EXPECT_EQ(static_cast<int64_t>(cache->get_num_rows()), 0);
+}
+
+// Test: in training, a feature score write waits out a stream write (a
+// checkpoint restore), though not a forward's laser pause, and a stream write
+// waits for a feature score write that started first, so that neither
+// interleaves its rows with the other's. Each wait is checked over a window,
+// which can miss a missing wait but fails falsely only on a stall longer than
+// kTimeout.
+TEST_F(DramKVEmbeddingCacheTest, FeatureScoreWritesAndStreamWritesWaitInTurn) {
+  auto cache = makeCache(
+      /*enable_ssd_backend=*/false, NUM_SHARDS, /*is_training=*/true);
+  const auto write = [&](int64_t id) {
+    return cache->set_rows_with_feature_score(
+        at::tensor({id}, at::kLong),
+        at::ones({1, EMBEDDING_DIM}, at::kFloat),
+        at::tensor({1}, at::kLong),
+        at::ones({1}, at::kFloat),
+        /*overwrite=*/false,
+        /*replace_scores=*/false,
+        /*trainer_rows=*/false);
+  };
+  constexpr auto kWindow = std::chrono::milliseconds(100);
+  // Bounds the waits that must end, so that a regression reports the wait that
+  // did not.
+  constexpr auto kTimeout = std::chrono::seconds(10);
+
+  // A forward's laser pause, which outlasts the stream write.
+  cache->pause_laser_write();
+  const auto stream_state = cache->pause_for_stream_write();
+  auto write_during_stream =
+      std::async(std::launch::async, [&] { return write(1); });
+  EXPECT_EQ(write_during_stream.wait_for(kWindow), std::future_status::timeout);
+  cache->resume_after_stream_write(stream_state);
+  const auto woken = write_during_stream.wait_for(kTimeout);
+  // Ends the forward's pause, which also wakes a write left asleep, so that
+  // the test ends.
+  cache->resume_laser_write();
+  EXPECT_EQ(woken, std::future_status::ready);
+  EXPECT_EQ(
+      write_during_stream.get(),
+      (kv_db::FeatureScoreWriteCounts{.inserted = 1}));
+
+  // One key, so one shard task, which holds the write until released.
+  std::promise<void> entered;
+  std::promise<void> release;
+  auto released = release.get_future().share();
+  cache->set_feature_score_write_hook_for_test([&](int /*shard_id*/) {
+    entered.set_value();
+    EXPECT_EQ(released.wait_for(kTimeout), std::future_status::ready);
+  });
+  auto write_before_stream =
+      std::async(std::launch::async, [&] { return write(2); });
+  ASSERT_EQ(entered.get_future().wait_for(kTimeout), std::future_status::ready);
+  auto stream = std::async(
+      std::launch::async, [&] { return cache->pause_for_stream_write(); });
+  EXPECT_EQ(stream.wait_for(kWindow), std::future_status::timeout);
+  release.set_value();
+  EXPECT_EQ(write_before_stream.wait_for(kTimeout), std::future_status::ready);
+  EXPECT_EQ(
+      write_before_stream.get(),
+      (kv_db::FeatureScoreWriteCounts{.inserted = 1}));
+  EXPECT_EQ(stream.wait_for(kTimeout), std::future_status::ready);
+  cache->resume_after_stream_write(stream.get());
+  cache->set_feature_score_write_hook_for_test(nullptr);
+}
+
 // Test: the write-locked refresh re-finds every row: a row evicted after the
 // caller's lookup is skipped, and a row stamped in the future is pulled back to
 // now.
@@ -1419,6 +1603,112 @@ TEST_F(
   expected_found_mask.index_fill_(0, hit_indices, 1);
   EXPECT_TRUE(at::equal(expected_weights, weights));
   EXPECT_TRUE(at::equal(expected_found_mask, found_mask));
+}
+
+// Test: a found-mask read with scores adds each found key's score, clamped at
+// 0, once, and leaves the keys it misses absent, with and without the lookup
+// prefetch and segmented shard reads.
+TEST_F(DramKVEmbeddingCacheTest, FoundMaskReadAddsScoresToTheRowsFound) {
+  // Enough keys for a segmented read; the even ones are stored, at score 1.
+  constexpr int64_t kKeys = 20000;
+  constexpr int64_t kStored = kKeys / 2;
+  const auto stored = at::arange(0, kKeys, 2, at::kLong);
+  for (const auto& [distance, segmented] :
+       std::vector<std::pair<const char*, const char*>>{
+           {"0", "0"}, {"8", "0"}, {"8", "1"}}) {
+    std::shared_ptr<DramKVEmbeddingCache<float>> cache;
+    {
+      folly::test::EnvVarSaver env_saver;
+      // Prefetch and segmented reads need the perf timing off, and segmented
+      // reads parallel sharding.
+      setenv("KVZCH_SKIP_DRAM_PERF_TIMING", "1", /*overwrite=*/1);
+      setenv("KVZCH_PARALLEL_DRAM_SHARD_INPUT", "1", /*overwrite=*/1);
+      setenv("KVZCH_DRAM_LOOKUP_PREFETCH_DISTANCE", distance, /*overwrite=*/1);
+      setenv("KVZCH_DRAM_SEGMENTED_SHARD_READS", segmented, /*overwrite=*/1);
+      cache = makeCacheWithFeatureScoreEvict(
+          /*enable_ssd_backend=*/false, /*ttl_in_mins=*/0);
+    }
+    const auto config =
+        std::string("distance ") + distance + ", segmented " + segmented;
+    ASSERT_EQ(cache->get_dram_lookup_prefetch_distance(), std::stoi(distance))
+        << config;
+    ASSERT_EQ(
+        cache->get_segmented_shard_reads_enabled(),
+        std::string_view(segmented) == "1")
+        << config;
+    cache->set_rows_with_feature_score(
+        stored,
+        at::full({kStored, EMBEDDING_DIM}, 2.5f),
+        at::tensor({kStored}, at::kLong),
+        at::ones({kStored}),
+        /*overwrite=*/false,
+        /*replace_scores=*/false,
+        /*trainer_rows=*/false);
+    // Every key once, in random order, with scores in [-1, 3).
+    auto gen = at::make_generator<at::CPUGeneratorImpl>(/*seed_in=*/23);
+    const auto ids = at::randperm(kKeys, gen, at::kLong);
+    const auto scores = at::rand({kKeys}, gen) * 4 - 1;
+    auto weights = at::full({kKeys, EMBEDDING_DIM}, -7.0f);
+    auto found = at::full({kKeys}, 7, at::kByte);
+    folly::coro::blockingWait(cache->get_kv_db_async_with_found_mask(
+        ids, weights, at::tensor({kKeys}, at::kLong), found, scores));
+
+    const auto hit = ids.remainder(2).eq(0);
+    EXPECT_TRUE(at::equal(found, hit.to(at::kByte))) << config;
+    EXPECT_TRUE(
+        at::equal(
+            weights,
+            at::where(
+                hit.unsqueeze(1),
+                at::full_like(weights, 2.5f),
+                at::full_like(weights, -7.0f))))
+        << config;
+    std::vector<float> expected(kStored, 1.0f);
+    const auto* ids_ptr = ids.const_data_ptr<int64_t>();
+    const auto* scores_ptr = scores.const_data_ptr<float>();
+    for (int64_t i = 0; i < kKeys; ++i) {
+      if (ids_ptr[i] % 2 == 0) {
+        expected[ids_ptr[i] / 2] += std::max(scores_ptr[i], 0.0f);
+      }
+    }
+    std::vector<float> actual(kStored);
+    for (int64_t i = 0; i < kStored; ++i) {
+      actual[i] = readFeatureScore(*cache, 2 * i).value_or(-1.0f);
+    }
+    EXPECT_EQ(actual, expected) << config;
+    EXPECT_EQ(static_cast<int64_t>(cache->get_num_rows()), kStored) << config;
+  }
+}
+
+// Test: without feature score eviction, a found-mask read checks its scores as
+// add_feature_scores_existing_only does, and adds none.
+TEST_F(
+    DramKVEmbeddingCacheTest,
+    FoundMaskReadChecksScoresWithoutFeatureScores) {
+  auto cache = makeCache(/*enable_ssd_backend=*/false);
+  set_kv_db_async(*cache, std::vector<int64_t>{1, 2}, /*value=*/2.5f);
+  const auto score_before = readFeatureScore(*cache, 1);
+  const auto indices = at::tensor({1, 7, 2}, at::kLong);
+  const auto count = at::tensor({3}, at::kLong);
+  auto weights = at::full({3, EMBEDDING_DIM}, -7.0f);
+  auto found = at::full({3}, 7, at::kByte);
+  const auto read = [&](const at::Tensor& scores) {
+    folly::coro::blockingWait(cache->get_kv_db_async_with_found_mask(
+        indices, weights, count, found, scores));
+  };
+
+  read(at::tensor({0.5f, 1.0f, 2.0f}));
+  EXPECT_TRUE(at::equal(found, at::tensor({1, 0, 1}, at::kByte)));
+  EXPECT_TRUE(at::equal(weights[1], at::full({EMBEDDING_DIM}, -7.0f)));
+  EXPECT_EQ(readFeatureScore(*cache, 1), score_before);
+  EXPECT_FALSE(hasRow(*cache, 7));
+  // Non-finite, too few, and not float.
+  for (const auto& scores :
+       {at::tensor({0.5f, std::numeric_limits<float>::quiet_NaN(), 2.0f}),
+        at::tensor({0.5f, 1.0f}),
+        at::tensor({1, 2, 3}, at::kLong)}) {
+    EXPECT_THROW(read(scores), c10::Error);
+  }
 }
 
 TEST_F(DramKVEmbeddingCacheTest, ParallelReadSplitsMatchLegacy) {
@@ -1941,6 +2231,22 @@ class RowWriteResTest : public DramKVEmbeddingCacheTest {
     cache.wait_row_writes_done();
   }
 
+  template <typename weight_type>
+  kv_db::FeatureScoreWriteCounts setRowsWithFeatureScore(
+      DramKVEmbeddingCache<weight_type>& cache,
+      const at::Tensor& ids,
+      const at::Tensor& rows,
+      bool trainer_rows) {
+    return cache.set_rows_with_feature_score(
+        ids,
+        rows,
+        at::tensor({ids.size(0)}, at::kLong),
+        at::ones({ids.size(0)}, at::kFloat),
+        /*overwrite=*/false,
+        /*replace_scores=*/false,
+        trainer_rows);
+  }
+
   const std::shared_ptr<RecordingTrainingPs> training_ps_ =
       std::make_shared<RecordingTrainingPs>();
   std::shared_ptr<apache::thrift::ScopedServerInterfaceThread>
@@ -2016,6 +2322,132 @@ TEST_F(RowWriteResTest, StoresAndStreamsNothingWhenACheckpointLoadStartsFirst) {
   EXPECT_FALSE(hasRow(*cache, 10));
   EXPECT_TRUE(
       at::equal(training_ps_->received_ids(), at::tensor({500}, at::kLong)));
+}
+
+// Test: set_rows_with_feature_score streams the rows it stores, so not 20,
+// which it keeps without overwrite, nor 14's zero row. Without
+// KVZCH_ROW_WRITE_RES it stores the trainer's rows (30, 31) but streams none of
+// them; their write comes first, so it can miss a late stream of them but never
+// fails falsely.
+TEST_F(RowWriteResTest, FeatureScoreWritesStreamTheRowsTheyStore) {
+  folly::test::EnvVarSaver env_saver;
+  unsetenv("KVZCH_ROW_WRITE_RES");
+  auto cache = makeResCache();
+  cache
+      ->set_kv_db_async_on_enrichment_executor(
+          at::tensor({20}, at::kLong),
+          at::ones({1, EMBEDDING_DIM}, at::kFloat),
+          at::tensor({1}, at::kLong),
+          cache->laser_write_epoch())
+      .get();
+
+  setRowsWithFeatureScore(
+      *cache,
+      at::tensor({30, 31}, at::kLong),
+      at::ones({2, EMBEDDING_DIM}, at::kFloat),
+      /*trainer_rows=*/true);
+  EXPECT_EQ(
+      setRowsWithFeatureScore(
+          *cache, row_write_ids_, row_write_rows_, /*trainer_rows=*/false),
+      (kv_db::FeatureScoreWriteCounts{
+          .inserted = 4, .skipped_existing = 1, .skipped_zero = 1}));
+
+  ASSERT_EQ(training_ps_->wait_for_received_rows(4), 4);
+  EXPECT_TRUE(
+      at::equal(training_ps_->received_ids(), row_write_ids_.slice(0, 0, 4)));
+  EXPECT_TRUE(
+      at::equal(training_ps_->received_rows(), row_write_rows_.slice(0, 0, 4)));
+  EXPECT_TRUE(hasRow(*cache, 30));
+}
+
+// Test: with KVZCH_ROW_WRITE_RES the trainer's rows stream as the others do.
+TEST_F(RowWriteResTest, FeatureScoreWritesStreamTrainerRowsWithRowWriteRes) {
+  folly::test::EnvVarSaver env_saver;
+  setenv("KVZCH_ROW_WRITE_RES", "1", /*overwrite=*/1);
+  auto cache = makeResCache();
+
+  setRowsWithFeatureScore(
+      *cache,
+      row_write_ids_.slice(0, 0, 4),
+      row_write_rows_.slice(0, 0, 4),
+      /*trainer_rows=*/true);
+
+  ASSERT_EQ(training_ps_->wait_for_received_rows(4), 4);
+  EXPECT_TRUE(
+      at::equal(training_ps_->received_ids(), row_write_ids_.slice(0, 0, 4)));
+  EXPECT_TRUE(
+      at::equal(training_ps_->received_rows(), row_write_rows_.slice(0, 0, 4)));
+}
+
+// Test: a shard task that fails after its writes fails the call, which still
+// streams every row stored, the failed task's included.
+TEST_F(RowWriteResTest, FeatureScoreWritesStreamTheRowsStoredBeforeAFailure) {
+  folly::test::EnvVarSaver env_saver;
+  unsetenv("KVZCH_ROW_WRITE_RES");
+  auto cache = makeResCache();
+  const auto ids = row_write_ids_.slice(0, 0, 4);
+  const auto rows = row_write_rows_.slice(0, 0, 4);
+  const int failed_shard =
+      kv_db_utils::hash_shard(ids[0].item<int64_t>(), NUM_SHARDS);
+  cache->set_feature_score_write_hook_for_test([failed_shard](int shard_id) {
+    if (shard_id == failed_shard) {
+      throw std::runtime_error("shard task failed");
+    }
+  });
+
+  EXPECT_THROW(
+      setRowsWithFeatureScore(*cache, ids, rows, /*trainer_rows=*/false),
+      std::runtime_error);
+
+  ASSERT_EQ(training_ps_->wait_for_received_rows(4), 4);
+  EXPECT_TRUE(at::equal(training_ps_->received_ids(), ids));
+  EXPECT_TRUE(at::equal(training_ps_->received_rows(), rows));
+}
+
+// Test: an int8_storage table streams the rows it stores as reads decode them
+// from their INT8 encoding, which differ from the rows written.
+TEST_F(RowWriteResTest, Int8FeatureScoreWritesStreamTheDecodedRows) {
+  auto cache = std::make_shared<DramKVEmbeddingCache<at::Half>>(
+      EMBEDDING_DIM,
+      /*uniform_init_lower=*/-0.1,
+      /*uniform_init_upper=*/0.1,
+      /*feature_evict_config=*/std::nullopt,
+      NUM_SHARDS,
+      /*num_threads=*/4,
+      /*row_storage_bitwidth=*/16,
+      /*backend_return_whole_row=*/false,
+      /*enable_async_update=*/false,
+      /*table_dims=*/std::nullopt,
+      /*hash_size_cumsum=*/at::tensor({0, 100000}, at::kLong),
+      /*is_training=*/true,
+      /*disable_random_init=*/true,
+      /*enable_raw_embedding_streaming=*/true,
+      /*res_store_shards=*/1,
+      /*res_server_port=*/0,
+      /*table_names=*/std::vector<std::string>{"t"},
+      /*table_offsets=*/std::vector<int64_t>{0},
+      /*table_sizes=*/std::vector<int64_t>{0, 100000},
+      /*enrichment_config=*/std::nullopt,
+      /*enable_ssd_backend=*/false,
+      c10::make_intrusive<RowStorageConfig>(
+          EMBEDDING_DIM,
+          /*serving_qdq_bit_rate=*/0,
+          /*serving_qdq_group_size=*/0,
+          /*packed_storage=*/false,
+          /*int8_storage=*/true));
+  const auto ids = row_write_ids_.slice(0, 0, 4);
+  auto gen = at::make_generator<at::CPUGeneratorImpl>(/*seed_in=*/31);
+  const auto rows = at::randn({4, EMBEDDING_DIM}, gen).to(at::kHalf);
+
+  setRowsWithFeatureScore(*cache, ids, rows.clone(), /*trainer_rows=*/false);
+
+  auto stored = at::empty_like(rows);
+  folly::coro::blockingWait(
+      cache->get_kv_db_async(ids, stored, at::tensor({4}, at::kLong)));
+  ASSERT_EQ(training_ps_->wait_for_received_rows(4), 4);
+  EXPECT_TRUE(at::equal(training_ps_->received_ids(), ids));
+  EXPECT_TRUE(at::equal(training_ps_->received_rows().to(at::kHalf), stored));
+  EXPECT_FALSE(at::equal(stored, rows));
 }
 
 } // namespace kv_mem

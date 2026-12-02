@@ -366,6 +366,8 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
           kv_store_,
           sub_table_hash_cumsum_,
           is_training_);
+      feature_score_evict_ = dynamic_cast<FeatureScoreBasedEvict<weight_type>*>(
+          feature_evict_.get());
     }
     if (packed_) {
       check_packed_storage_supported();
@@ -718,8 +720,10 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
         laser_write_epoch_.fetch_add(1);
         if (!laser_paused_for_forward_) {
           laser_write_interrupt_.store(false);
-          laser_write_cv_.notify_all();
         }
+        // Wakes begin_external_write() too, which a forward's pause does not
+        // hold off.
+        laser_write_cv_.notify_all();
       }
     }
     if (state.eviction_suspended && feature_evict_) {
@@ -854,15 +858,10 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                             hbm_take_tombstone_locked(shard_id, id);
                             local_write_allocate_total_duration +=
                                 perf_now_usec() - before_alloc_ts;
-                            if (is_eviction_enabled()) {
-                              auto* feature_score_evict = dynamic_cast<
-                                  FeatureScoreBasedEvict<weight_type>*>(
-                                  feature_evict_.get());
-                              if (feature_score_evict) {
-                                feature_score_evict
-                                    ->update_feature_score_statistics(
-                                        block, 0, shard_id, true);
-                              }
+                            if (feature_score_evict_ != nullptr) {
+                              feature_score_evict_
+                                  ->update_feature_score_statistics(
+                                      block, 0, shard_id, true);
                             }
                           }
                           if (is_eviction_enabled() &&
@@ -1075,15 +1074,10 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                               FixedBlockPool::set_key(block, id);
                               wlmap->insert({id, block});
                               hbm_take_tombstone_locked(shard_id, id);
-                              if (is_eviction_enabled()) {
-                                auto* feature_score_evict = dynamic_cast<
-                                    FeatureScoreBasedEvict<weight_type>*>(
-                                    feature_evict_.get());
-                                if (feature_score_evict) {
-                                  feature_score_evict
-                                      ->update_feature_score_statistics(
-                                          block, 0, shard_id, true);
-                                }
+                              if (feature_score_evict_ != nullptr) {
+                                feature_score_evict_
+                                    ->update_feature_score_statistics(
+                                        block, 0, shard_id, true);
                               }
                             }
                             write_payload(
@@ -2050,11 +2044,7 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     }
 
     CHECK_EQ(engege_rates.scalar_type(), at::ScalarType::Float);
-    auto* feature_score_evict =
-        dynamic_cast<FeatureScoreBasedEvict<weight_type>*>(
-            feature_evict_.get());
-
-    if (feature_score_evict == nullptr) {
+    if (feature_score_evict_ == nullptr) {
       auto duration = perf_now_usec() - start_ts;
       metadata_write_total_duration_ += duration;
       // Not a feature score based eviction
@@ -2072,12 +2062,8 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     for (const auto& [shard_id, indexes] : shardid_to_indexes) {
       futures.emplace_back(
           folly::via(executor_.get())
-              .thenValue([this,
-                          shard_id,
-                          indexes,
-                          indices,
-                          engege_rates,
-                          feature_score_evict](folly::Unit) {
+              .thenValue([this, shard_id, indexes, indices, engege_rates](
+                             folly::Unit) {
                 int64_t updated_id_count = 0;
                 int64_t local_write_allocate_total_duration = 0;
                 int64_t local_write_lookup_cache_total_duration = 0;
@@ -2091,7 +2077,6 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                      indexes,
                      indices,
                      engege_rates,
-                     feature_score_evict,
                      &updated_id_count,
                      &local_write_allocate_total_duration,
                      &local_write_lookup_cache_total_duration,
@@ -2122,7 +2107,7 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                               perf_now_usec() - before_lookup_cache_ts;
                           if (it != wlmap->end()) {
                             block = it->second;
-                            feature_score_evict
+                            feature_score_evict_
                                 ->update_feature_score_statistics(
                                     block, engege_rate, shard_id, false);
                             local_write_cache_miss += 1;
@@ -2135,7 +2120,7 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                             FixedBlockPool::set_feature_score_rate(
                                 block, engege_rate);
                             wlmap->insert({id, block});
-                            feature_score_evict
+                            feature_score_evict_
                                 ->update_feature_score_statistics(
                                     block, 0, shard_id, true);
                             local_write_allocate_total_duration +=
@@ -2195,6 +2180,327 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
         });
   }
 
+  void check_feature_score_writes() const override {
+    // The scores go into the block header field that feature score eviction
+    // reads; another policy reads that field as its own count or time.
+    TORCH_CHECK(
+        !is_eviction_enabled() || feature_score_evict_ != nullptr,
+        "set_rows_with_feature_score needs feature score eviction, or none");
+    // A histogram that each round's scan rebuilds counts twice a row inserted
+    // while a round is paused, ahead of its scan cursor.
+    TORCH_CHECK(
+        feature_score_evict_ == nullptr ||
+            feature_score_evict_->counts_inserts_during_rounds(),
+        "set_rows_with_feature_score needs KVZCH_FS_INCREMENTAL_HISTOGRAM=1 "
+        "for the feature score histogram of a count-bound table in training");
+  }
+
+  kv_db::FeatureScoreWriteCounts set_rows_with_feature_score(
+      const at::Tensor& indices,
+      const at::Tensor& weights,
+      const at::Tensor& count,
+      const at::Tensor& init_scores,
+      bool overwrite,
+      bool replace_scores,
+      bool trainer_rows) override {
+    TORCH_CHECK(
+        indices.device().is_cpu() && weights.device().is_cpu() &&
+            init_scores.device().is_cpu() && count.device().is_cpu(),
+        "set_rows_with_feature_score needs CPU tensors");
+    TORCH_CHECK(
+        indices.is_contiguous() && weights.is_contiguous() &&
+            init_scores.is_contiguous(),
+        "set_rows_with_feature_score needs contiguous indices, weights and "
+        "init_scores");
+    TORCH_CHECK_EQ(indices.scalar_type(), at::ScalarType::Long);
+    TORCH_CHECK_EQ(init_scores.scalar_type(), at::ScalarType::Float);
+    TORCH_CHECK_EQ(
+        weights.scalar_type(), c10::CppTypeToScalarType<weight_type>::value);
+    TORCH_CHECK_EQ(weights.dim(), 2);
+    // Same width as the enrichment write, which is what RES streaming expects.
+    TORCH_CHECK_EQ(weights.size(1), max_D_);
+    check_feature_score_writes();
+    const int64_t num_rows =
+        checked_count(count, "set_rows_with_feature_score");
+    TORCH_CHECK_LE(num_rows, indices.size(0));
+    TORCH_CHECK_LE(num_rows, weights.size(0));
+    TORCH_CHECK_LE(num_rows, init_scores.size(0));
+    if (num_rows <= 0) {
+      return {};
+    }
+    check_finite_scores(
+        init_scores, num_rows, "set_rows_with_feature_score", "init_scores");
+    check_keys_in_tables(
+        indices.const_data_ptr<int64_t>(),
+        num_rows,
+        "set_rows_with_feature_score");
+    // The serving QDQ of the table's row storage, as its other writes take;
+    // packed storage packs these fixed points as they are.
+    const auto qdq_format = serving_qdq_format();
+    const int64_t qdq_dim =
+        qdq_format.bit_rate > 0 ? written_row_storage_->dim : 0;
+    // The serving QDQ rewrites the rows written in place: the caller hands over
+    // a staging tensor. Taken once, here: mutable_data_ptr can materialize a
+    // lazily copied storage.
+    weight_type* const qdq_rows = qdq_format.bit_rate > 0
+        ? weights.mutable_data_ptr<weight_type>()
+        : nullptr;
+    // Rows actually stored, the only ones RES may see.
+    auto written = at::zeros({num_rows}, at::kByte);
+    auto* written_ptr = written.mutable_data_ptr<uint8_t>();
+    begin_external_write();
+    SCOPE_EXIT {
+      end_laser_write();
+    };
+    pause_eviction_round();
+    SCOPE_EXIT {
+      resume_eviction_round();
+    };
+    struct WriteStats {
+      kv_db::FeatureScoreWriteCounts counts;
+      serving_qdq::Stats qdq;
+      WriteStats& operator+=(const WriteStats& other) {
+        counts += other.counts;
+        qdq += other.qdq;
+        return *this;
+      }
+    };
+    auto shardid_to_indexes = shard_input(indices, count);
+    std::vector<folly::Future<WriteStats>> futures;
+    futures.reserve(shardid_to_indexes.size());
+    for (auto& [shard_id, indexes] : shardid_to_indexes) {
+      futures.emplace_back(
+          folly::via(executor_.get())
+              .thenValue([this,
+                          shard_id,
+                          indexes = std::move(indexes),
+                          &indices,
+                          &weights,
+                          &init_scores,
+                          overwrite,
+                          replace_scores,
+                          qdq_rows,
+                          qdq_format,
+                          qdq_dim,
+                          written_ptr](folly::Unit) {
+                WriteStats stats;
+                serving_qdq::Scratch scratch;
+                const int64_t width = weights.size(1);
+                const auto* indices_ptr = indices.const_data_ptr<int64_t>();
+                const auto* weights_ptr = weights.const_data_ptr<weight_type>();
+                const auto* scores_ptr = init_scores.const_data_ptr<float>();
+                auto wlmap = kv_store_.by(shard_id).wlock();
+                // For the tombstones taken before a row that fails. Success
+                // posts after the loop, outside a noexcept guard.
+                SCOPE_FAIL {
+                  hbm_post_invalidations_locked(shard_id);
+                };
+                auto* pool = kv_store_.pool_by(shard_id);
+                // A miss reads zeros anyway, so a row of zeros adds no key and
+                // replaces no row.
+                const auto is_zero = [width](const weight_type* row) {
+                  return std::all_of(row, row + width, [](weight_type v) {
+                    return static_cast<float>(v) == 0.0f;
+                  });
+                };
+                for (const auto row : indexes) {
+                  const weight_type* src = weights_ptr + row * width;
+                  const int64_t id = indices_ptr[row];
+                  const auto it = wlmap->find(id);
+                  weight_type* block =
+                      it == wlmap->end() ? nullptr : it->second;
+                  // A key promoted to the exclusive HBM tier exists too, its
+                  // MetaHeader word in its tombstone.
+                  uint64_t* const tombstone = block == nullptr
+                      ? hbm_tombstone_locked(shard_id, id)
+                      : nullptr;
+                  const bool exists = block != nullptr || tombstone != nullptr;
+                  const float score = std::max(scores_ptr[row], 0.0f);
+                  // Whatever the row: rescoring does not depend on it.
+                  if (exists && replace_scores) {
+                    if (block != nullptr) {
+                      const double old_ratio =
+                          FixedBlockPool::get_feature_score_rate(block);
+                      FixedBlockPool::set_feature_score_rate(block, score);
+                      if (feature_score_evict_ != nullptr) {
+                        feature_score_evict_->update_feature_score_bucket(
+                            block, old_ratio, shard_id);
+                      }
+                    } else {
+                      *tombstone = with_feature_score(*tombstone, score);
+                    }
+                    stats.counts.rescored++;
+                  }
+                  bool store = (!exists || overwrite) && !is_zero(src);
+                  // Only the rows written take the serving QDQ, which can
+                  // round a row of tiny values to zeros.
+                  if (store && qdq_rows != nullptr) {
+                    stats.qdq.record(round_trip_written_row(
+                        qdq_rows + row * width, qdq_dim, qdq_format, scratch));
+                    store = !is_zero(src);
+                  }
+                  if (!store) {
+                    if (exists) {
+                      stats.counts.skipped_existing++;
+                    } else {
+                      stats.counts.skipped_zero++;
+                    }
+                    continue;
+                  }
+                  if (exists) {
+                    if (block == nullptr) {
+                      // The row written replaces the HBM copy, keeping its
+                      // score, stamped now: the tombstone's time can trail the
+                      // slot's last access. No score histogram counts it: there
+                      // is none, as exclusive_hbm_register rejects feature
+                      // score eviction.
+                      block = hbm_tombstone_block_locked(
+                          pool,
+                          id,
+                          *tombstone,
+                          FixedBlockPool::current_timestamp());
+                      wlmap->insert({id, block});
+                      hbm_take_tombstone_locked(shard_id, id);
+                    }
+                    stats.counts.overwritten++;
+                  } else {
+                    block = pool->template allocate_t<weight_type>();
+                    FixedBlockPool::set_key(block, id);
+                    // Before the histogram insert, which reads it.
+                    FixedBlockPool::set_feature_score_rate(block, score);
+                    wlmap->insert({id, block});
+                    if (feature_score_evict_ != nullptr) {
+                      feature_score_evict_->update_feature_score_statistics(
+                          block, 0, shard_id, true);
+                    }
+                    stats.counts.inserted++;
+                  }
+                  if (is_eviction_enabled()) {
+                    feature_evict_->update_feature_statistics(block);
+                  }
+                  write_payload(
+                      shard_id,
+                      FixedBlockPool::data_ptr<weight_type>(block),
+                      src,
+                      width);
+                  if (enable_ssd_backend_) {
+                    pool->set_dirty(block, true);
+                  }
+                  written_ptr[row] = 1;
+                }
+                if (feature_score_write_hook_for_test_) {
+                  feature_score_write_hook_for_test_(shard_id);
+                }
+                hbm_post_invalidations_locked(shard_id);
+                return stats;
+              }));
+    }
+    WriteStats total;
+    folly::exception_wrapper error;
+    // collectAll: every task reads this frame's tensors, so all of them finish
+    // before an error is rethrown, after the rows stored, the failed task's
+    // included, are streamed.
+    for (auto& done : folly::collectAll(std::move(futures)).get()) {
+      if (done.hasException()) {
+        if (!error) {
+          error = std::move(done.exception());
+        }
+        continue;
+      }
+      total += done.value();
+    }
+    if (total.qdq.non_finite > 0 || total.qdq.not_converged > 0) {
+      XLOG(WARN) << "[DRAM KV] set_rows_with_feature_score serving_qdq "
+                 << total.qdq;
+    }
+    const bool stream = trainer_rows ? stream_trainer_row_writes_
+                                     : enable_raw_embedding_streaming_;
+    if (stream) {
+      // A failed task's rows count too, up to its failure.
+      const auto rows = written.nonzero().squeeze(1);
+      if (rows.numel() > 0) {
+        auto stream_weights = weights.index_select(0, rows);
+        if (int8_) {
+          // As reads return them, which the next checkpoint holds.
+          decode_as_int8_rows(stream_weights);
+        }
+        raw_embedding_streamer_->stream(
+            indices.index_select(0, rows),
+            stream_weights,
+            std::nullopt, /*identities*/
+            std::nullopt, /*runtime_meta*/
+            at::tensor({rows.numel()}, at::kLong),
+            false, /*require_tensor_copy - tensors already on CPU*/
+            false /*blocking_tensor_copy*/);
+      }
+    }
+    if (error) {
+      error.throw_exception();
+    }
+    return total.counts;
+  }
+
+  int64_t add_feature_scores_existing_only(
+      const at::Tensor& indices,
+      const at::Tensor& count,
+      const at::Tensor& scores) override {
+    TORCH_CHECK(
+        indices.device().is_cpu() && count.device().is_cpu() &&
+            indices.is_contiguous(),
+        "add_feature_scores_existing_only needs contiguous CPU indices and a "
+        "CPU count");
+    TORCH_CHECK_EQ(indices.scalar_type(), at::ScalarType::Long);
+    const int64_t num_keys =
+        checked_count(count, "add_feature_scores_existing_only");
+    TORCH_CHECK_LE(num_keys, indices.numel());
+    const float* const scores_ptr =
+        checked_scores(scores, num_keys, "add_feature_scores_existing_only");
+    if (scores_ptr == nullptr) {
+      return -1;
+    }
+    pause_eviction_round();
+    SCOPE_EXIT {
+      resume_eviction_round();
+    };
+    const auto* const indices_ptr = indices.const_data_ptr<int64_t>();
+    // One task per shard, which holds the shard's write lock (the score
+    // histogram is per shard), sharded and prefetched as reads are.
+    const auto update_shard =
+        [this, indices_ptr, scores_ptr](
+            int shard_id, const int64_t* positions, size_t num_positions) {
+          int64_t updated = 0;
+          auto wlmap = kv_store_.by(shard_id).wlock();
+          // Unlike set_kv_zch_eviction_metadata_async, a missing key stays
+          // missing: inserting it would make a row out of whatever the recycled
+          // block held.
+          prefetched_finds(
+              *wlmap,
+              num_positions,
+              static_cast<size_t>(dram_lookup_prefetch_distance_),
+              [&](size_t i) { return indices_ptr[positions[i]]; },
+              [](weight_type* block) {
+                __builtin_prefetch(block, /*rw=*/1, /*locality=*/1);
+              },
+              [&](size_t i, weight_type* block) {
+                if (block == nullptr) {
+                  return;
+                }
+                add_existing_feature_score(
+                    shard_id, block, scores_ptr[positions[i]]);
+                updated++;
+              });
+          return updated;
+        };
+    std::vector<folly::Future<int64_t>> futures;
+    schedule_read_shards(indices, num_keys, update_shard, futures);
+    int64_t total = 0;
+    // collectAll: every task reads the caller's tensors.
+    for (auto& updated : folly::collectAll(std::move(futures)).get()) {
+      total += updated.value();
+    }
+    return total;
+  }
+
   /// Get embeddings from kvstore.
   ///
   /// @param indices The 1D embedding index tensor, should skip on negative
@@ -2204,6 +2510,8 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
   /// returned embeddings from KVstore.
   /// @param count A single element tensor that contains the number of indices
   /// to be processed
+  /// @param scores Feature scores to add to the keys found, as
+  /// get_kv_db_async_with_found_mask adds them
   ///
   /// @return None
   folly::SemiFuture<std::vector<folly::Unit>> get_kv_db_async_impl(
@@ -2213,7 +2521,8 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
       int64_t width_offset = 0,
       std::optional<int64_t> width_length = std::nullopt,
       const std::optional<at::Tensor>& found_mask = std::nullopt,
-      bool count_tombstone_reads = false) {
+      bool count_tombstone_reads = false,
+      const std::optional<at::Tensor>& scores = std::nullopt) {
     auto read_count = count.scalar_type() == at::ScalarType::Long
         ? *(count.const_data_ptr<int64_t>())
         : *(count.const_data_ptr<int32_t>());
@@ -2222,13 +2531,11 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
       TORCH_CHECK(
           disable_random_init_,
           "Found-mask reads require random initialization to be disabled");
-      TORCH_CHECK(found_mask->device().is_cpu());
-      TORCH_CHECK_EQ(found_mask->scalar_type(), at::ScalarType::Byte);
-      TORCH_CHECK_EQ(found_mask->dim(), 1);
-      TORCH_CHECK_GE(found_mask->numel(), indices.numel());
-      TORCH_CHECK(found_mask->is_contiguous());
-      found_mask_data_ptr = found_mask->mutable_data_ptr<uint8_t>();
+      found_mask_data_ptr = checked_found_mask(*found_mask, indices.numel());
     }
+    const float* const scores_ptr = scores.has_value()
+        ? checked_scores(*scores, read_count, "get_kv_db_async_with_found_mask")
+        : nullptr;
     read_num_counts_ += read_count;
     // assuming get is called once each iteration and only by train
     // iteration(excluding state_dict)
@@ -2242,11 +2549,9 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     CHECK_LE(row_width, max_D_);
     CHECK_EQ(copy_width, row_width);
     auto before_shard_ts = perf_now_usec();
-    constexpr int64_t kMinIndicesPerParallelChunk = 4096;
     std::shared_ptr<FlatShardInput> flat_shard_input;
     folly::F14FastMap<int, std::vector<int64_t>> shardid_to_indexes;
-    if (segmented_shard_reads_ &&
-        read_count >= 2 * kMinIndicesPerParallelChunk) {
+    if (use_segmented_read(read_count)) {
       flat_shard_input = shard_input_for_read(indices, count);
     } else {
       shardid_to_indexes = shard_input(indices, count);
@@ -2298,7 +2603,8 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                                       width_offset,
                                       row_width,
                                       found_mask_data_ptr,
-                                      count_tombstone_reads](
+                                      count_tombstone_reads,
+                                      scores_ptr](
                                          int shard_id,
                                          ShardReadIndices indexes) {
       futures.emplace_back(
@@ -2311,7 +2617,8 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                           width_offset,
                           row_width,
                           found_mask_data_ptr,
-                          count_tombstone_reads](folly::Unit) {
+                          count_tombstone_reads,
+                          scores_ptr](folly::Unit) {
                 const auto* const index_positions = indexes.data();
                 const auto num_indexes = indexes.size();
                 int64_t local_read_cache_hit_copy_total_duration = 0;
@@ -2333,6 +2640,7 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                      num_indexes,
                      found_mask_data_ptr,
                      count_tombstone_reads,
+                     scores_ptr,
                      &local_read_cache_hit_copy_total_duration,
                      &local_read_fill_row_storage_total_duration,
                      &local_read_lookup_cache_total_duration,
@@ -2348,7 +2656,9 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                       auto indices_data_ptr = indices.data_ptr<index_t>();
                       auto weights_data_ptr = weights.data_ptr<weight_type>();
                       auto before_read_lock_ts = perf_now_usec();
-                      auto wlmap = kv_store_.by(shard_id).rlock();
+                      const ShardReadLock wlmap(
+                          kv_store_.by(shard_id),
+                          /*exclusive=*/scores_ptr != nullptr);
                       local_read_aquire_lock_duration =
                           perf_now_usec() - before_read_lock_ts;
 
@@ -2384,18 +2694,19 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                            use_lookup_prefetch,
                            found_mask_data_ptr,
                            count_tombstone_reads,
+                           scores_ptr,
                            &local_read_cache_hit_copy_total_duration,
                            &local_read_fill_row_storage_total_duration,
                            &local_read_missing_load,
                            &local_read_hit_load](
                               const int64_t weights_row_index,
                               const int64_t weight_idx,
-                              const weight_type* const cached_data_ptr) {
+                              weight_type* const block) {
                             if (found_mask_data_ptr != nullptr) {
                               found_mask_data_ptr[weights_row_index] =
-                                  cached_data_ptr != nullptr;
+                                  block != nullptr;
                             }
-                            if (cached_data_ptr == nullptr) {
+                            if (block == nullptr) {
                               local_read_missing_load++;
                               if (count_tombstone_reads &&
                                   hbm_rows_[shard_id].contains(weight_idx)) {
@@ -2439,7 +2750,7 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                                 perf_now_usec();
                             read_payload(
                                 shard_id,
-                                cached_data_ptr,
+                                FixedBlockPool::data_ptr<weight_type>(block),
                                 width_offset,
                                 row_width,
                                 &(weights_data_ptr
@@ -2447,119 +2758,52 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                             local_read_cache_hit_copy_total_duration +=
                                 perf_now_usec() - before_cache_hit_copy_ts;
                             local_read_hit_load++;
+                            if (scores_ptr != nullptr) {
+                              add_existing_feature_score(
+                                  shard_id,
+                                  block,
+                                  scores_ptr[weights_row_index]);
+                            }
                           };
 
-                      if (!use_lookup_prefetch) {
-                        for (size_t i = 0; i < num_indexes; ++i) {
-                          const auto weights_row_index = index_positions[i];
-                          const auto weight_idx =
-                              int64_t(indices_data_ptr[weights_row_index]);
-                          const auto before_lookup_cache_ts = perf_now_usec();
-                          const auto cached_iter = wlmap->find(weight_idx);
-                          local_read_lookup_cache_total_duration +=
-                              perf_now_usec() - before_lookup_cache_ts;
-                          copy_or_fill_row(
-                              weights_row_index,
-                              weight_idx,
-                              cached_iter == wlmap->end()
-                                  ? nullptr
-                                  : FixedBlockPool::data_ptr<weight_type>(
-                                        cached_iter->second));
-                        }
-                        return;
-                      }
-
-                      constexpr size_t kMaxLookupPrefetchDistance = 64;
-                      using LookupTokens = std::array<
-                          folly::F14HashToken,
-                          kMaxLookupPrefetchDistance>;
-                      LookupTokens tokens;
-                      std::array<const weight_type*, kMaxLookupPrefetchDistance>
-                          prefetched_rows;
-                      std::array<int64_t, kMaxLookupPrefetchDistance>
-                          prefetched_row_indices;
-                      std::array<int64_t, kMaxLookupPrefetchDistance>
-                          prefetched_weight_indices;
-                      const auto prefetch_distance = std::min(
-                          static_cast<size_t>(dram_lookup_prefetch_distance_),
-                          num_indexes);
-                      for (size_t i = 0; i < prefetch_distance; ++i) {
-                        const auto weight_idx =
-                            int64_t(indices_data_ptr[index_positions[i]]);
-                        tokens[i] = wlmap->prehash(weight_idx);
-                        wlmap->prefetch(tokens[i]);
-                      }
-                      for (size_t i = 0; i < num_indexes + prefetch_distance;
-                           ++i) {
-                        const auto token_index = i % prefetch_distance;
-                        if (i >= prefetch_distance) {
-                          copy_or_fill_row(
-                              prefetched_row_indices[token_index],
-                              prefetched_weight_indices[token_index],
-                              prefetched_rows[token_index]);
-                        }
-                        if (i >= num_indexes) {
-                          continue;
-                        }
-
-                        const auto weights_row_index = index_positions[i];
-                        const auto weight_idx =
-                            int64_t(indices_data_ptr[weights_row_index]);
-                        const auto before_lookup_cache_ts = perf_now_usec();
-                        const auto cached_iter =
-                            wlmap->find(tokens[token_index], weight_idx);
-                        local_read_lookup_cache_total_duration +=
-                            perf_now_usec() - before_lookup_cache_ts;
-                        const weight_type* cached_data_ptr = nullptr;
-                        if (cached_iter != wlmap->end()) {
-                          cached_data_ptr =
-                              FixedBlockPool::data_ptr<weight_type>(
-                                  cached_iter->second);
-                          constexpr size_t kCacheLineBytes = 64;
-                          const auto* const row_bytes =
-                              reinterpret_cast<const char*>(
-                                  cached_data_ptr + width_offset);
-                          if (packed_ || int8_) {
-                            // Every line the payload touches: a payload
-                            // shorter than its block often straddles one
-                            // more line than its length suggests.
-                            const auto first =
-                                reinterpret_cast<uintptr_t>(row_bytes) &
-                                ~(kCacheLineBytes - 1);
-                            const auto end =
-                                reinterpret_cast<uintptr_t>(row_bytes) +
-                                payload_end_bytes() -
-                                sizeof(FixedBlockPool::MetaHeader);
-                            for (auto line = first; line < end;
-                                 line += kCacheLineBytes) {
+                      prefetched_finds(
+                          *wlmap,
+                          num_indexes,
+                          use_lookup_prefetch
+                              ? static_cast<size_t>(
+                                    dram_lookup_prefetch_distance_)
+                              : 0,
+                          [&](size_t i) {
+                            return int64_t(
+                                indices_data_ptr[index_positions[i]]);
+                          },
+                          [&](const weight_type* block) {
+                            if (scores_ptr != nullptr) {
+                              // The MetaHeader the score is added to.
                               __builtin_prefetch(
-                                  // NOLINTNEXTLINE(performance-no-int-to-ptr)
-                                  reinterpret_cast<const char*>(line),
-                                  /*rw=*/0,
-                                  /*locality=*/1);
+                                  block, /*rw=*/1, /*locality=*/1);
                             }
-                          } else {
-                            const auto bytes_to_copy =
-                                static_cast<size_t>(row_width) *
-                                sizeof(weight_type);
-                            for (size_t byte = 0; byte < bytes_to_copy;
-                                 byte += kCacheLineBytes) {
-                              __builtin_prefetch(
-                                  row_bytes + byte, /*rw=*/0, /*locality=*/1);
-                            }
-                          }
-                        }
-                        prefetched_row_indices[token_index] = weights_row_index;
-                        prefetched_weight_indices[token_index] = weight_idx;
-                        prefetched_rows[token_index] = cached_data_ptr;
-                        const auto next = i + prefetch_distance;
-                        if (next < num_indexes) {
-                          const auto next_weight_idx =
-                              int64_t(indices_data_ptr[index_positions[next]]);
-                          tokens[token_index] = wlmap->prehash(next_weight_idx);
-                          wlmap->prefetch(tokens[token_index]);
-                        }
-                      }
+                            const auto* const row_bytes =
+                                reinterpret_cast<const char*>(
+                                    FixedBlockPool::data_ptr<weight_type>(
+                                        block) +
+                                    width_offset);
+                            prefetch_lines(
+                                row_bytes,
+                                packed_ || int8_
+                                    ? payload_end_bytes() -
+                                        sizeof(FixedBlockPool::MetaHeader)
+                                    : static_cast<size_t>(row_width) *
+                                        sizeof(weight_type));
+                          },
+                          [&](size_t i, weight_type* block) {
+                            const auto weights_row_index = index_positions[i];
+                            copy_or_fill_row(
+                                weights_row_index,
+                                int64_t(indices_data_ptr[weights_row_index]),
+                                block);
+                          },
+                          &local_read_lookup_cache_total_duration);
                     });
                 return std::tuple{
                     local_read_lookup_cache_total_duration,
@@ -2685,11 +2929,14 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
       const at::Tensor& indices,
       const at::Tensor& weights,
       const at::Tensor& count,
-      const at::Tensor& found_mask) override {
+      const at::Tensor& found_mask,
+      const std::optional<at::Tensor>& scores) override {
     // A zero mask entry makes the corresponding weights row invalid. Leave
     // that row untouched so callers can reuse scratch storage without a full
     // clear; consumers must gate every read of weights on found_mask. Entries
-    // at positions >= count remain untouched in both tensors.
+    // at positions >= count remain untouched in both tensors. Scores are
+    // added to the rows found under the shard write lock, in the same pass;
+    // the lock serializes the read splits of a shard.
     return get_kv_db_async_impl(
         indices,
         weights,
@@ -2697,7 +2944,18 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
         0,
         std::nullopt,
         found_mask,
-        /*count_tombstone_reads=*/hbm_.has_value());
+        /*count_tombstone_reads=*/hbm_.has_value(),
+        scores);
+  }
+
+  /// get_kv_db_async_with_found_mask that adds no scores.
+  folly::SemiFuture<std::vector<folly::Unit>> get_kv_db_async_with_found_mask(
+      const at::Tensor& indices,
+      const at::Tensor& weights,
+      const at::Tensor& count,
+      const at::Tensor& found_mask) {
+    return get_kv_db_async_with_found_mask(
+        indices, weights, count, found_mask, std::nullopt);
   }
 
   bool supports_found_mask_reads() const override {
@@ -2937,6 +3195,46 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     }
   }
 
+  void set_external_feature_score_decay(bool enabled) override {
+    TORCH_CHECK(
+        feature_score_evict_ != nullptr,
+        "set_external_feature_score_decay needs feature score eviction");
+    feature_score_evict_->set_external_decay(enabled);
+  }
+
+  void decay_feature_scores(double factor) override {
+    TORCH_CHECK(
+        std::isfinite(factor) && factor > 0 && factor <= 1,
+        "decay_feature_scores needs a factor in (0, 1], got ",
+        factor);
+    TORCH_CHECK(
+        feature_score_evict_ != nullptr,
+        "decay_feature_scores needs feature score eviction");
+    TORCH_CHECK(
+        feature_score_evict_->external_decay(),
+        "decay_feature_scores needs set_external_feature_score_decay(true), "
+        "else no round applies the factor");
+    feature_score_evict_->decay_feature_scores(factor);
+  }
+
+  void apply_queued_feature_score_decay() override {
+    TORCH_CHECK(
+        feature_score_evict_ != nullptr,
+        "apply_queued_feature_score_decay needs feature score eviction");
+    TORCH_CHECK(
+        feature_score_evict_->external_decay(),
+        "apply_queued_feature_score_decay needs "
+        "set_external_feature_score_decay(true)");
+    feature_score_evict_->apply_queued_decay();
+  }
+
+  double pending_feature_score_decay() override {
+    TORCH_CHECK(
+        feature_score_evict_ != nullptr,
+        "pending_feature_score_decay needs feature score eviction");
+    return feature_score_evict_->pending_feature_score_decay();
+  }
+
   // Only the field this mode reads is computed: get_num_rows() and
   // get_map_used_memsize_in_bytes() both take an rlock on every shard, which
   // contends with an in-flight eviction holding the write lock.
@@ -3068,6 +3366,27 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     return false;
   }
 
+  /// pause_ongoing_eviction() of the round only, for a writer outside the TBE:
+  /// the laser write pause belongs to the TBE's forward and backward, which a
+  /// resume_ongoing_eviction() of the writer would lift in their middle. The
+  /// round pause is one flag that counts no pausers, as between the TBE's own
+  /// gets and writes: a writer that overlaps a TBE get or backward on the table
+  /// lifts the TBE's round pause as it resumes, and the TBE's resume lifts the
+  /// writer's. The round's scan then holds each shard's write lock while the
+  /// other side's shard tasks wait for it: a cost in latency, not correctness.
+  void pause_eviction_round() {
+    if (is_training_ && feature_evict_) {
+      feature_evict_->pause();
+    }
+  }
+
+  /// resume_ongoing_eviction() of the round only, as pause_eviction_round().
+  void resume_eviction_round() {
+    if (is_training_ && feature_evict_) {
+      feature_evict_->resume();
+    }
+  }
+
   /// Pause laser write operations (called before forward/backward)
   void pause_laser_write() {
     std::unique_lock<std::mutex> lock(laser_write_mutex_);
@@ -3104,6 +3423,18 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     CHECK_GT(active_laser_writers_, 0);
     --active_laser_writers_;
     laser_write_cv_.notify_all();
+  }
+
+  /// begin_laser_write() for a writer outside the TBE, ended by
+  /// end_laser_write(): waits out a stream write (a checkpoint restore), which
+  /// then waits for this writer, so that neither interleaves its rows with the
+  /// other's. Unlike a laser write, it does not wait out the laser pause of a
+  /// TBE forward.
+  void begin_external_write() {
+    std::unique_lock<std::mutex> lock(laser_write_mutex_);
+    laser_write_cv_.wait(
+        lock, [this] { return stream_laser_suspensions_ == 0; });
+    ++active_laser_writers_;
   }
 
   /// Check if laser write is interrupted (used in inner loop)
@@ -3168,6 +3499,10 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
 
   bool get_segmented_shard_reads_enabled() const {
     return segmented_shard_reads_;
+  }
+
+  int get_dram_lookup_prefetch_distance() const {
+    return dram_lookup_prefetch_distance_;
   }
 
   int64_t get_block_size() const {
@@ -3294,21 +3629,50 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
         *raw_tail_cols(own, static_cast<int64_t>(payload_end_bytes()));
   }
 
-  /// Raw payloads for HBM promotion: the INT8 rows of an int8_storage table,
-  /// or the g8 bytes of a packed_storage table's rows. Missing rows, and
-  /// packed rows kept as fp16 outside their block (which therefore stay in
-  /// DRAM), are zero-filled. All tensors must be CPU views, including
-  /// host-mapped workspaces used by CUDA callers.
+  /// Raw payloads for HBM promotion or for readers of the stored bytes: the
+  /// INT8 rows of an int8_storage table, or the g8 bytes of a packed_storage
+  /// table's rows. Missing rows, and packed rows kept as fp16 outside their
+  /// block (which therefore stay in DRAM), are zero-filled; found_mask (CPU
+  /// uint8, at least n entries), if given, gets 1 for the rows copied, 0 for
+  /// the missing rows (a key only in the exclusive HBM tier among them) and
+  /// kFoundFp16Fallback for the fp16 ones. With scores
+  /// (contiguous CPU float, finite, at least n entries), each key present,
+  /// fp16 rows included, takes its score as add_feature_scores_existing_only
+  /// adds it, in the same pass under the shard write lock; without feature
+  /// score eviction, the scores are checked and not applied, as there. All
+  /// tensors must be CPU views, including host-mapped workspaces used by CUDA
+  /// callers. With pause_eviction, pauses an ongoing eviction round and resumes
+  /// it afterwards, as set_rows_with_feature_score does: unlike a get, it
+  /// leaves the laser write pause of a TBE forward alone. A TBE get or backward
+  /// that overlaps the call lifts the call's round pause, and the call lifts
+  /// theirs: a cost in latency, not correctness (pause_eviction_round).
+  /// Prefetches dram_lookup_prefetch_distance_ lookups ahead.
   void get_int8_payloads(
       const at::Tensor& indices,
       const at::Tensor& rows,
-      const at::Tensor& count) {
+      const at::Tensor& count,
+      const std::optional<at::Tensor>& found_mask = std::nullopt,
+      const std::optional<at::Tensor>& scores = std::nullopt,
+      bool pause_eviction = true) {
     TORCH_CHECK(int8_ || packed_, "INT8 or packed DRAM storage is disabled");
     check_int8_payload_args(indices, rows, count);
     // A promotion capped at promote_max_rows passes only that many keys with
     // the uncapped miss count.
     const int64_t n = std::min<int64_t>(count.item<int64_t>(), indices.numel());
     TORCH_CHECK(n >= 0);
+    uint8_t* const found_ptr =
+        found_mask.has_value() ? checked_found_mask(*found_mask, n) : nullptr;
+    const float* const scores_ptr = scores.has_value()
+        ? checked_scores(*scores, n, "get_int8_payloads")
+        : nullptr;
+    if (pause_eviction) {
+      pause_eviction_round();
+    }
+    SCOPE_EXIT {
+      if (pause_eviction) {
+        resume_eviction_round();
+      }
+    };
     if (n == 0) {
       return;
     }
@@ -3316,29 +3680,65 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     const auto* keys = ids.const_data_ptr<int64_t>();
     auto* dst = rows.data_ptr<uint8_t>();
     const int64_t row_bytes = raw_hbm_row_bytes();
-    std::memset(dst, 0, n * row_bytes);
-    auto by_shard = shard_input(ids, at::tensor({n}, at::kLong));
-    std::vector<folly::Future<folly::Unit>> futures;
-    for (auto& [shard_id, positions] : by_shard) {
-      futures.push_back(
-          folly::via(
-              executor_.get(), [&, shard_id, positions = std::move(positions)] {
-                const auto lock = kv_store_.by(shard_id).rlock();
-                for (const auto pos : positions) {
-                  const auto it = lock->find(keys[pos]);
-                  if (it == lock->end()) {
-                    continue;
-                  }
-                  const auto* payload = reinterpret_cast<const uint8_t*>(
-                      FixedBlockPool::data_ptr<weight_type>(it->second));
-                  if (packed_ &&
-                      payload[packed_->code_bytes()] ==
-                          serving_qdq::kFallbackScale) {
-                    continue;
-                  }
-                  std::memcpy(dst + pos * row_bytes, payload, row_bytes);
+    const auto read_shard =
+        [this, keys, dst, row_bytes, found_ptr, scores_ptr](
+            int shard_id, const int64_t* positions, size_t num) {
+          const ShardReadLock lock(
+              kv_store_.by(shard_id), /*exclusive=*/scores_ptr != nullptr);
+          prefetched_finds(
+              *lock,
+              num,
+              static_cast<size_t>(dram_lookup_prefetch_distance_),
+              [&](size_t i) { return keys[positions[i]]; },
+              [&](const weight_type* block) {
+                if (scores_ptr != nullptr) {
+                  // The MetaHeader the score is added to.
+                  __builtin_prefetch(block, /*rw=*/1, /*locality=*/1);
                 }
-              }));
+                prefetch_lines(
+                    FixedBlockPool::data_ptr<weight_type>(block),
+                    static_cast<size_t>(row_bytes));
+              },
+              [&](size_t i, weight_type* block) {
+                const auto* payload = block == nullptr
+                    ? nullptr
+                    : reinterpret_cast<const uint8_t*>(
+                          FixedBlockPool::data_ptr<weight_type>(block));
+                uint8_t found = 0;
+                if (payload != nullptr) {
+                  found = packed_ &&
+                          payload[packed_->code_bytes()] ==
+                              serving_qdq::kFallbackScale
+                      ? kFoundFp16Fallback
+                      : uint8_t{1};
+                }
+                const int64_t pos = positions[i];
+                if (found == 1) {
+                  std::memcpy(dst + pos * row_bytes, payload, row_bytes);
+                } else {
+                  std::memset(dst + pos * row_bytes, 0, row_bytes);
+                }
+                if (found_ptr != nullptr) {
+                  found_ptr[pos] = found;
+                }
+                if (scores_ptr != nullptr && block != nullptr) {
+                  add_existing_feature_score(shard_id, block, scores_ptr[pos]);
+                }
+              });
+        };
+    std::vector<folly::Future<folly::Unit>> futures;
+    const size_t num_sharded =
+        schedule_read_shards(ids, n, read_shard, futures);
+    // Negative keys are in no shard.
+    if (std::cmp_less(num_sharded, n)) {
+      for (int64_t i = 0; i < n; ++i) {
+        if (keys[i] < 0) {
+          std::memset(dst + i * row_bytes, 0, row_bytes);
+          if (found_ptr != nullptr) {
+            found_ptr[i] = 0;
+          }
+        }
+      }
     }
     for (auto& done : folly::collectAll(std::move(futures)).get()) {
       done.throwUnlessValue();
@@ -3361,7 +3761,15 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
          count = std::move(count_cpu)]() mutable {
           self->hbm_run_async([&] {
             try {
-              self->get_int8_payloads(indices, rows, count);
+              // Without pausing eviction: a resume can compute the round's
+              // thresholds, which would hold up the stream.
+              self->get_int8_payloads(
+                  indices,
+                  rows,
+                  count,
+                  /*found_mask=*/std::nullopt,
+                  /*scores=*/std::nullopt,
+                  /*pause_eviction=*/false);
             } catch (...) {
               // Zero rows are skipped by the exclusive insert.
               rows.zero_();
@@ -3916,8 +4324,20 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     hbm_promotion_lock_hook_ = std::move(hook);
   }
 
+  /// Tests: runs in each shard task of set_rows_with_feature_score after its
+  /// writes, before it posts their HBM invalidations, with the shard id; an
+  /// exception fails the task.
+  void set_feature_score_write_hook_for_test(std::function<void(int)> hook) {
+    feature_score_write_hook_for_test_ = std::move(hook);
+  }
+
+  // Found-mask values besides 0 (absent) and 1 (found), which Python reads as
+  // fbgemm_gpu.tbe.ssd.ssd_config.KVFound.
   /// Found-mask value of a row whose only copy is in HBM.
   static constexpr uint8_t kFoundOnlyInHbm = 2;
+  /// Found-mask value of a packed row kept as fp16 outside its block, which
+  /// get_int8_payloads has no stored bytes of.
+  static constexpr uint8_t kFoundFp16Fallback = 3;
 
   /// [HBM rows, promoted, promotions skipped (slot no longer held the key, or
   /// the backend row changed or was evicted after the GPU read), demoted,
@@ -3979,6 +4399,172 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
  private:
   using FlatPositions = folly::small_vector<int64_t, 0>;
 
+  // Most lookups a read prefetches ahead (KVZCH_DRAM_LOOKUP_PREFETCH_DISTANCE).
+  static constexpr int kMaxLookupPrefetchDistance = 64;
+  static constexpr uintptr_t kCacheLineBytes = 64;
+  // Fewest keys a task of parallel input sharding takes.
+  static constexpr int64_t kMinIndicesPerParallelChunk = 4096;
+
+  /// A read's lock on a shard map: shared, or exclusive for a read that also
+  /// adds scores to the blocks it finds.
+  class ShardReadLock {
+   public:
+    using Shard = std::remove_reference_t<
+        decltype(std::declval<SynchronizedShardedMap<int64_t, weight_type*>&>()
+                     .by(0))>;
+
+    ShardReadLock(Shard& shard, bool exclusive) {
+      if (exclusive) {
+        exclusive_ = shard.wlock();
+      } else {
+        shared_ = shard.rlock();
+      }
+    }
+
+    const typename Shard::DataType& operator*() const {
+      return exclusive_ ? *exclusive_ : *shared_;
+    }
+
+    const typename Shard::DataType* operator->() const {
+      return &**this;
+    }
+
+   private:
+    typename Shard::WLockedPtr exclusive_;
+    typename Shard::RLockedPtr shared_;
+  };
+
+  /// Calls visit(i, block) for each i in [0, n) in order, with the block of
+  /// key_of(i) in a locked shard map, or nullptr for a key it lacks. With
+  /// distance d > 0, a key's bucket is prefetched d lookups ahead of its find,
+  /// and prefetch_block is called on the block it finds d lookups ahead of its
+  /// visit, so that the two dependent DRAM misses of a key overlap with other
+  /// keys'. With find_duration_us, adds the finds' time to it.
+  template <
+      typename Map,
+      typename KeyOf,
+      typename PrefetchBlock,
+      typename Visit>
+  void prefetched_finds(
+      const Map& map,
+      size_t n,
+      size_t distance,
+      const KeyOf& key_of,
+      const PrefetchBlock& prefetch_block,
+      const Visit& visit,
+      int64_t* find_duration_us = nullptr) const {
+    distance = std::min(
+        {distance, n, static_cast<size_t>(kMaxLookupPrefetchDistance)});
+    const auto timed_find = [&](const auto&... args) {
+      if (find_duration_us == nullptr) {
+        return map.find(args...);
+      }
+      const auto start = perf_now_usec();
+      const auto it = map.find(args...);
+      *find_duration_us += perf_now_usec() - start;
+      return it;
+    };
+    if (distance == 0) {
+      for (size_t i = 0; i < n; ++i) {
+        const auto it = timed_find(key_of(i));
+        visit(i, it == map.end() ? nullptr : it->second);
+      }
+      return;
+    }
+    std::array<folly::F14HashToken, kMaxLookupPrefetchDistance> tokens;
+    std::array<weight_type*, kMaxLookupPrefetchDistance> blocks;
+    for (size_t i = 0; i < distance; ++i) {
+      tokens[i] = map.prehash(key_of(i));
+      map.prefetch(tokens[i]);
+    }
+    for (size_t i = 0; i < n + distance; ++i) {
+      const size_t slot = i % distance;
+      if (i >= distance) {
+        visit(i - distance, blocks[slot]);
+      }
+      if (i >= n) {
+        continue;
+      }
+      const auto it = timed_find(tokens[slot], key_of(i));
+      weight_type* block = nullptr;
+      if (it != map.end()) {
+        block = it->second;
+        prefetch_block(block);
+      }
+      blocks[slot] = block;
+      const size_t next = i + distance;
+      if (next < n) {
+        tokens[slot] = map.prehash(key_of(next));
+        map.prefetch(tokens[slot]);
+      }
+    }
+  }
+
+  /// Prefetches for reading every cache line of [begin, begin + bytes): a
+  /// payload shorter than its block often straddles one more line than its
+  /// length suggests.
+  static void prefetch_lines(const void* begin, size_t bytes) {
+    const auto start = reinterpret_cast<uintptr_t>(begin);
+    for (auto line = start & ~(kCacheLineBytes - 1); line < start + bytes;
+         line += kCacheLineBytes) {
+      __builtin_prefetch(
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
+          reinterpret_cast<const char*>(line),
+          /*rw=*/0,
+          /*locality=*/1);
+    }
+  }
+
+  /// Whether a read of n keys shards them with shard_input_for_read, which
+  /// needs two chunks of kMinIndicesPerParallelChunk keys or more.
+  bool use_segmented_read(int64_t n) const {
+    return segmented_shard_reads_ && n >= 2 * kMinIndicesPerParallelChunk;
+  }
+
+  /// Shards the first n keys of `indices` as reads do, though into one task
+  /// per shard (no KVZCH_DRAM_READ_SPLITS_PER_SHARD splits), and queues
+  /// read_shard(shard_id, positions, num_positions) on executor_ into
+  /// `futures` for each shard with any. Returns the number of keys sharded:
+  /// negative keys are in no shard.
+  template <typename R, typename ReadShard>
+  size_t schedule_read_shards(
+      const at::Tensor& indices,
+      int64_t n,
+      const ReadShard& read_shard,
+      std::vector<folly::Future<R>>& futures) {
+    const auto count = at::tensor({n}, at::kLong);
+    if (use_segmented_read(n)) {
+      auto flat = shard_input_for_read(indices, count);
+      futures.reserve(num_shards_);
+      for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
+        const auto begin = flat->shard_offsets[shard_id];
+        const auto end = flat->shard_offsets[shard_id + 1];
+        if (begin != end) {
+          futures.push_back(
+              folly::via(
+                  executor_.get(), [read_shard, flat, shard_id, begin, end] {
+                    return read_shard(
+                        shard_id, flat->positions->data() + begin, end - begin);
+                  }));
+        }
+      }
+      return flat->shard_offsets.back();
+    }
+    auto by_shard = shard_input(indices, count);
+    futures.reserve(by_shard.size());
+    size_t num_sharded = 0;
+    for (auto& [shard_id, positions] : by_shard) {
+      num_sharded += positions.size();
+      futures.push_back(
+          folly::via(
+              executor_.get(),
+              [read_shard, shard_id, positions = std::move(positions)] {
+                return read_shard(shard_id, positions.data(), positions.size());
+              }));
+    }
+    return num_sharded;
+  }
+
   /// Publish encoding to round-trip rows through; bit_rate 0 means off. Only
   /// embedding payloads qualify (written_row_storage() rejects one for SID
   /// payloads, which are bit-cast integers).
@@ -4013,6 +4599,21 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
         XLOG_EVERY_MS(INFO, 60000)
             << "[EmbeddingCacheEnrich] serving_qdq " << stats;
       }
+    }
+  }
+
+  /// Round-trips the first `dim` columns of a row being written through
+  /// `format`, in place, as apply_serving_qdq does. Only fp16 rows take a
+  /// serving QDQ.
+  static serving_qdq::RowResult round_trip_written_row(
+      weight_type* row,
+      int64_t dim,
+      const serving_qdq::Format& format,
+      serving_qdq::Scratch& scratch) {
+    if constexpr (std::is_same_v<weight_type, at::Half>) {
+      return serving_qdq::round_trip_row(row, dim, format, scratch);
+    } else {
+      return serving_qdq::RowResult::kAlreadyFixed;
     }
   }
 
@@ -4494,6 +5095,22 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     }
   }
 
+  /// Rewrites the first int8_->dim columns of each row of `rows` (contiguous
+  /// CPU, of the weight type) as a read of the row's INT8 encoding returns
+  /// them.
+  void decode_as_int8_rows(at::Tensor& rows) const {
+    if constexpr (std::is_same_v<weight_type, at::Half>) {
+      const int64_t dim = int8_->dim;
+      std::vector<uint8_t> encoded(static_cast<size_t>(int8_->row_bytes()));
+      auto* data = rows.mutable_data_ptr<weight_type>();
+      for (int64_t r = 0; r < rows.size(0); ++r) {
+        weight_type* row = data + r * rows.size(1);
+        serving_qdq::encode_int8_row(row, dim, encoded.data());
+        serving_qdq::decode_int8_row(encoded.data(), dim, row);
+      }
+    }
+  }
+
   void record_int8_write(serving_qdq::Int8Result result) {
     switch (result) {
       case serving_qdq::Int8Result::kFixed:
@@ -4657,6 +5274,17 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     header.timestamp = timestamp;
     header.count = 0;
     header.used = true;
+    return FixedBlockPool::get_metaheader_raw(&header);
+  }
+
+  /// `meta` with feature score `score` in its count field.
+  static uint64_t with_feature_score(uint64_t meta, float score) {
+    FixedBlockPool::MetaHeader header{};
+    std::memcpy(
+        reinterpret_cast<char*>(&header) + sizeof(int64_t),
+        &meta,
+        sizeof(uint64_t));
+    FixedBlockPool::set_feature_score_rate(&header, score);
     return FixedBlockPool::get_metaheader_raw(&header);
   }
 
@@ -5198,6 +5826,25 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     return moved;
   }
 
+  /// A new backend block of `key`, a row leaving HBM with tombstone word
+  /// `meta`: it keeps the word's score, marked used and stamped `timestamp`.
+  /// Under the shard write lock; the caller writes its payload and inserts it.
+  static weight_type* hbm_tombstone_block_locked(
+      auto* pool,
+      int64_t key,
+      uint64_t meta,
+      uint32_t timestamp) {
+    auto* block = pool->template allocate_t<weight_type>();
+    std::memcpy(
+        reinterpret_cast<char*>(block) + sizeof(int64_t),
+        &meta,
+        sizeof(uint64_t));
+    FixedBlockPool::set_key(block, key);
+    FixedBlockPool::set_used(block, true);
+    FixedBlockPool::set_timestamp(block, timestamp);
+    return block;
+  }
+
   /// Gives `key`, a row leaving HBM with tombstone word `meta`, a backend
   /// block holding `hbm_row` (unless a write gave it one already), stamped
   /// with the later of the tombstone and HBM access times. Under the shard
@@ -5214,15 +5861,11 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     if (map.contains(key)) {
       return;
     }
-    auto* block = pool->template allocate_t<weight_type>();
-    std::memcpy(
-        reinterpret_cast<char*>(block) + sizeof(int64_t),
-        &meta,
-        sizeof(uint64_t));
-    FixedBlockPool::set_key(block, key);
-    FixedBlockPool::set_used(block, true);
-    FixedBlockPool::set_timestamp(
-        block, std::max<uint32_t>(meta_timestamp(meta), hbm_last_access));
+    auto* block = hbm_tombstone_block_locked(
+        pool,
+        key,
+        meta,
+        std::max<uint32_t>(meta_timestamp(meta), hbm_last_access));
     if (hbm_rows_are_raw_rows()) {
       copy_hbm_row_to_raw_block(hbm_row, block);
     } else {
@@ -5358,6 +6001,16 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     if (hbm_ && hbm_rows_[shard_id].erase(key) > 0) {
       hbm_pending_invalidations_[shard_id].push_back(key);
     }
+  }
+
+  /// The tombstone of `key` while its only copy is in the exclusive HBM tier,
+  /// else nullptr. Under the shard lock.
+  uint64_t* hbm_tombstone_locked(int shard_id, int64_t key) {
+    if (!hbm_) {
+      return nullptr;
+    }
+    const auto it = hbm_rows_[shard_id].find(key);
+    return it == hbm_rows_[shard_id].end() ? nullptr : &it->second;
   }
 
   void hbm_post_invalidations_locked(int shard_id) {
@@ -6044,6 +6697,34 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     folly::collect(futures).wait();
   }
 
+  // Counts a block a restore wrote: a new block, or one whose copy replaced its
+  // score of old_score with the saved one.
+  void count_restored_block(
+      weight_type* block,
+      bool new_block,
+      double old_score,
+      int shard_id) {
+    if (feature_score_evict_ == nullptr) {
+      return;
+    }
+    if (new_block) {
+      feature_score_evict_->update_feature_score_statistics(
+          block, 0, shard_id, true);
+    } else {
+      feature_score_evict_->update_feature_score_bucket(
+          block, old_score, shard_id);
+    }
+  }
+
+  // Adds score, clamped at 0, to the feature score of a block the table holds,
+  // and refreshes its timestamp. Under the shard write lock.
+  void
+  add_existing_feature_score(int shard_id, weight_type* block, float score) {
+    feature_score_evict_->add_feature_score(
+        block, std::max(score, 0.0f), shard_id);
+    feature_evict_->update_feature_statistics(block);
+  }
+
   void set_int8_rows_of_shard(
       int shard_id,
       const std::vector<int64_t>& indexes,
@@ -6064,12 +6745,14 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
       weight_type* block = nullptr;
       const auto it = wlmap->find(key);
       const bool new_block = it == wlmap->end();
+      double old_score = 0;
       if (new_block) {
         block = pool->template allocate_t<weight_type>();
         wlmap->insert({key, block});
         hbm_take_tombstone_locked(shard_id, key);
       } else {
         block = it->second;
+        old_score = FixedBlockPool::get_feature_score_rate(block);
       }
       const auto* row = src + i * row_bytes;
       if (convert) {
@@ -6097,15 +6780,7 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
       if (restamp) {
         FixedBlockPool::set_timestamp(block, restore_ts);
       }
-      if (new_block && is_eviction_enabled()) {
-        auto* feature_score_evict =
-            dynamic_cast<FeatureScoreBasedEvict<weight_type>*>(
-                feature_evict_.get());
-        if (feature_score_evict) {
-          feature_score_evict->update_feature_score_statistics(
-              block, 0, shard_id, true);
-        }
-      }
+      count_restored_block(block, new_block, old_score, shard_id);
     }
     hbm_post_invalidations_locked(shard_id);
   }
@@ -6252,8 +6927,71 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     return value != nullptr && std::string_view(value) == "1";
   }
 
+  // A count of one int64 or int32 element, as shard_input reads it.
+  static int64_t checked_count(const at::Tensor& count, std::string_view op) {
+    TORCH_CHECK(
+        count.numel() == 1 &&
+            (count.scalar_type() == at::kLong ||
+             count.scalar_type() == at::kInt),
+        op,
+        " needs a count of one int64 or int32");
+    const int64_t n = count.item<int64_t>();
+    TORCH_CHECK_GE(n, 0);
+    return n;
+  }
+
+  // NaN would pass the clamp at 0 and sort below every threshold, and +Inf
+  // would never be evicted. Of contiguous CPU float scores.
+  static void check_finite_scores(
+      const at::Tensor& scores,
+      int64_t n,
+      std::string_view op,
+      std::string_view name) {
+    const float* const data = scores.const_data_ptr<float>();
+    TORCH_CHECK(
+        std::all_of(data, data + n, [](float s) { return std::isfinite(s); }),
+        op,
+        " needs finite ",
+        name);
+  }
+
+  // Feature score eviction places a key by the table whose hash range holds
+  // it, and aborts on one past the last; negative keys are skipped.
+  void check_keys_in_tables(const int64_t* keys, int64_t n, std::string_view op)
+      const {
+    if (sub_table_hash_cumsum_.empty()) {
+      return;
+    }
+    const int64_t end = sub_table_hash_cumsum_.back();
+    const auto* const past =
+        std::find_if(keys, keys + n, [end](int64_t key) { return key >= end; });
+    TORCH_CHECK(
+        past == keys + n,
+        op,
+        " got key ",
+        *past,
+        " past the tables' hash size ",
+        end);
+  }
+
+  // The data of op's scores, checked for its first n keys, or nullptr without
+  // feature score eviction, which has no scores to add them to.
+  const float* checked_scores(
+      const at::Tensor& scores,
+      int64_t n,
+      std::string_view op) const {
+    TORCH_CHECK(
+        scores.device().is_cpu() && scores.is_contiguous(),
+        op,
+        " needs contiguous CPU scores");
+    TORCH_CHECK_EQ(scores.scalar_type(), at::ScalarType::Float);
+    TORCH_CHECK_LE(n, scores.numel());
+    check_finite_scores(scores, n, op, "scores");
+    return feature_score_evict_ == nullptr ? nullptr
+                                           : scores.const_data_ptr<float>();
+  }
+
   static int get_requested_lookup_prefetch_distance() {
-    constexpr int kMaxLookupPrefetchDistance = 64;
     const char* const value =
         std::getenv("KVZCH_DRAM_LOOKUP_PREFETCH_DISTANCE");
     if (value == nullptr || *value == '\0') {
@@ -6430,7 +7168,6 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
               ? *(count.const_data_ptr<int64_t>())
               : *(count.const_data_ptr<int32_t>());
           auto indices_data_ptr = indices.data_ptr<index_t>();
-          constexpr int64_t kMinIndicesPerParallelChunk = 4096;
           const int64_t num_chunks = parallel_shard_input_ && num_shards_ > 1
               ? std::min<int64_t>(
                     num_shards_,
@@ -6556,7 +7293,6 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
           const auto conv_count = count.scalar_type() == at::ScalarType::Long
               ? *(count.const_data_ptr<int64_t>())
               : *(count.const_data_ptr<int32_t>());
-          constexpr int64_t kMinIndicesPerParallelChunk = 4096;
           const int64_t num_chunks = std::min<int64_t>(
               num_shards_,
               (conv_count + kMinIndicesPerParallelChunk - 1) /
@@ -6974,8 +7710,11 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
 
                           weight_type* block = nullptr;
                           bool new_block = false;
+                          double old_score = 0;
                           if (it != wlmap->end()) {
                             block = it->second;
+                            old_score =
+                                FixedBlockPool::get_feature_score_rate(block);
                           } else {
                             // Key doesn't exist, allocate new block and
                             // insert.
@@ -6999,18 +7738,8 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                             pool->set_dirty(block, true);
                           }
 
-                          if (new_block) {
-                            if (is_eviction_enabled()) {
-                              auto* feature_score_evict = dynamic_cast<
-                                  FeatureScoreBasedEvict<weight_type>*>(
-                                  feature_evict_.get());
-                              if (feature_score_evict) {
-                                feature_score_evict
-                                    ->update_feature_score_statistics(
-                                        block, 0, shard_id, true);
-                              }
-                            }
-                          }
+                          count_restored_block(
+                              block, new_block, old_score, shard_id);
                         }
                         hbm_post_invalidations_locked(shard_id);
                       }
@@ -7045,6 +7774,9 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
   std::vector<int64_t> sub_table_hash_cumsum_;
   std::optional<c10::intrusive_ptr<FeatureEvictConfig>> feature_evict_config_;
   std::unique_ptr<FeatureEvict<weight_type>> feature_evict_;
+  // feature_evict_ as a FeatureScoreBasedEvict, nullptr for other policies.
+  FeatureScoreBasedEvict<weight_type>* feature_score_evict_{nullptr};
+  std::function<void(int)> feature_score_write_hook_for_test_;
   const bool is_training_;
 
   // perf stats
