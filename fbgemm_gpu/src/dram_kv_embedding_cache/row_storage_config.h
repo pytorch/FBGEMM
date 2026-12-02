@@ -21,9 +21,10 @@ struct RowStorage {
   /// without one, an enrichment config's enrichment_dim as it is.
   int64_t dim{0};
   /// Rowwise bit rate the table is published at (0 = off). When set, enrichment
-  /// writes, set_embedding_cache_rows_async and rewritten checkpoint rows
-  /// (serving_qdq_existing_rows) are stored as the values serving decodes at
-  /// that rate; set_kv_db_async stores rows as given unless packed_storage.
+  /// writes, set_embedding_cache_rows_async, set_rows_with_feature_score and
+  /// rewritten checkpoint rows (serving_qdq_existing_rows) are stored as the
+  /// values serving decodes at that rate; set_kv_db_async stores rows as given
+  /// unless packed_storage.
   int64_t serving_qdq_bit_rate{0};
   /// 0 for the rowwise publish (fp16 scale and bias); else the group size of a
   /// group-wise INT4 publish with float8_e4m3fn scales (requires

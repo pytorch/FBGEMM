@@ -10,6 +10,7 @@
 import gc
 import math
 import pickle
+import sys
 import tempfile
 import threading
 import time
@@ -27,6 +28,7 @@ from fbgemm_gpu.tbe.ssd.ssd_config import (
     EnrichmentPolicy,
     EnrichmentType,
     EvictionPolicy,
+    KVFound,
     RowStoragePolicy,
 )
 from fbgemm_gpu.tbe.ssd.training import BackendType, KVZCHParams
@@ -62,6 +64,26 @@ default_settings: dict[str, Any] = {
 # Long enough (about a second on current GPUs) that work on another stream
 # reliably runs while the held stream is still busy.
 _STREAM_HOLD_CYCLES = 2_000_000_000
+
+# Trigger and keep counts no test table reaches, so the table never evicts.
+_NEVER_EVICT_ROWS = 10**7
+
+
+def _write_counts(
+    inserted: int = 0,
+    overwritten: int = 0,
+    skipped_existing: int = 0,
+    skipped_zero: int = 0,
+    rescored: int = 0,
+) -> dict[str, int]:
+    """The counts set_rows_with_feature_score returns."""
+    return {
+        "inserted": inserted,
+        "overwritten": overwritten,
+        "skipped_existing": skipped_existing,
+        "skipped_zero": skipped_zero,
+        "rescored": rescored,
+    }
 
 
 class _HoldStreamBeforeFill(TorchFunctionMode):
@@ -112,6 +134,7 @@ class SSDCheckpointTest(unittest.TestCase):
         disable_random_init: bool = False,
         enable_blob_db: bool = False,
         backend_return_whole_row: bool = False,
+        row_storage_config: object | None = None,
     ) -> object:
         if backend_type == BackendType.SSD:
             assert ssd_directory
@@ -185,6 +208,7 @@ class SSDCheckpointTest(unittest.TestCase):
                 hash_size_cumsum=hash_size_cumsum,
                 backend_return_whole_row=backend_return_whole_row,
                 disable_random_init=disable_random_init,
+                row_storage_config=row_storage_config,
             )
         elif backend_type == BackendType.DRAM_SSD:
             eviction_config = None
@@ -1805,6 +1829,730 @@ class SSDCheckpointTest(unittest.TestCase):
         self.assertTrue(full_duration_ms.item() > 0)
         self.assertTrue(exec_duration_ms.item() >= 0)
         self.assertTrue(all(eviction_threshold_with_dry_run > 0))
+
+    def _feature_score_cache(
+        self,
+        max_D: int,
+        E: int,
+        trigger: int = _NEVER_EVICT_ROWS,
+        keep: int = _NEVER_EVICT_ROWS,
+        row_storage_config: object | None = None,
+        incremental_histogram: bool = True,
+    ) -> object:
+        """A count-bound feature score table, with the incremental histogram
+        that set_rows_with_feature_score needs unless incremental_histogram is
+        False."""
+        env = {"KVZCH_FS_INCREMENTAL_HISTOGRAM": "1" if incremental_histogram else ""}
+        with patch.dict("os.environ", env):
+            return self.generate_fbgemm_kv_backend(
+                max_D=max_D,
+                weight_precision=SparseType.FP16,
+                enable_l2=False,
+                feature_dims=torch.tensor([max_D], dtype=torch.int64),
+                hash_size_cumsum=torch.tensor([0, E], dtype=torch.int64),
+                backend_type=BackendType.DRAM,
+                eviction_policy=EvictionPolicy(
+                    eviction_trigger_mode=4,  # id count
+                    eviction_strategy=5,  # feature score
+                    feature_score_counter_decay_rates=[1.0],
+                    training_id_eviction_trigger_count=[trigger],
+                    training_id_keep_count=[keep],
+                    ttls_in_mins=[0],
+                    threshold_calculation_bucket_stride=0.01,
+                    threshold_calculation_bucket_num=100000,
+                    interval_for_insufficient_eviction_s=0,
+                    interval_for_sufficient_eviction_s=0,
+                    interval_for_feature_statistics_decay_s=10000,
+                    enable_eviction_for_feature_score_eviction_policy=[True],
+                ),
+                disable_random_init=True,
+                row_storage_config=row_storage_config,
+            )
+
+    @staticmethod
+    def _feature_scores(dram_kv_backend: object, keys: torch.Tensor) -> torch.Tensor:
+        metadata = dram_kv_backend.get_kv_zch_eviction_metadata_by_snapshot(
+            keys, torch.tensor([keys.numel()]), None
+        )
+        return ((metadata >> 32) & 0x7FFFFFFF).to(torch.int32).view(torch.float32)
+
+    def _check_round_keeps_top_scores(
+        self,
+        dram_kv_backend: object,
+        keys: torch.Tensor,
+        scores: torch.Tensor,
+        max_D: int,
+        E: int,
+        keep: int,
+    ) -> None:
+        """Runs an eviction round as a cache-mode TBE does, and checks that it
+        keeps about `keep` of `keys`, those with the top `scores`."""
+        # A round evicts a hashed share of its boundary bucket, which at
+        # _feature_score_cache's stride 0.01 holds a row or two of these tests'
+        # 1200 scores over a range of 100. Only those rows sway the kept count,
+        # and only that bucket holds both kept and evicted scores, less than a
+        # stride apart: the slacks leave a wide margin over both.
+        kept_count_slack, score_overlap_slack = 20, 0.02
+        # Nothing writes back, so gets resume rounds.
+        dram_kv_backend.set_resume_eviction_after_get(True)
+        n = keys.numel()
+        self.coordinated_maybe_evict(dram_kv_backend)
+        dram_kv_backend.get(
+            keys, torch.empty(n, max_D, dtype=torch.float16), torch.tensor([n])
+        )
+        dram_kv_backend.wait_until_eviction_done()
+        kept = set(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist())
+        self.assertLessEqual(abs(len(kept) - keep), kept_count_slack)
+        kept_mask = torch.tensor([k in kept for k in keys.tolist()])
+        self.assertGreater(
+            scores[kept_mask].min(), scores[~kept_mask].max() - score_overlap_slack
+        )
+
+    def test_dram_kv_set_rows_with_feature_score(self) -> None:
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([3, 7, 11, 19], dtype=torch.int64)
+        rows = torch.randn(4, max_D, dtype=torch.float16)
+        rows[2] = 0
+        stats = dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            rows.clone(),
+            torch.tensor([4]),
+            torch.tensor([0.5, 1.5, 2.5, -1.0]),
+            False,
+        )
+        self.assertEqual(stats, _write_counts(inserted=3, skipped_zero=1))
+        out = torch.empty(4, max_D, dtype=torch.float16)
+        dram_kv_backend.get(keys, out, torch.tensor([4]))
+        torch.testing.assert_close(out, rows)
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys[[0, 1, 3]]),
+            torch.tensor([0.5, 1.5, 0.0]),
+        )
+
+    def test_dram_kv_set_rows_with_feature_score_overwrite(self) -> None:
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([3, 7], dtype=torch.int64)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            torch.randn(2, max_D, dtype=torch.float16),
+            torch.tensor([2]),
+            torch.tensor([0.5, 1.5]),
+            False,
+        )
+        # Existing rows are only replaced with overwrite, and keep their score.
+        new_rows = torch.randn(2, max_D, dtype=torch.float16)
+        stats = dram_kv_backend.set_rows_with_feature_score(
+            keys, new_rows.clone(), torch.tensor([2]), torch.ones(2), False
+        )
+        self.assertEqual(stats, _write_counts(skipped_existing=2))
+        # trainer_rows only decides whether the rows go to RES, which is off here.
+        stats = dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            new_rows.clone(),
+            torch.tensor([2]),
+            torch.ones(2),
+            True,
+            trainer_rows=True,
+        )
+        self.assertEqual(stats, _write_counts(overwritten=2))
+        out = torch.empty(2, max_D, dtype=torch.float16)
+        dram_kv_backend.get(keys, out, torch.tensor([2]))
+        torch.testing.assert_close(out, new_rows)
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([0.5, 1.5])
+        )
+
+    def test_dram_kv_set_rows_with_feature_score_zero_rows_replace_no_row(
+        self,
+    ) -> None:
+        """A row of zeros, which reads as a miss anyway, adds no key and replaces
+        no stored row, with overwrite too, while a stored key still takes its new
+        score."""
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([3, 7], dtype=torch.int64)
+        rows = torch.randn(2, max_D, dtype=torch.float16)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys, rows.clone(), torch.tensor([2]), torch.tensor([0.5, 1.5]), False
+        )
+        stats = dram_kv_backend.set_rows_with_feature_score(
+            torch.tensor([3, 7, 11], dtype=torch.int64),
+            torch.zeros(3, max_D, dtype=torch.float16),
+            torch.tensor([3]),
+            torch.tensor([4.0, 2.0, 1.0]),
+            True,
+            replace_scores=True,
+        )
+        self.assertEqual(
+            stats, _write_counts(skipped_existing=2, skipped_zero=1, rescored=2)
+        )
+        out = torch.empty(2, max_D, dtype=torch.float16)
+        dram_kv_backend.get(keys, out, torch.tensor([2]))
+        torch.testing.assert_close(out, rows)
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([4.0, 2.0])
+        )
+        self.assertEqual(
+            sorted(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist()),
+            keys.tolist(),
+        )
+
+    def test_dram_kv_set_rows_with_feature_score_rejects_bad_args(self) -> None:
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([3, 7], dtype=torch.int64)
+        rows = torch.randn(2, max_D, dtype=torch.float16)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys, rows.clone(), torch.tensor([2]), torch.tensor([0.5, 1.5]), False
+        )
+        for score in (float("nan"), float("inf")):
+            with self.assertRaisesRegex(RuntimeError, "finite init_scores"):
+                dram_kv_backend.set_rows_with_feature_score(
+                    keys,
+                    rows.clone(),
+                    torch.tensor([2]),
+                    torch.tensor([1.0, score]),
+                    True,
+                )
+        # A count of one non-negative int64 or int32.
+        for count in (
+            torch.tensor([], dtype=torch.int64),
+            torch.tensor([2], dtype=torch.uint8),
+            torch.tensor([-1]),
+        ):
+            with self.assertRaises(RuntimeError):
+                dram_kv_backend.set_rows_with_feature_score(
+                    keys, rows.clone(), count, torch.ones(2), True
+                )
+        # A key past the table, which feature score eviction cannot place.
+        with self.assertRaisesRegex(RuntimeError, "past the tables' hash size"):
+            dram_kv_backend.set_rows_with_feature_score(
+                torch.tensor([5, E], dtype=torch.int64),
+                rows.clone(),
+                torch.tensor([2]),
+                torch.ones(2),
+                True,
+            )
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([0.5, 1.5])
+        )
+        self.assertEqual(
+            sorted(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist()),
+            sorted(keys.tolist()),
+        )
+
+    def test_dram_kv_set_rows_with_feature_score_needs_the_incremental_histogram(
+        self,
+    ) -> None:
+        """A histogram rebuilt in each round's scan would count twice the rows
+        inserted ahead of a paused round's cursor. check_feature_score_writes
+        says so before the first write."""
+        dram_kv_backend = self._feature_score_cache(
+            8, 1000, incremental_histogram=False
+        )
+        with self.assertRaisesRegex(RuntimeError, "KVZCH_FS_INCREMENTAL_HISTOGRAM"):
+            dram_kv_backend.check_feature_score_writes()
+        with self.assertRaisesRegex(RuntimeError, "KVZCH_FS_INCREMENTAL_HISTOGRAM"):
+            dram_kv_backend.set_rows_with_feature_score(
+                torch.tensor([3], dtype=torch.int64),
+                torch.ones(1, 8, dtype=torch.float16),
+                torch.tensor([1]),
+                torch.ones(1),
+                False,
+            )
+        self._feature_score_cache(8, 1000).check_feature_score_writes()
+
+    def test_dram_kv_set_rows_with_feature_score_replaces_scores(self) -> None:
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([3, 7], dtype=torch.int64)
+        rows = torch.randn(2, max_D, dtype=torch.float16)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys, rows.clone(), torch.tensor([2]), torch.tensor([0.5, 1.5]), False
+        )
+        # The stored keys take the new scores and keep their rows; a new key is
+        # inserted at its score.
+        all_keys = torch.tensor([3, 7, 11], dtype=torch.int64)
+        new_rows = torch.randn(3, max_D, dtype=torch.float16)
+        stats = dram_kv_backend.set_rows_with_feature_score(
+            all_keys,
+            new_rows.clone(),
+            torch.tensor([3]),
+            torch.tensor([4.0, -1.0, 2.0]),
+            False,
+            replace_scores=True,
+        )
+        self.assertEqual(
+            stats, _write_counts(inserted=1, skipped_existing=2, rescored=2)
+        )
+        out = torch.empty(3, max_D, dtype=torch.float16)
+        dram_kv_backend.get(all_keys, out, torch.tensor([3]))
+        torch.testing.assert_close(out, torch.cat([rows, new_rows[2:]]))
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, all_keys),
+            torch.tensor([4.0, 0.0, 2.0]),
+        )
+        # With overwrite, the rows too.
+        stats = dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            new_rows[:2].clone(),
+            torch.tensor([2]),
+            torch.tensor([6.0, 8.0]),
+            True,
+            replace_scores=True,
+        )
+        self.assertEqual(stats, _write_counts(overwritten=2, rescored=2))
+        out = torch.empty(2, max_D, dtype=torch.float16)
+        dram_kv_backend.get(keys, out, torch.tensor([2]))
+        torch.testing.assert_close(out, new_rows[:2])
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([6.0, 8.0])
+        )
+
+    def test_dram_kv_incremental_histogram_counts_changed_scores(self) -> None:
+        """Rescoring writes, adds and scored reads move the histogram buckets of
+        the rows they score."""
+        torch.manual_seed(0)
+        max_D, E, n, trigger, keep = 8, 100000, 1200, 1000, 800
+        keys = torch.randperm(E)[:n].to(torch.int64)
+        scores = torch.rand(n) * 100
+        # Lifts the lower half above the upper half. Only a histogram that
+        # moved their buckets puts the round's boundary among the new scores:
+        # the insert scores' boundary is below them all, so nothing would go.
+        added = (scores < 50).float() * 100
+
+        def rescore(backend: object) -> None:
+            backend.set_rows_with_feature_score(
+                keys,
+                torch.randn(n, max_D, dtype=torch.float16),
+                torch.tensor([n]),
+                scores + added,
+                False,
+                replace_scores=True,
+            )
+
+        def add_scores(backend: object) -> None:
+            backend.add_feature_scores_existing_only(keys, torch.tensor([n]), added)
+
+        def read_adding_scores(backend: object) -> None:
+            backend.get_with_found_mask(
+                indices=keys,
+                weights=torch.empty(n, max_D, dtype=torch.float16),
+                count=torch.tensor([n]),
+                found_mask=torch.zeros(n, dtype=torch.uint8),
+                scores=added,
+            )
+
+        for change in (rescore, add_scores, read_adding_scores):
+            with self.subTest(change=change.__name__):
+                dram_kv_backend = self._feature_score_cache(max_D, E, trigger, keep)
+                dram_kv_backend.set_rows_with_feature_score(
+                    keys,
+                    torch.randn(n, max_D, dtype=torch.float16),
+                    torch.tensor([n]),
+                    scores,
+                    False,
+                )
+                change(dram_kv_backend)
+                self._check_round_keeps_top_scores(
+                    dram_kv_backend, keys, scores + added, max_D, E, keep
+                )
+
+    def test_dram_kv_apply_queued_feature_score_decay(self) -> None:
+        torch.manual_seed(0)
+        max_D, E, n = 8, 1000, 100
+        # A round would keep half of the rows.
+        dram_kv_backend = self._feature_score_cache(max_D, E, n // 2, n // 2)
+        keys = torch.randperm(E)[:n].to(torch.int64)
+        scores = torch.rand(n) * 100
+        dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            torch.randn(n, max_D, dtype=torch.float16),
+            torch.tensor([n]),
+            scores,
+            False,
+        )
+        dram_kv_backend.set_external_feature_score_decay(enabled=True)
+        dram_kv_backend.decay_feature_scores(factor=0.5)
+        self.assertEqual(dram_kv_backend.pending_feature_score_decay(), 0.5)
+        dram_kv_backend.apply_queued_feature_score_decay()
+        self.assertEqual(dram_kv_backend.pending_feature_score_decay(), 1.0)
+        self.assertEqual(dram_kv_backend.get_keys_in_range(0, E).numel(), n)
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), scores * 0.5
+        )
+        # Spent: a second call decays nothing.
+        dram_kv_backend.apply_queued_feature_score_decay()
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), scores * 0.5
+        )
+
+    def test_dram_kv_decay_feature_scores_takes_factors_in_0_1(self) -> None:
+        dram_kv_backend = self._feature_score_cache(8, 1000)
+        dram_kv_backend.set_external_feature_score_decay(True)
+        dram_kv_backend.decay_feature_scores(1.0)
+        for factor in (0.0, -0.5, 1.5, float("nan"), float("inf")):
+            with self.subTest(factor=factor), self.assertRaises(RuntimeError):
+                dram_kv_backend.decay_feature_scores(factor)
+
+    def test_dram_kv_queued_decay_restores_from_its_floor(self) -> None:
+        # Their product, 1e-400, would underflow to 0, which a restore could not
+        # queue again.
+        dram_kv_backend = self._feature_score_cache(8, 1000)
+        dram_kv_backend.set_external_feature_score_decay(True)
+        dram_kv_backend.decay_feature_scores(1e-200)
+        dram_kv_backend.decay_feature_scores(1e-200)
+        pending = dram_kv_backend.pending_feature_score_decay()
+        self.assertEqual(pending, sys.float_info.min)
+        restored = self._feature_score_cache(8, 1000)
+        restored.set_external_feature_score_decay(True)
+        restored.decay_feature_scores(pending)
+        self.assertEqual(restored.pending_feature_score_decay(), pending)
+
+    def test_dram_kv_decay_feature_scores_needs_external_decay(self) -> None:
+        """Rounds apply no queued factor without it, so queueing one fails."""
+        dram_kv_backend = self._feature_score_cache(8, 1000)
+        for decay in (
+            lambda: dram_kv_backend.decay_feature_scores(0.5),
+            dram_kv_backend.apply_queued_feature_score_decay,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "set_external_feature_score_decay"
+            ):
+                decay()
+        dram_kv_backend.set_external_feature_score_decay(True)
+        dram_kv_backend.decay_feature_scores(0.5)
+        self.assertEqual(dram_kv_backend.pending_feature_score_decay(), 0.5)
+        # Off again, the factor stays queued for a round with it on.
+        dram_kv_backend.set_external_feature_score_decay(False)
+        with self.assertRaisesRegex(RuntimeError, "set_external_feature_score_decay"):
+            dram_kv_backend.apply_queued_feature_score_decay()
+        self.assertEqual(dram_kv_backend.pending_feature_score_decay(), 0.5)
+
+    def test_dram_kv_decay_feature_scores_needs_feature_score_eviction(
+        self,
+    ) -> None:
+        dram_kv_backend = self.generate_fbgemm_kv_backend(
+            max_D=8,
+            weight_precision=SparseType.FP16,
+            enable_l2=False,
+            feature_dims=torch.tensor([8], dtype=torch.int64),
+            hash_size_cumsum=torch.tensor([0, 1000], dtype=torch.int64),
+            backend_type=BackendType.DRAM,
+            disable_random_init=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, "feature score eviction"):
+            dram_kv_backend.set_external_feature_score_decay(True)
+        with self.assertRaisesRegex(RuntimeError, "feature score eviction"):
+            dram_kv_backend.decay_feature_scores(0.5)
+        with self.assertRaisesRegex(RuntimeError, "feature score eviction"):
+            dram_kv_backend.pending_feature_score_decay()
+
+    def test_dram_kv_feature_score_writes_need_feature_score_eviction(
+        self,
+    ) -> None:
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        keys = torch.randperm(E)[:4]
+        rows = torch.randn(4, max_D, dtype=torch.float16)
+        counter_backend = self.generate_fbgemm_kv_backend(
+            max_D=max_D,
+            weight_precision=SparseType.FP16,
+            enable_l2=False,
+            feature_dims=torch.tensor([max_D], dtype=torch.int64),
+            hash_size_cumsum=torch.tensor([0, E], dtype=torch.int64),
+            backend_type=BackendType.DRAM,
+            eviction_policy=EvictionPolicy(
+                eviction_trigger_mode=4,  # id count
+                eviction_strategy=1,  # counter
+                counter_thresholds=[1],
+                counter_decay_rates=[0.5],
+                training_id_eviction_trigger_count=[_NEVER_EVICT_ROWS],
+                training_id_keep_count=[_NEVER_EVICT_ROWS],
+                enable_eviction_for_feature_score_eviction_policy=[True],
+            ),
+            disable_random_init=True,
+        )
+        # The scores would land in the counts the counter policy evicts by.
+        with self.assertRaisesRegex(RuntimeError, "feature score eviction"):
+            counter_backend.set_rows_with_feature_score(
+                keys, rows.clone(), torch.tensor([4]), torch.ones(4), False
+            )
+        self.assertEqual(counter_backend.get_keys_in_range(0, E).numel(), 0)
+        self.assertEqual(
+            counter_backend.add_feature_scores_existing_only(
+                keys, torch.tensor([4]), torch.ones(4)
+            ),
+            -1,
+        )
+        # Without eviction, the rows are stored, with no scores to add to.
+        plain_backend = self.generate_fbgemm_kv_backend(
+            max_D=max_D,
+            weight_precision=SparseType.FP16,
+            enable_l2=False,
+            feature_dims=torch.tensor([max_D], dtype=torch.int64),
+            hash_size_cumsum=torch.tensor([0, E], dtype=torch.int64),
+            backend_type=BackendType.DRAM,
+            disable_random_init=True,
+        )
+        stats = plain_backend.set_rows_with_feature_score(
+            keys, rows.clone(), torch.tensor([4]), torch.ones(4), False
+        )
+        self.assertEqual(stats, _write_counts(inserted=4))
+        out = torch.empty(4, max_D, dtype=torch.float16)
+        plain_backend.get(keys, out, torch.tensor([4]))
+        torch.testing.assert_close(out, rows)
+        self.assertEqual(
+            plain_backend.add_feature_scores_existing_only(
+                keys, torch.tensor([4]), torch.ones(4)
+            ),
+            -1,
+        )
+
+    def test_dram_kv_set_rows_with_serving_qdq(self) -> None:
+        torch.manual_seed(0)
+        max_D, dim, E = 12, 8, 1000
+        # The first dim columns of a row are published at INT4.
+        dram_kv_backend = self._feature_score_cache(
+            max_D,
+            E,
+            row_storage_config=torch.classes.fbgemm.RowStorageConfig(
+                dim, serving_qdq_bit_rate=4
+            ),
+        )
+        keys = torch.randperm(E)[:16]
+        rows = torch.zeros(16, max_D, dtype=torch.float16)
+        rows[:, :dim] = torch.randn(16, dim, dtype=torch.float16)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys, rows.clone(), torch.tensor([16]), torch.ones(16), overwrite=False
+        )
+        stored = torch.empty(16, dim, dtype=torch.float16)
+        dram_kv_backend.get(keys, stored, torch.tensor([16]))
+
+        def round_trip(x: torch.Tensor) -> torch.Tensor:
+            return torch.ops.fbgemm.FusedNBitRowwiseQuantizedSBHalfToFloatOrHalf(
+                torch.ops.fbgemm.FloatOrHalfToFusedNBitRowwiseQuantizedSBHalf(x, 4),
+                4,
+                1,
+            )
+
+        # What serving decodes from the INT4 publish of the stored rows is the
+        # stored rows themselves.
+        torch.testing.assert_close(round_trip(stored), stored, atol=0, rtol=0)
+        torch.testing.assert_close(
+            stored, round_trip(rows[:, :dim].contiguous()), atol=0.5, rtol=0
+        )
+        self.assertFalse(torch.equal(stored, rows[:, :dim]))
+
+    def test_dram_kv_add_feature_scores_existing_only(self) -> None:
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([5, 6], dtype=torch.int64)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            torch.ones(2, max_D, dtype=torch.float16),
+            torch.tensor([2]),
+            torch.tensor([1.0, 2.0]),
+            False,
+        )
+        missing = torch.tensor([42], dtype=torch.int64)
+        updated = dram_kv_backend.add_feature_scores_existing_only(
+            indices=torch.cat([keys, missing]),
+            count=torch.tensor([3]),
+            scores=torch.tensor([0.5, 0.5, 9.0]),
+        )
+        self.assertEqual(updated, 2)
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([1.5, 2.5])
+        )
+        # A count past the keys or the scores.
+        with self.assertRaises(RuntimeError):
+            dram_kv_backend.add_feature_scores_existing_only(
+                keys, torch.tensor([3]), torch.tensor([0.5, 0.5, 0.5])
+            )
+        with self.assertRaises(RuntimeError):
+            dram_kv_backend.add_feature_scores_existing_only(
+                keys, torch.tensor([2]), torch.tensor([0.5])
+            )
+        for score in (float("nan"), float("inf")):
+            with self.assertRaisesRegex(RuntimeError, "finite scores"):
+                dram_kv_backend.add_feature_scores_existing_only(
+                    keys, torch.tensor([2]), torch.tensor([0.5, score])
+                )
+        for count in (
+            torch.tensor([], dtype=torch.int64),
+            torch.tensor([2], dtype=torch.uint8),
+            torch.tensor([-1]),
+        ):
+            with self.assertRaises(RuntimeError):
+                dram_kv_backend.add_feature_scores_existing_only(
+                    keys, count, torch.tensor([0.5, 0.5])
+                )
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([1.5, 2.5])
+        )
+        self.assertEqual(
+            sorted(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist()),
+            [5, 6],
+        )
+
+    def test_dram_kv_add_feature_scores_existing_only_many_keys(self) -> None:
+        torch.manual_seed(0)
+        max_D, E, n, num_reads = 8, 10**6, 3000, 20000
+        # With the CU cache's read knobs, the num_reads keys take the segmented
+        # shard reads, their lookups prefetched 8 ahead.
+        cu_cache_reads = {
+            "KVZCH_DRAM_LOOKUP_PREFETCH_DISTANCE": "8",
+            "KVZCH_DRAM_SEGMENTED_SHARD_READS": "1",
+            "KVZCH_PARALLEL_DRAM_SHARD_INPUT": "1",
+            "KVZCH_SKIP_DRAM_PERF_TIMING": "1",
+        }
+        for env in ({}, cu_cache_reads):
+            with self.subTest(env=env), patch.dict("os.environ", env):
+                dram_kv_backend = self._feature_score_cache(max_D, E)
+                # The first n are stored, the rest are not.
+                all_keys = torch.randperm(E)[: 2 * n].to(torch.int64)
+                init_scores = torch.rand(n) * 10
+                dram_kv_backend.set_rows_with_feature_score(
+                    all_keys[:n],
+                    torch.randn(n, max_D, dtype=torch.float16),
+                    torch.tensor([n]),
+                    init_scores,
+                    False,
+                )
+                positions = torch.randint(0, 2 * n, (num_reads,))
+                read_scores = torch.randn(num_reads)
+                updated = dram_kv_backend.add_feature_scores_existing_only(
+                    all_keys[positions], torch.tensor([num_reads]), read_scores
+                )
+                stored = positions < n
+                self.assertEqual(updated, int(stored.sum()))
+                expected = init_scores.index_add(
+                    0, positions[stored], read_scores[stored].clamp(min=0)
+                )
+                torch.testing.assert_close(
+                    self._feature_scores(dram_kv_backend, all_keys[:n]), expected
+                )
+                self.assertEqual(
+                    sorted(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist()),
+                    sorted(all_keys[:n].tolist()),
+                )
+
+    def test_dram_kv_found_mask_reads_add_feature_scores(self) -> None:
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([5, 6], dtype=torch.int64)
+        rows = torch.randn(2, max_D, dtype=torch.float16)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys, rows.clone(), torch.tensor([2]), torch.tensor([1.0, 2.0]), False
+        )
+        indices = torch.tensor([6, 42, 5], dtype=torch.int64)
+        weights = torch.zeros(3, max_D, dtype=torch.float16)
+        found_mask = torch.zeros(3, dtype=torch.uint8)
+        dram_kv_backend.get_with_found_mask(
+            indices=indices,
+            weights=weights,
+            count=torch.tensor([3]),
+            found_mask=found_mask,
+            scores=torch.tensor([0.5, 9.0, -1.0]),
+        )
+        torch.testing.assert_close(
+            found_mask, torch.tensor([1, 0, 1], dtype=torch.uint8)
+        )
+        torch.testing.assert_close(weights[[0, 2]], rows[[1, 0]])
+        # Key 6 takes 0.5 and key 5 nothing, its score being negative; key 42
+        # stays absent.
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([1.0, 2.5])
+        )
+        self.assertEqual(
+            sorted(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist()),
+            [5, 6],
+        )
+        with self.assertRaisesRegex(RuntimeError, "finite scores"):
+            dram_kv_backend.get_with_found_mask(
+                indices=indices,
+                weights=weights,
+                count=torch.tensor([3]),
+                found_mask=found_mask,
+                scores=torch.tensor([0.5, float("nan"), 0.5]),
+            )
+
+    def test_dram_kv_payload_reads_add_feature_scores(self) -> None:
+        torch.manual_seed(0)
+        dim, E = 16, 1000
+        dram_kv_backend = self._feature_score_cache(
+            dim,
+            E,
+            row_storage_config=torch.classes.fbgemm.RowStorageConfig(
+                dim,
+                serving_qdq_bit_rate=4,
+                serving_qdq_group_size=8,
+                packed_storage=True,
+            ),
+        )
+        keys = torch.tensor([5, 6, 7], dtype=torch.int64)
+        rows = torch.randn(3, dim, dtype=torch.float16)
+        # No serving fixed point, so kept as fp16 outside its packed block.
+        rows[2, 3] = float("inf")
+        dram_kv_backend.set_rows_with_feature_score(
+            keys, rows, torch.tensor([3]), torch.tensor([1.0, 2.0, 3.0]), False
+        )
+        indices = torch.tensor([7, 42, 5, 6], dtype=torch.int64)
+        payloads = torch.full(
+            (4, dram_kv_backend.hbm_written_row_bytes()), 0xAB, dtype=torch.uint8
+        )
+        found_mask = torch.zeros(4, dtype=torch.uint8)
+        dram_kv_backend.get_int8_payloads(
+            indices=indices,
+            rows=payloads,
+            count=torch.tensor([4]),
+            found_mask=found_mask,
+            scores=torch.tensor([0.5, 9.0, 0.25, -1.0]),
+        )
+        # Key 7 is present, with no g8 bytes to read.
+        torch.testing.assert_close(
+            found_mask,
+            torch.tensor(
+                [KVFound.FP16_FALLBACK, KVFound.ABSENT, KVFound.FOUND, KVFound.FOUND],
+                dtype=torch.uint8,
+            ),
+        )
+        self.assertEqual(int(payloads[:2].count_nonzero()), 0)
+        self.assertGreater(int(payloads[2:].count_nonzero()), 0)
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys),
+            torch.tensor([1.25, 2.0, 3.5]),
+        )
+        self.assertEqual(
+            sorted(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist()),
+            [5, 6, 7],
+        )
+
+    def test_dram_kv_feature_score_eviction_keeps_top_scores(self) -> None:
+        torch.manual_seed(0)
+        max_D, E, n, trigger, keep = 8, 100000, 1200, 1000, 800
+        dram_kv_backend = self._feature_score_cache(max_D, E, trigger, keep)
+        keys = torch.randperm(E)[:n].to(torch.int64)
+        scores = torch.rand(n) * 100
+        dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            torch.randn(n, max_D, dtype=torch.float16),
+            torch.tensor([n]),
+            scores,
+            False,
+        )
+        self._check_round_keeps_top_scores(
+            dram_kv_backend, keys, scores, max_D, E, keep
+        )
 
     @given(
         T=st.integers(min_value=2, max_value=10),

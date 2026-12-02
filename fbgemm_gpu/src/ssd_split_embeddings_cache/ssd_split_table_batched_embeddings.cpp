@@ -1704,6 +1704,17 @@ auto dram_kv_embedding_cache_wrapper =
             "get_cuda_with_found_mask",
             &DramKVEmbeddingCacheWrapper::get_cuda_with_found_mask)
         .def(
+            "get_with_found_mask",
+            &DramKVEmbeddingCacheWrapper::get_with_found_mask,
+            "",
+            {
+                torch::arg("indices"),
+                torch::arg("weights"),
+                torch::arg("count"),
+                torch::arg("found_mask"),
+                torch::arg("scores") = std::nullopt,
+            })
+        .def(
             "set_backend_return_whole_row",
             &DramKVEmbeddingCacheWrapper::set_backend_return_whole_row,
             "",
@@ -1885,10 +1896,59 @@ auto dram_kv_embedding_cache_wrapper =
             &DramKVEmbeddingCacheWrapper::hold_row_writes_for_test)
         .def(
             "get_int8_payloads",
-            &DramKVEmbeddingCacheWrapper::get_int8_payloads)
+            &DramKVEmbeddingCacheWrapper::get_int8_payloads,
+            "",
+            {
+                torch::arg("indices"),
+                torch::arg("rows"),
+                torch::arg("count"),
+                torch::arg("found_mask") = std::nullopt,
+                torch::arg("scores") = std::nullopt,
+            })
         .def(
             "get_int8_write_counts",
             &DramKVEmbeddingCacheWrapper::get_int8_write_counts)
+        .def(
+            "check_feature_score_writes",
+            &DramKVEmbeddingCacheWrapper::check_feature_score_writes)
+        .def(
+            "set_rows_with_feature_score",
+            &DramKVEmbeddingCacheWrapper::set_rows_with_feature_score,
+            "",
+            {
+                torch::arg("indices"),
+                torch::arg("weights"),
+                torch::arg("count"),
+                torch::arg("init_scores"),
+                torch::arg("overwrite"),
+                torch::arg("replace_scores") = false,
+                torch::arg("trainer_rows") = false,
+            })
+        .def(
+            "add_feature_scores_existing_only",
+            &DramKVEmbeddingCacheWrapper::add_feature_scores_existing_only,
+            "",
+            {
+                torch::arg("indices"),
+                torch::arg("count"),
+                torch::arg("scores"),
+            })
+        .def(
+            "set_external_feature_score_decay",
+            &DramKVEmbeddingCacheWrapper::set_external_feature_score_decay,
+            "",
+            {torch::arg("enabled")})
+        .def(
+            "decay_feature_scores",
+            &DramKVEmbeddingCacheWrapper::decay_feature_scores,
+            "",
+            {torch::arg("factor")})
+        .def(
+            "apply_queued_feature_score_decay",
+            &DramKVEmbeddingCacheWrapper::apply_queued_feature_score_decay)
+        .def(
+            "pending_feature_score_decay",
+            &DramKVEmbeddingCacheWrapper::pending_feature_score_decay)
         .def("flush", &DramKVEmbeddingCacheWrapper::flush)
         .def(
             "get_keys_in_range_by_snapshot",
