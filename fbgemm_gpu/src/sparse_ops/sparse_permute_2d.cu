@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include <c10/util/irange.h>
 #include "common.cuh"
 #include "fbgemm_gpu/utils/cuda_utilities.cuh"
 
@@ -72,7 +73,7 @@ __global__ __launch_bounds__(kMaxThreads) void permute_2D_data_kernel(
       const int64_t index = static_cast<int64_t>(i);
       permuted_indices[output_start + index] = indices[input_start + index];
       if (has_weight) {
-        for (auto w_col = 0; w_col < weights_columns; ++w_col) {
+        for (const auto w_col : c10::irange(weights_columns)) {
           permuted_weights[(output_start + index) * weights_columns + w_col] =
               weights[(input_start + index) * weights_columns + w_col];
         }
@@ -353,7 +354,7 @@ __global__ __launch_bounds__(kMaxThreads) void permute_2D_data_kernel_flat(
       auto* dst4 = reinterpret_cast<uint4*>(permuted_indices + base);
       const auto* src4 = reinterpret_cast<const uint4*>(indices + src);
 #pragma unroll
-      for (int v = 0; v < ELEMS_PER_THREAD / E; ++v) {
+      for (const auto v : c10::irange(ELEMS_PER_THREAD / E)) {
         dst4[v] = src4[v];
       }
       return;
@@ -361,7 +362,7 @@ __global__ __launch_bounds__(kMaxThreads) void permute_2D_data_kernel_flat(
   }
 
 #pragma unroll
-  for (int e = 0; e < ELEMS_PER_THREAD; ++e) {
+  for (const auto e : c10::irange(ELEMS_PER_THREAD)) {
     const int64_t i = base + e;
     if (i >= len) {
       return;
