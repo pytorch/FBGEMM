@@ -6,15 +6,27 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include "fbgemm_gpu/utils/count_true.h"
+#include "./PlatformSpecificKernelsIsa.h"
 
-#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <utility>
 
-namespace fbgemm_gpu::utils {
+namespace fbgemm::FBGEMM_SIMD_NAMESPACE {
 
+#if FBGEMM_SIMD_IN(ref)
+size_t Kernels::CountTrue(const bool* mask, size_t size) const noexcept {
+  size_t count = 0;
+  for (size_t i = 0; i != size; ++i) {
+    count += mask[i] ? 1 : 0;
+  }
+  return count;
+}
+#endif
+
+#if FBGEMM_SIMD_IN(avx2, avx512, neon)
 namespace {
 
 template <std::size_t N, typename T>
@@ -28,9 +40,12 @@ constexpr auto split_first_chunk(std::span<T> s)
 
 } // namespace
 
-int64_t count_true(std::span<const bool> mask) {
+size_t Kernels::CountTrue(const bool* maskData, size_t size) const noexcept {
+  std::span<const bool> mask(maskData, size);
   constexpr std::size_t kChunkSize = std::numeric_limits<uint16_t>::max();
-  // Autovectorizes well. Can be done better if there is ever a need.
+  // Autovectorizes counting as a reduction to uint16_t. This is good enough for
+  // how important it is at the moment; if we ever need to, a better
+  // vectorization can count into uint8_ts and deal with the overflows.
   const auto count_chunk = [](auto chunk) {
     uint16_t count = 0;
     for (const bool x : chunk) {
@@ -39,12 +54,13 @@ int64_t count_true(std::span<const bool> mask) {
     return count;
   };
 
-  int64_t count = 0;
+  size_t count = 0;
   while (const auto split = split_first_chunk<kChunkSize>(mask)) {
     count += count_chunk(split->first);
     mask = split->second;
   }
   return count + count_chunk(mask);
 }
+#endif
 
-} // namespace fbgemm_gpu::utils
+} // namespace fbgemm::FBGEMM_SIMD_NAMESPACE

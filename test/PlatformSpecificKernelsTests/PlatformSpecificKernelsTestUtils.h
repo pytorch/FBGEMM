@@ -14,9 +14,11 @@
 #include <cstdint>
 #include <ios>
 #include <random>
+#include <source_location>
 #include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -69,6 +71,21 @@ void checkSame(
       hexBits(got[i]),
       ", expected ",
       hexBits(expected[i]));
+}
+
+void expectEqual(
+    const auto& got,
+    const auto& expected,
+    std::string_view what,
+    std::source_location loc) {
+  if (got == expected) {
+    return;
+  }
+  throw Error(
+      str(what, ": got ", +got, ", expected ", +expected),
+      loc.file_name(),
+      static_cast<int>(loc.line()),
+      loc.function_name());
 }
 
 template <typename In, typename Out>

@@ -42,6 +42,8 @@ struct PlatformSpecificKernels {
       float16* dst,
       size_t size) const noexcept = 0;
 
+  virtual size_t CountTrue(const bool* mask, size_t size) const noexcept = 0;
+
  protected:
   constexpr PlatformSpecificKernels() = default;
   ~PlatformSpecificKernels() = default;

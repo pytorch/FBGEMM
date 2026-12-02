@@ -48,6 +48,10 @@ struct Kernels : FBGEMM_SIMD_BASE {
       const noexcept override;
 #endif
 
+#if FBGEMM_OVERRIDE_IN(avx2, avx512, neon)
+  size_t CountTrue(const bool* mask, size_t size) const noexcept override;
+#endif
+
  protected:
   constexpr Kernels() = default;
   ~Kernels() = default;

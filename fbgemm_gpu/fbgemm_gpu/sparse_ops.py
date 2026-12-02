@@ -607,6 +607,16 @@ def int_nbit_split_embedding_codegen_lookup_function_meta(
     return output
 
 
+def permute_sequence_embeddings_abstract(
+    permute: Tensor, lengths: Tensor, embeddings: Tensor
+) -> tuple[Tensor, Tensor]:
+    # The native compatibility entry point delegates to this same operator.
+    permuted_lengths, permuted_embeddings, _ = permute_2D_sparse_data_meta(
+        permute, lengths, embeddings
+    )
+    return permuted_lengths, permuted_embeddings
+
+
 def block_bucketize_sparse_features_meta(
     lengths: torch.Tensor,
     indices: torch.Tensor,
@@ -1656,6 +1666,10 @@ def _setup() -> None:
             int_nbit_split_embedding_codegen_lookup_function_meta,
         )
         impl_abstract(
+            "fbgemm::permute_sequence_embeddings",
+            permute_sequence_embeddings_abstract,
+        )
+        impl_abstract(
             "fbgemm::block_bucketize_sparse_features",
             block_bucketize_sparse_features_meta,
         )
@@ -1835,3 +1849,79 @@ def _setup() -> None:
 
 
 _setup()
+
+
+@impl_abstract("fbgemm::reorder_batched_ad_lengths")
+def reorder_batched_ad_lengths_abstract(
+    cat_ad_lengths: Tensor,
+    batch_offsets: Tensor,
+    num_ads_in_batch: int,
+    broadcast_lengths: bool = False,
+    max_batch_size: int = 0,
+) -> Tensor:
+    if cat_ad_lengths.device.type == "cuda":
+        torch._check(max_batch_size <= 0)
+    if max_batch_size > 0:
+        torch._check(not broadcast_lengths)
+        torch._check(max_batch_size >= num_ads_in_batch)
+        torch._check(
+            num_ads_in_batch > 0,
+            lambda: "max_batch_size requires positive num_ads_in_batch",
+        )
+        torch._check(cat_ad_lengths.numel() % num_ads_in_batch == 0)
+        return cat_ad_lengths.new_zeros(
+            (cat_ad_lengths.numel() // num_ads_in_batch * max_batch_size,)
+        )
+    if broadcast_lengths:
+        torch._check(
+            batch_offsets.numel() > 1,
+            lambda: "broadcast_lengths requires at least one batch",
+        )
+        return cat_ad_lengths.new_empty(
+            (cat_ad_lengths.numel() // (batch_offsets.numel() - 1) * num_ads_in_batch,)
+        )
+    return torch.empty_like(cat_ad_lengths)
+
+
+@impl_abstract("fbgemm::reorder_batched_ad_indices")
+def reorder_batched_ad_indices_abstract(
+    cat_ad_offsets: Tensor,
+    cat_ad_indices: Tensor,
+    reordered_cat_ad_offsets: Tensor,
+    batch_offsets: Tensor,
+    num_ads_in_batch: int,
+    broadcast_indices: bool = False,
+    num_indices_after_broadcast: int = -1,
+) -> Tensor:
+    if broadcast_indices:
+        torch._check(num_indices_after_broadcast >= 0)
+        return cat_ad_indices.new_empty((num_indices_after_broadcast,))
+    return torch.empty_like(cat_ad_indices)
+
+
+@impl_abstract("fbgemm::cat_reorder_batched_ad_indices")
+def cat_reorder_batched_ad_indices_abstract(
+    cat_ad_offsets: Tensor,
+    cat_ad_indices: list[Tensor],
+    reordered_cat_ad_offsets: Tensor,
+    batch_offsets: Tensor,
+    num_ads_in_batch: int,
+    broadcast_indices: bool,
+    total_num_indices: int,
+    pinned_memory: bool = False,
+    max_batch_size: int = 0,
+) -> Tensor:
+    torch._check(total_num_indices >= 0)
+    return cat_ad_indices[0].new_empty((total_num_indices,), pin_memory=pinned_memory)
+
+
+@impl_abstract("fbgemm::reorder_batched_sequence_embeddings")
+def reorder_batched_sequence_embeddings_abstract(
+    cat_sequence_embeddings_offsets: Tensor,
+    cat_sequence_embeddings: Tensor,
+    reordered_cat_sequence_embeddings_offsets: Tensor,
+    batch_offsets: Tensor,
+    num_items_in_batch: int,
+) -> Tensor:
+    torch._check(cat_sequence_embeddings.dim() == 2)
+    return torch.empty_like(cat_sequence_embeddings)
