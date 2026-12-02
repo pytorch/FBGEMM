@@ -8,13 +8,14 @@ var searchData=
   ['tensoraccessorbuilder_5',['TensorAccessorBuilder',['../structfbgemm__gpu_1_1utils_1_1_tensor_accessor_builder.html',1,'fbgemm_gpu::utils']]],
   ['tensorquantizationparams_6',['TensorQuantizationParams',['../structfbgemm_1_1_tensor_quantization_params.html',1,'fbgemm']]],
   ['thread_5ftype_5ft_7',['thread_type_t',['../structfbgemm_1_1thread__type__t.html',1,'fbgemm']]],
-  ['to_5fstring_8',['to_string',['../group__fbgemm-gpu-config.html#gae8605afa4af87f4c3ce9aedd5a7c9453',1,'fbgemm_gpu::config']]],
-  ['tostring_9',['toString',['../structfbgemm_1_1conv__param__t.html#a1fe5121d6528fdea3f243321b3fa3a49',1,'fbgemm::conv_param_t']]],
-  ['transformation_20cpu_20operators_10',['Layout Transformation CPU Operators',['../group__layout-transform-cpu.html',1,'']]],
-  ['transformation_20cuda_20operators_11',['Layout Transformation CUDA Operators',['../group__layout-transform-cuda.html',1,'']]],
-  ['transpose_5f8rows_12',['transpose_8rows',['../namespacefbgemm.html#a9ee41553113b6cd89e0e336022acf250',1,'fbgemm']]],
-  ['transpose_5fref_13',['transpose_ref',['../namespacefbgemm.html#a18832d0507cb6d8bce78371b97f66479',1,'fbgemm']]],
-  ['transpose_5fsimd_14',['transpose_simd',['../namespacefbgemm.html#a75b4ad78ae16c6e6782f82e1ff4012a8',1,'fbgemm']]],
-  ['trigger_5ffeature_5fevict_15',['trigger_feature_evict',['../classkv__mem_1_1_dram_k_v_embedding_cache.html#a2cfdd9b35d0899e30e21d9a6d2199925',1,'kv_mem::DramKVEmbeddingCache::trigger_feature_evict()'],['../classkv__mem_1_1_dram_k_v_inference_embedding.html#a729463a55576cfeac84d26ecee925571',1,'kv_mem::DramKVInferenceEmbedding::trigger_feature_evict()'],['../classkv__db_1_1_dram_ssd_k_v_embedding_cache.html#a2cfdd9b35d0899e30e21d9a6d2199925',1,'kv_db::DramSsdKVEmbeddingCache::trigger_feature_evict()'],['../classkv__mem_1_1_k_v_inference_embedding_interface.html#a6ea6cba4fe2f20e3a79aefe4c0a1dae6',1,'kv_mem::KVInferenceEmbeddingInterface::trigger_feature_evict()'],['../classkv__db_1_1_embedding_k_v_d_b.html#a9d03e42ff807a393b1045399e6f0819e',1,'kv_db::EmbeddingKVDB::trigger_feature_evict()']]],
-  ['tuningcache_16',['TuningCache',['../class_tuning_cache.html',1,'']]]
+  ['to_5fdict_8',['to_dict',['../structkv__db_1_1_feature_score_write_counts.html#a4091ef371b313cb0f3aad2bd99511a09',1,'kv_db::FeatureScoreWriteCounts']]],
+  ['to_5fstring_9',['to_string',['../group__fbgemm-gpu-config.html#gae8605afa4af87f4c3ce9aedd5a7c9453',1,'fbgemm_gpu::config']]],
+  ['tostring_10',['toString',['../structfbgemm_1_1conv__param__t.html#a1fe5121d6528fdea3f243321b3fa3a49',1,'fbgemm::conv_param_t']]],
+  ['transformation_20cpu_20operators_11',['Layout Transformation CPU Operators',['../group__layout-transform-cpu.html',1,'']]],
+  ['transformation_20cuda_20operators_12',['Layout Transformation CUDA Operators',['../group__layout-transform-cuda.html',1,'']]],
+  ['transpose_5f8rows_13',['transpose_8rows',['../namespacefbgemm.html#a9ee41553113b6cd89e0e336022acf250',1,'fbgemm']]],
+  ['transpose_5fref_14',['transpose_ref',['../namespacefbgemm.html#a18832d0507cb6d8bce78371b97f66479',1,'fbgemm']]],
+  ['transpose_5fsimd_15',['transpose_simd',['../namespacefbgemm.html#a75b4ad78ae16c6e6782f82e1ff4012a8',1,'fbgemm']]],
+  ['trigger_5ffeature_5fevict_16',['trigger_feature_evict',['../classkv__mem_1_1_dram_k_v_embedding_cache.html#a2cfdd9b35d0899e30e21d9a6d2199925',1,'kv_mem::DramKVEmbeddingCache::trigger_feature_evict()'],['../classkv__mem_1_1_dram_k_v_inference_embedding.html#a729463a55576cfeac84d26ecee925571',1,'kv_mem::DramKVInferenceEmbedding::trigger_feature_evict()'],['../classkv__db_1_1_dram_ssd_k_v_embedding_cache.html#a2cfdd9b35d0899e30e21d9a6d2199925',1,'kv_db::DramSsdKVEmbeddingCache::trigger_feature_evict()'],['../classkv__mem_1_1_k_v_inference_embedding_interface.html#a6ea6cba4fe2f20e3a79aefe4c0a1dae6',1,'kv_mem::KVInferenceEmbeddingInterface::trigger_feature_evict()'],['../classkv__db_1_1_embedding_k_v_d_b.html#a9d03e42ff807a393b1045399e6f0819e',1,'kv_db::EmbeddingKVDB::trigger_feature_evict()']]],
+  ['tuningcache_17',['TuningCache',['../class_tuning_cache.html',1,'']]]
 ];

@@ -98,6 +98,7 @@ document.addEventListener('DOMContentLoaded', codefold.init);
 <div class="header">
   <div class="summary">
 <a href="#pub-methods">Public Member Functions</a> &#124;
+<a href="#pro-static-methods">Static Protected Member Functions</a> &#124;
 <a href="classkv__db_1_1_embedding_k_v_d_b-members.html">List of all members</a>  </div>
   <div class="headertitle"><div class="title">EmbeddingKVDB Class Reference<span class="mlabels"><span class="mlabel abstract">abstract</span></span><div class="ingroups"><a class="el" href="group__embedding-ssd.html">Embedding SSD Operators</a></div></div></div>
 </div><!--header-->
@@ -126,13 +127,21 @@ Public Member Functions</h2></td></tr>
 <tr class="memitem:af92863de35d4f1785d5843b665139eec" id="r_af92863de35d4f1785d5843b665139eec"><td class="memItemLeft">virtual folly::SemiFuture&lt; std::vector&lt; folly::Unit &gt; &gt;&#160;</td><td class="memItemRight"><a class="el" href="#af92863de35d4f1785d5843b665139eec">get_kv_db_weights_only_async</a> (const at::Tensor &amp;, const at::Tensor &amp;, const at::Tensor &amp;)</td></tr>
 <tr class="memitem:a4d3c2b2de499c727ea34cfd3348fba1a" id="r_a4d3c2b2de499c727ea34cfd3348fba1a"><td class="memItemLeft">virtual folly::SemiFuture&lt; std::vector&lt; folly::Unit &gt; &gt;&#160;</td><td class="memItemRight"><a class="el" href="#a4d3c2b2de499c727ea34cfd3348fba1a">get_kv_db_metadata_only_async</a> (const at::Tensor &amp;, const at::Tensor &amp;, const at::Tensor &amp;)</td></tr>
 <tr class="memitem:a4d877b043dc04eb076f3dbdf3eaf61bf" id="r_a4d877b043dc04eb076f3dbdf3eaf61bf"><td class="memItemLeft">virtual int64_t&#160;</td><td class="memItemRight"><a class="el" href="#a4d877b043dc04eb076f3dbdf3eaf61bf">serving_qdq_existing_rows</a> ()</td></tr>
+<tr class="memitem:a3f3a9e393af8671e1957168ed45c6687" id="r_a3f3a9e393af8671e1957168ed45c6687"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="#a3f3a9e393af8671e1957168ed45c6687">check_feature_score_writes</a> () const</td></tr>
+<tr class="memitem:af2775c896b8991b1818870b31d9be153" id="r_af2775c896b8991b1818870b31d9be153"><td class="memItemLeft">virtual <a class="el" href="structkv__db_1_1_feature_score_write_counts.html">FeatureScoreWriteCounts</a>&#160;</td><td class="memItemRight"><a class="el" href="#af2775c896b8991b1818870b31d9be153">set_rows_with_feature_score</a> (const at::Tensor &amp;, const at::Tensor &amp;, const at::Tensor &amp;, const at::Tensor &amp;, bool, bool, bool)</td></tr>
+<tr class="memitem:afcc3946972ee7fe41aa12b22dc281461" id="r_afcc3946972ee7fe41aa12b22dc281461"><td class="memItemLeft">virtual int64_t&#160;</td><td class="memItemRight"><a class="el" href="#afcc3946972ee7fe41aa12b22dc281461">add_feature_scores_existing_only</a> (const at::Tensor &amp;, const at::Tensor &amp;, const at::Tensor &amp;)</td></tr>
 <tr class="memitem:a39fae6d6748d1de6ff88e9e13bd03238" id="r_a39fae6d6748d1de6ff88e9e13bd03238"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="#a39fae6d6748d1de6ff88e9e13bd03238">set_embedding_cache_rows_async</a> (at::Tensor indices, at::Tensor weights, at::Tensor count)</td></tr>
 <tr class="memitem:ac7915f47cef0152710d8e819974ae66e" id="r_ac7915f47cef0152710d8e819974ae66e"><td class="memItemLeft">virtual std::tuple&lt; at::Tensor, at::Tensor &gt;&#160;</td><td class="memItemRight"><a class="el" href="#ac7915f47cef0152710d8e819974ae66e">fetch_sids_sync</a> (at::Tensor, at::Tensor, at::Tensor)</td></tr>
 <tr class="memitem:adac116554b543b7c4228c018a85882f5" id="r_adac116554b543b7c4228c018a85882f5"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#adac116554b543b7c4228c018a85882f5">flush</a> ()</td></tr>
 <tr class="memitem:aa6c61b95631616bb7a5e7ec16586a09b" id="r_aa6c61b95631616bb7a5e7ec16586a09b"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#aa6c61b95631616bb7a5e7ec16586a09b">get_cuda_with_found_mask</a> (const at::Tensor &amp;indices, const at::Tensor &amp;weights, const at::Tensor &amp;count, const at::Tensor &amp;found_mask)</td></tr>
+<tr class="memitem:ad3f716b7b2e4d65e09401b231dd76efb" id="r_ad3f716b7b2e4d65e09401b231dd76efb"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#ad3f716b7b2e4d65e09401b231dd76efb">get_with_found_mask</a> (const at::Tensor &amp;indices, const at::Tensor &amp;weights, const at::Tensor &amp;count, const at::Tensor &amp;found_mask, const std::optional&lt; at::Tensor &gt; &amp;scores=std::nullopt)</td></tr>
 <tr class="memitem:a9ef4e4f1a94c7994e58011a3c276c9cf" id="r_a9ef4e4f1a94c7994e58011a3c276c9cf"><td class="memItemLeft">virtual size_t&#160;</td><td class="memItemRight"><a class="el" href="#a9ef4e4f1a94c7994e58011a3c276c9cf">get_map_used_memsize_in_bytes</a> () const</td></tr>
 <tr class="memitem:a9d03e42ff807a393b1045399e6f0819e" id="r_a9d03e42ff807a393b1045399e6f0819e"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="#a9d03e42ff807a393b1045399e6f0819e">trigger_feature_evict</a> (bool force=false)</td></tr>
 <tr class="memitem:a2346106191f513aefac487c13978ee19" id="r_a2346106191f513aefac487c13978ee19"><td class="memItemLeft">virtual std::tuple&lt; bool, bool, int64_t &gt;&#160;</td><td class="memItemRight"><a class="el" href="#a2346106191f513aefac487c13978ee19">should_trigger_evict</a> (int64_t, int64_t)</td></tr>
+<tr class="memitem:afe08e1cf35d0e39990284202fbf6cd5a" id="r_afe08e1cf35d0e39990284202fbf6cd5a"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="#afe08e1cf35d0e39990284202fbf6cd5a">set_external_feature_score_decay</a> (bool)</td></tr>
+<tr class="memitem:a88ade4688f5a970fd8544103a3525ea0" id="r_a88ade4688f5a970fd8544103a3525ea0"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="#a88ade4688f5a970fd8544103a3525ea0">decay_feature_scores</a> (double)</td></tr>
+<tr class="memitem:a3901f87dfc8223ee4e087951c08418b6" id="r_a3901f87dfc8223ee4e087951c08418b6"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="#a3901f87dfc8223ee4e087951c08418b6">apply_queued_feature_score_decay</a> ()</td></tr>
+<tr class="memitem:a9c940afdef5f275edaffb7235dce0613" id="r_a9c940afdef5f275edaffb7235dce0613"><td class="memItemLeft">virtual double&#160;</td><td class="memItemRight"><a class="el" href="#a9c940afdef5f275edaffb7235dce0613">pending_feature_score_decay</a> ()</td></tr>
 <tr class="memitem:a52afc11e0dda55903f95469edb66ab6c" id="r_a52afc11e0dda55903f95469edb66ab6c"><td class="memItemLeft">std::vector&lt; double &gt;&#160;</td><td class="memItemRight"><a class="el" href="#a52afc11e0dda55903f95469edb66ab6c">get_l2cache_perf</a> (const int64_t step, const int64_t interval)</td></tr>
 <tr class="memitem:a0496498b933dbcb6cfa7a6623df15bc0" id="r_a0496498b933dbcb6cfa7a6623df15bc0"><td class="memItemLeft">virtual bool&#160;</td><td class="memItemRight"><a class="el" href="#a0496498b933dbcb6cfa7a6623df15bc0">l2_eviction_write_back_enabled</a> () const</td></tr>
 <tr class="memitem:aaebbc42c26c398bec2abb2614bfaeffa" id="r_aaebbc42c26c398bec2abb2614bfaeffa"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#aaebbc42c26c398bec2abb2614bfaeffa">invalidate_l2_cache</a> ()</td></tr>
@@ -146,6 +155,10 @@ Public Member Functions</h2></td></tr>
 <tr class="memitem:a0109f8204629c5bcd4e30682a8a398ca" id="r_a0109f8204629c5bcd4e30682a8a398ca"><td class="memItemLeft">virtual int64_t&#160;</td><td class="memItemRight"><a class="el" href="#a0109f8204629c5bcd4e30682a8a398ca">raw_rows_inexact_writes</a> () const</td></tr>
 <tr class="memitem:a7018d9315165cf036f89adbcfb5a3e4b" id="r_a7018d9315165cf036f89adbcfb5a3e4b"><td class="memItemLeft">virtual int64_t&#160;</td><td class="memItemRight"><a class="el" href="#a7018d9315165cf036f89adbcfb5a3e4b">get_estimated_num_keys</a> ()</td></tr>
 <tr class="memitem:a4c05590f980ab14c02331f1323b62091" id="r_a4c05590f980ab14c02331f1323b62091"><td class="memItemLeft">virtual int64_t&#160;</td><td class="memItemRight"><a class="el" href="#a4c05590f980ab14c02331f1323b62091">get_total_rows_written</a> () const</td></tr>
+</table><table class="memberdecls">
+<tr class="heading"><td colspan="2"><h2 id="header-pro-static-methods" class="groupheader"><a id="pro-static-methods" name="pro-static-methods"></a>
+Static Protected Member Functions</h2></td></tr>
+<tr class="memitem:af50df4118ab4fae154b0541a5ecf54ab" id="r_af50df4118ab4fae154b0541a5ecf54ab"><td class="memItemLeft">static uint8_t *&#160;</td><td class="memItemRight"><a class="el" href="#af50df4118ab4fae154b0541a5ecf54ab">checked_found_mask</a> (const at::Tensor &amp;found_mask, int64_t n)</td></tr>
 </table>
 <a name="details" id="details"></a><h2 id="header-details" class="groupheader">Detailed Description</h2>
 <div class="textblock"><p>Currently it is used by TBE to offload Key(Embedding Index) Value(Embeddings) to DRAM, SSD or remote storage, to provide better scalability without blowing up HBM resources </p>
@@ -175,6 +188,157 @@ Public Member Functions</h2></td></tr>
 <p>Pin the version of storage this lookup is served from.</p>
 <p>Called by <a class="el" href="#abd9970c497076f72cba47c2ac6a2c712">get()</a> as its first action and held until <a class="el" href="#abd9970c497076f72cba47c2ac6a2c712">get()</a> returns, so the L2 lookup and the fetch filling its misses are one read of one version. Without it, a view switch between the two returns a batch whose rows come from both.</p>
 <p>Only EmbeddingRocksDB can switch its read view mid-run, so only it overrides this. </p>
+
+</div>
+</div>
+<a id="afcc3946972ee7fe41aa12b22dc281461" name="afcc3946972ee7fe41aa12b22dc281461"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#afcc3946972ee7fe41aa12b22dc281461">&#9670;&#160;</a></span>add_feature_scores_existing_only()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">virtual int64_t add_feature_scores_existing_only </td>
+          <td>(</td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em></em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em></em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em></em></span>&#160;)</td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel virtual">virtual</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>Synchronously adds scores to the feature scores of the keys present, refreshing their timestamps; absent keys are left absent, and negative scores add nothing. A caller that reads the keys too can pass the scores to the read instead (get_with_found_mask), which adds them in its pass. Pauses an ongoing eviction round as set_rows_with_feature_score does: a TBE get or backward on the table that overlaps the call lifts the call's round pause, and the call lifts theirs, a cost in latency, not correctness. </p><dl class="section return"><dt>Returns</dt><dd>keys updated, or -1 without feature score eviction </dd></dl>
+
+<p>Reimplemented in <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a469dead62da841972a486b2e2667746c">DramKVEmbeddingCache&lt; weight_type &gt;</a>, and <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a469dead62da841972a486b2e2667746c">DramKVEmbeddingCache&lt; float &gt;</a>.</p>
+
+</div>
+</div>
+<a id="a3901f87dfc8223ee4e087951c08418b6" name="a3901f87dfc8223ee4e087951c08418b6"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a3901f87dfc8223ee4e087951c08418b6">&#9670;&#160;</a></span>apply_queued_feature_score_decay()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">virtual void apply_queued_feature_score_decay </td>
+          <td>(</td>
+          <td class="paramname"><span class="paramname"><em></em></span></td><td>)</td>
+          <td></td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel virtual">virtual</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>Applies the factor queued by decay_feature_scores now, in a round that evicts nothing, and waits for it; needs set_external_feature_score_decay(true). It drives an ongoing round to its end first, resuming the rounds others pause, and returns early once triggers are suspended (a stream write). The round leaves the last eviction round's metrics and sufficiency, which eviction triggers read. A wait_until_eviction_done on another thread may return before it ends. </p>
+
+<p>Reimplemented in <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#ae9c98699cc16db25c747168f4f1b4de7">DramKVEmbeddingCache&lt; weight_type &gt;</a>, and <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#ae9c98699cc16db25c747168f4f1b4de7">DramKVEmbeddingCache&lt; float &gt;</a>.</p>
+
+</div>
+</div>
+<a id="a3f3a9e393af8671e1957168ed45c6687" name="a3f3a9e393af8671e1957168ed45c6687"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a3f3a9e393af8671e1957168ed45c6687">&#9670;&#160;</a></span>check_feature_score_writes()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">virtual void check_feature_score_writes </td>
+          <td>(</td>
+          <td class="paramname"><span class="paramname"><em></em></span></td><td>)</td>
+          <td> const</td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel virtual">virtual</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>Raises unless set_rows_with_feature_score can write into this table (see there), for a writer that checks before its first write. </p>
+
+<p>Reimplemented in <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a6fc01347da619db6619f5ddd3eeb5973">DramKVEmbeddingCache&lt; weight_type &gt;</a>, and <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a6fc01347da619db6619f5ddd3eeb5973">DramKVEmbeddingCache&lt; float &gt;</a>.</p>
+
+</div>
+</div>
+<a id="af50df4118ab4fae154b0541a5ecf54ab" name="af50df4118ab4fae154b0541a5ecf54ab"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#af50df4118ab4fae154b0541a5ecf54ab">&#9670;&#160;</a></span>checked_found_mask()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">uint8_t * checked_found_mask </td>
+          <td>(</td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em>found_mask</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">int64_t</td>          <td class="paramname"><span class="paramname"><em>n</em></span>&#160;)</td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel static">static</span><span class="mlabel protected">protected</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>The data of found_mask, checked as a contiguous CPU uint8 1D tensor with an entry for each of n rows. </p>
+
+</div>
+</div>
+<a id="a88ade4688f5a970fd8544103a3525ea0" name="a88ade4688f5a970fd8544103a3525ea0"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a88ade4688f5a970fd8544103a3525ea0">&#9670;&#160;</a></span>decay_feature_scores()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">virtual void decay_feature_scores </td>
+          <td>(</td>
+          <td class="paramtype">double</td>          <td class="paramname"><span class="paramname"><em></em></span></td><td>)</td>
+          <td></td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel virtual">virtual</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>Queues a decay of the feature scores by factor, in (0, 1], for the next eviction round; needs set_external_feature_score_decay(true). The queued product stops at the smallest normal double. </p>
+
+<p>Reimplemented in <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a8c0e2b05f28b600f9db2f293c96405a3">DramKVEmbeddingCache&lt; weight_type &gt;</a>, and <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a8c0e2b05f28b600f9db2f293c96405a3">DramKVEmbeddingCache&lt; float &gt;</a>.</p>
 
 </div>
 </div>
@@ -677,6 +841,43 @@ flush only flushes L2 cache, if there is cache on the backend storage, that flus
 
 </div>
 </div>
+<a id="ad3f716b7b2e4d65e09401b231dd76efb" name="ad3f716b7b2e4d65e09401b231dd76efb"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#ad3f716b7b2e4d65e09401b231dd76efb">&#9670;&#160;</a></span>get_with_found_mask()</h2>
+
+<div class="memitem">
+<div class="memproto">
+      <table class="memname">
+        <tr>
+          <td class="memname">void get_with_found_mask </td>
+          <td>(</td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em>indices</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em>weights</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em>count</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em>found_mask</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const std::optional&lt; at::Tensor &gt; &amp;</td>          <td class="paramname"><span class="paramname"><em>scores</em></span><span class="paramdefsep"> = </span><span class="paramdefval">std::nullopt</span>&#160;)</td>
+        </tr>
+      </table>
+</div><div class="memdoc">
+<p>Synchronous <a class="el" href="#aa6c61b95631616bb7a5e7ec16586a09b">get_cuda_with_found_mask()</a> on CPU tensors, for callers that read on their own thread instead of a CUDA host callback. With scores (contiguous CPU float, finite, at least count entries), each row found also takes its score as add_feature_scores_existing_only adds it, in the same pass under the shard write lock, which serializes the read splits of a shard; without feature score eviction, the scores are checked and not applied, as there. </p>
+
+</div>
+</div>
 <a id="aaebbc42c26c398bec2abb2614bfaeffa" name="aaebbc42c26c398bec2abb2614bfaeffa"></a>
 <h2 class="memtitle"><span class="permalink"><a href="#aaebbc42c26c398bec2abb2614bfaeffa">&#9670;&#160;</a></span>invalidate_l2_cache()</h2>
 
@@ -723,6 +924,34 @@ flush only flushes L2 cache, if there is cache on the backend storage, that flus
 </div><div class="memdoc">
 <p>Whether rows evicted out of L2 have to be written down to the backend.</p>
 <p>Normally yes: L2 is write-back and an evicted row may be the only copy of the newest value. Must be false while the read path is served from a snapshot, when L2 holds pre-load values that would clobber rows a concurrent load has already written. Defaults to the legacy behaviour. </p>
+
+</div>
+</div>
+<a id="a9c940afdef5f275edaffb7235dce0613" name="a9c940afdef5f275edaffb7235dce0613"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a9c940afdef5f275edaffb7235dce0613">&#9670;&#160;</a></span>pending_feature_score_decay()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">virtual double pending_feature_score_decay </td>
+          <td>(</td>
+          <td class="paramname"><span class="paramname"><em></em></span></td><td>)</td>
+          <td></td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel virtual">virtual</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>The factor queued by decay_feature_scores that no round has taken yet, 1.0 if none: at least the smallest normal double, so that a restore can queue it again. </p>
+
+<p>Reimplemented in <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a28ab2dfab673cdba45abb7f69d8c093a">DramKVEmbeddingCache&lt; weight_type &gt;</a>, and <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a28ab2dfab673cdba45abb7f69d8c093a">DramKVEmbeddingCache&lt; float &gt;</a>.</p>
 
 </div>
 </div>
@@ -904,6 +1133,91 @@ flush only flushes L2 cache, if there is cache on the backend storage, that flus
 <p>Writes rows into an embedding cache through its enrichment write path. Only the DRAM KV cache implements it; elsewhere it logs and returns. </p>
 
 <p>Reimplemented in <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a58eb28cfbab45e80e851ce501f8e4406">DramKVEmbeddingCache&lt; weight_type &gt;</a>, and <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a58eb28cfbab45e80e851ce501f8e4406">DramKVEmbeddingCache&lt; float &gt;</a>.</p>
+
+</div>
+</div>
+<a id="afe08e1cf35d0e39990284202fbf6cd5a" name="afe08e1cf35d0e39990284202fbf6cd5a"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#afe08e1cf35d0e39990284202fbf6cd5a">&#9670;&#160;</a></span>set_external_feature_score_decay()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">virtual void set_external_feature_score_decay </td>
+          <td>(</td>
+          <td class="paramtype">bool</td>          <td class="paramname"><span class="paramname"><em></em></span></td><td>)</td>
+          <td></td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel virtual">virtual</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>With enabled, the rounds of a feature score policy decay the scores by the factors decay_feature_scores queues only, no longer on the policy's decay interval, so that a caller decays them on its own clock. A round takes the setting as it starts. Checkpoints do not keep it: the caller sets it again as it starts. Off by default. </p>
+
+<p>Reimplemented in <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a3332e213f3944383b2e25a4c9259c005">DramKVEmbeddingCache&lt; weight_type &gt;</a>, and <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a3332e213f3944383b2e25a4c9259c005">DramKVEmbeddingCache&lt; float &gt;</a>.</p>
+
+</div>
+</div>
+<a id="af2775c896b8991b1818870b31d9be153" name="af2775c896b8991b1818870b31d9be153"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#af2775c896b8991b1818870b31d9be153">&#9670;&#160;</a></span>set_rows_with_feature_score()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">virtual <a class="el" href="structkv__db_1_1_feature_score_write_counts.html">FeatureScoreWriteCounts</a> set_rows_with_feature_score </td>
+          <td>(</td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em></em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em></em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em></em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em></em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">bool</td>          <td class="paramname"><span class="paramname"><em></em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">bool</td>          <td class="paramname"><span class="paramname"><em></em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">bool</td>          <td class="paramname"><span class="paramname"><em></em></span>&#160;)</td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel virtual">virtual</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>Synchronously stores rows of a cache-mode table written from outside the TBE, each with an initial feature score. A new key gets feature score init_scores[i] (a negative one is stored as 0) and the current timestamp. An existing key, including one promoted to the exclusive HBM tier, takes init_scores[i] as its score if replace_scores is set, whatever its row, and is overwritten, keeping its score, only if overwrite is set; else its row stays. A row all zeros, as given or as the serving QDQ below rounds it, adds no key and replaces no row (a miss reads zeros anyway): it counts as skipped_zero for a new key and skipped_existing for an existing one. Negative keys are skipped; a key past the tables' hash size fails the call. The rows written are first round-tripped in place in <span class="tt">weights</span> through the serving QDQ of the table's row storage: the caller hands over a staging tensor. They go to RES when raw embedding streaming is on; with trainer_rows, they are rows the trainer already has, which go only with KVZCH_ROW_WRITE_RES too, as the rows of set_embedding_cache_rows_async do. On a failed shard task, the rows stored, the failed task's included, are streamed before the error is rethrown. A key that repeats within the call takes its rows in order, the later ones as an existing key's, counted so: without overwrite the first row stored stays; with overwrite the last one does, and every row stored streams. Needs feature score eviction, or none, and KVZCH_FS_INCREMENTAL_HISTOGRAM=1 for the feature score eviction of a count-bound table in training (check_feature_score_writes). Pauses an ongoing eviction round, and in training does not interleave with a stream write (a checkpoint restore). The round pause counts no pausers: a TBE get or backward on the table that overlaps the call lifts the call's round pause, and the call lifts theirs, a cost in latency, not correctness. The copies a TBE keeps of the rows it overwrites, in L1 or a non-exclusive owner-local HBM cache, stay as they were. </p>
+
+<p>Reimplemented in <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a38a66752b012f6527a2bf68095035232">DramKVEmbeddingCache&lt; weight_type &gt;</a>, and <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a38a66752b012f6527a2bf68095035232">DramKVEmbeddingCache&lt; float &gt;</a>.</p>
 
 </div>
 </div>
