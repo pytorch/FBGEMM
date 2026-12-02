@@ -17,7 +17,7 @@ var searchData=
   ['encode_5fint8_5frow_5fonce_14',['encode_int8_row_once',['../namespacekv__mem_1_1serving__qdq.html#aa4c845e5337250da8d689a0a28c4137b',1,'kv_mem::serving_qdq']]],
   ['encode_5fwritten_5frows_15',['encode_written_rows',['../classkv__mem_1_1_dram_k_v_embedding_cache.html#a5e51c0aef9d56553c76f0738a599dda1',1,'kv_mem::DramKVEmbeddingCache']]],
   ['encode_5fwritten_5frows_5fcuda_16',['encode_written_rows_cuda',['../classkv__mem_1_1_dram_k_v_embedding_cache.html#a900d25009134efe6f034377e0c4f6396',1,'kv_mem::DramKVEmbeddingCache']]],
-  ['enrichmentconfig_17',['EnrichmentConfig',['../structkv__mem_1_1_enrichment_config.html',1,'EnrichmentConfig'],['../structkv__mem_1_1_enrichment_config.html#ac672fc7ab88b76763d4b9cbc950b5bce',1,'kv_mem::EnrichmentConfig::EnrichmentConfig()']]],
+  ['enrichmentconfig_17',['EnrichmentConfig',['../structkv__mem_1_1_enrichment_config.html',1,'EnrichmentConfig'],['../structkv__mem_1_1_enrichment_config.html#a439aba60993c0c7ca334bd1bf5c08b42',1,'kv_mem::EnrichmentConfig::EnrichmentConfig()']]],
   ['enumerate_5fall_5ffeature_5fflags_18',['ENUMERATE_ALL_FEATURE_FLAGS',['../group__fbgemm-gpu-config.html#gac42b789c9026f13d4c8bc000f5bd5edc',1,'feature_gates.h']]],
   ['equals_19',['equals',['../classfbgemm_1_1_pack_b_matrix.html#a5299773354edb62a96e39dc55ab5d770',1,'fbgemm::PackBMatrix']]],
   ['example_20method_20group_20',['Example Method Group',['../group__example-method-group.html',1,'']]],

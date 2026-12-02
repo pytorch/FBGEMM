@@ -10,7 +10,7 @@ var searchData=
   ['direct_5fmapped_5flru_5fcache_5fpopulate_5fbyte_5fcuda_7',['direct_mapped_lru_cache_populate_byte_cuda',['../group__table-batched-embed-cuda.html#ga8c046b2ab9bf0c5a454effc21a9f7ff3',1,'split_embeddings_cache_cuda.cuh']]],
   ['direct_5fmapped_5flxu_5fcache_5flookup_5fcuda_8',['direct_mapped_lxu_cache_lookup_cuda',['../group__table-batched-embed-cuda.html#ga588c4e7ce44cac1a072e708a2fd52d16',1,'split_embeddings_cache_cuda.cuh']]],
   ['dispatchenrichmentasync_9',['dispatchEnrichmentAsync',['../classkv__mem_1_1_dram_k_v_embedding_cache.html#a047abf23fb18225675fcb9846a39f2dd',1,'kv_mem::DramKVEmbeddingCache']]],
-  ['dramkvembeddingcache_10',['DramKVEmbeddingCache',['../classkv__mem_1_1_dram_k_v_embedding_cache.html#a59b88797ba6d36c6a0382360084b8589',1,'kv_mem::DramKVEmbeddingCache']]],
+  ['dramkvembeddingcache_10',['DramKVEmbeddingCache',['../classkv__mem_1_1_dram_k_v_embedding_cache.html#a86b89161f3b8cf14d4807491621fd871',1,'kv_mem::DramKVEmbeddingCache']]],
   ['dramkvinferenceembedding_11',['DramKVInferenceEmbedding',['../classkv__mem_1_1_dram_k_v_inference_embedding.html#a16a7af5693b7d11e24096d3add8165f4',1,'kv_mem::DramKVInferenceEmbedding']]],
   ['dramssdkvembeddingcache_12',['DramSsdKVEmbeddingCache',['../classkv__db_1_1_dram_ssd_k_v_embedding_cache.html#aee9a4fc42fd72ba2edd1cd7fff641373',1,'kv_db::DramSsdKVEmbeddingCache']]]
 ];

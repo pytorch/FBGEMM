@@ -7,7 +7,7 @@ var searchData=
   ['encode_5fint8_5frow_5fonce_4',['encode_int8_row_once',['../namespacekv__mem_1_1serving__qdq.html#aa4c845e5337250da8d689a0a28c4137b',1,'kv_mem::serving_qdq']]],
   ['encode_5fwritten_5frows_5',['encode_written_rows',['../classkv__mem_1_1_dram_k_v_embedding_cache.html#a5e51c0aef9d56553c76f0738a599dda1',1,'kv_mem::DramKVEmbeddingCache']]],
   ['encode_5fwritten_5frows_5fcuda_6',['encode_written_rows_cuda',['../classkv__mem_1_1_dram_k_v_embedding_cache.html#a900d25009134efe6f034377e0c4f6396',1,'kv_mem::DramKVEmbeddingCache']]],
-  ['enrichmentconfig_7',['EnrichmentConfig',['../structkv__mem_1_1_enrichment_config.html#ac672fc7ab88b76763d4b9cbc950b5bce',1,'kv_mem::EnrichmentConfig']]],
+  ['enrichmentconfig_7',['EnrichmentConfig',['../structkv__mem_1_1_enrichment_config.html#a439aba60993c0c7ca334bd1bf5c08b42',1,'kv_mem::EnrichmentConfig']]],
   ['equals_8',['equals',['../classfbgemm_1_1_pack_b_matrix.html#a5299773354edb62a96e39dc55ab5d770',1,'fbgemm::PackBMatrix']]],
   ['example_5fmethod_9',['example_method',['../group__example-method-group.html#ga56a504c1752577359ba5b75a9cd52737',1,'example_code.cpp']]],
   ['exclusive_5fhbm_5fdemote_5fall_10',['exclusive_hbm_demote_all',['../classkv__mem_1_1_dram_k_v_embedding_cache.html#aa8ccd3a1f37adbc245283940d9e85f21',1,'kv_mem::DramKVEmbeddingCache']]],

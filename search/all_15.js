@@ -38,5 +38,7 @@ var searchData=
   ['row_5foffsets_5fu8acc32_5fref_35',['row_offsets_u8acc32_ref',['../namespacefbgemm.html#a0a160cf468a51c4634688b4f43851324',1,'fbgemm']]],
   ['rowoffsetbuffersize_36',['rowOffsetBufferSize',['../classfbgemm_1_1_pack_a_with_im2_col.html#aa77e3ad795b908ab26006e954e19fa19',1,'fbgemm::PackAWithIm2Col::rowOffsetBufferSize()'],['../classfbgemm_1_1_pack_a_with_row_offset.html#aa77e3ad795b908ab26006e954e19fa19',1,'fbgemm::PackAWithRowOffset::rowOffsetBufferSize()'],['../classfbgemm_1_1_pack_a_with_quant_row_offset.html#aa77e3ad795b908ab26006e954e19fa19',1,'fbgemm::PackAWithQuantRowOffset::rowOffsetBufferSize()']]],
   ['rowoffsetbuffersizegconv_37',['rowOffsetBufferSizeGConv',['../namespacefbgemm.html#a8f972dca3254066120f58af5cf3b304c',1,'fbgemm']]],
-  ['rowwise_5fsparse_5fadagrad_5fref_38',['rowwise_sparse_adagrad_ref',['../namespacefbgemm.html#a3bee8daea3756d030209a6815db314d9',1,'fbgemm']]]
+  ['rowstorage_38',['RowStorage',['../structkv__mem_1_1_row_storage.html',1,'kv_mem']]],
+  ['rowstorageconfig_39',['RowStorageConfig',['../structkv__mem_1_1_row_storage_config.html',1,'kv_mem']]],
+  ['rowwise_5fsparse_5fadagrad_5fref_40',['rowwise_sparse_adagrad_ref',['../namespacefbgemm.html#a3bee8daea3756d030209a6815db314d9',1,'fbgemm']]]
 ];

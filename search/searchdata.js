@@ -5,7 +5,7 @@ var indexSectionsWithContent =
   2: "fk",
   3: "7fps",
   4: "_abcdefghijklmnopqrstuwxz",
-  5: "abgikmnor",
+  5: "abdgikmnoprs",
   6: "dfimor",
   7: "13acdefgijlmopqstu",
   8: "abdgilmosv",

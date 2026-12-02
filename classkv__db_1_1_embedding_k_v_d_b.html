@@ -823,7 +823,7 @@ flush only flushes L2 cache, if there is cache on the backend storage, that flus
   </tr>
 </table>
 </div><div class="memdoc">
-<p>Rewrites every stored embedding row as the values serving decodes from its rowwise publish (see EnrichmentConfig::serving_qdq_bit_rate_), for rows that bypassed the enrichment write path, e.g. checkpoint restores. </p><dl class="section return"><dt>Returns</dt><dd>rows changed, or -1 where unsupported </dd></dl>
+<p>Rewrites every stored embedding row as the values serving decodes from its rowwise publish (see RowStorage::serving_qdq_bit_rate), for rows that bypassed the enrichment write path, e.g. checkpoint restores. </p><dl class="section return"><dt>Returns</dt><dd>rows changed, or -1 where unsupported </dd></dl>
 
 <p>Reimplemented in <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a7dde1fffca13afabaec71226ee39758f">DramKVEmbeddingCache&lt; weight_type &gt;</a>, and <a class="el" href="classkv__mem_1_1_dram_k_v_embedding_cache.html#a7dde1fffca13afabaec71226ee39758f">DramKVEmbeddingCache&lt; float &gt;</a>.</p>
 

@@ -7,5 +7,7 @@ var searchData=
   ['requantizationparams_4',['RequantizationParams',['../structfbgemm_1_1_requantization_params.html',1,'fbgemm']]],
   ['requantizationparams_5ft_5',['requantizationParams_t',['../structfbgemm_1_1requantization_params__t.html',1,'fbgemm']]],
   ['requantizeforfloat_6',['ReQuantizeForFloat',['../classfbgemm_1_1_re_quantize_for_float.html',1,'fbgemm']]],
-  ['requantizeoutput_7',['ReQuantizeOutput',['../classfbgemm_1_1_re_quantize_output.html',1,'fbgemm']]]
+  ['requantizeoutput_7',['ReQuantizeOutput',['../classfbgemm_1_1_re_quantize_output.html',1,'fbgemm']]],
+  ['rowstorage_8',['RowStorage',['../structkv__mem_1_1_row_storage.html',1,'kv_mem']]],
+  ['rowstorageconfig_9',['RowStorageConfig',['../structkv__mem_1_1_row_storage_config.html',1,'kv_mem']]]
 ];

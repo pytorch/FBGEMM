@@ -117,7 +117,7 @@ Inheritance diagram for DramKVEmbeddingCache&lt; weight_type &gt;:</div>
 <table class="memberdecls">
 <tr class="heading"><td colspan="2"><h2 id="header-pub-methods" class="groupheader"><a id="pub-methods" name="pub-methods"></a>
 Public Member Functions</h2></td></tr>
-<tr class="memitem:a59b88797ba6d36c6a0382360084b8589" id="r_a59b88797ba6d36c6a0382360084b8589"><td class="memItemLeft">&#160;</td><td class="memItemRight"><a class="el" href="#a59b88797ba6d36c6a0382360084b8589">DramKVEmbeddingCache</a> (int64_t max_D, double uniform_init_lower, double uniform_init_upper, std::optional&lt; c10::intrusive_ptr&lt; kv_mem::FeatureEvictConfig &gt; &gt; feature_evict_config, int64_t num_shards=8, int64_t num_threads=32, int64_t row_storage_bitwidth=32, bool backend_return_whole_row=false, bool enable_async_update=false, std::optional&lt; at::Tensor &gt; table_dims=std::nullopt, std::optional&lt; at::Tensor &gt; hash_size_cumsum=std::nullopt, bool is_training=true, bool disable_random_init=false, bool enable_raw_embedding_streaming=false, int64_t res_store_shards=0, int64_t res_server_port=0, std::vector&lt; std::string &gt; table_names={}, std::vector&lt; int64_t &gt; table_offsets={}, std::vector&lt; int64_t &gt; table_sizes={}, std::optional&lt; c10::intrusive_ptr&lt; <a class="el" href="structkv__mem_1_1_enrichment_config.html">kv_mem::EnrichmentConfig</a> &gt; &gt; enrichment_config=std::nullopt, bool enable_ssd_backend=false)</td></tr>
+<tr class="memitem:a86b89161f3b8cf14d4807491621fd871" id="r_a86b89161f3b8cf14d4807491621fd871"><td class="memItemLeft">&#160;</td><td class="memItemRight"><a class="el" href="#a86b89161f3b8cf14d4807491621fd871">DramKVEmbeddingCache</a> (int64_t max_D, double uniform_init_lower, double uniform_init_upper, std::optional&lt; c10::intrusive_ptr&lt; kv_mem::FeatureEvictConfig &gt; &gt; feature_evict_config, int64_t num_shards=8, int64_t num_threads=32, int64_t row_storage_bitwidth=32, bool backend_return_whole_row=false, bool enable_async_update=false, std::optional&lt; at::Tensor &gt; table_dims=std::nullopt, std::optional&lt; at::Tensor &gt; hash_size_cumsum=std::nullopt, bool is_training=true, bool disable_random_init=false, bool enable_raw_embedding_streaming=false, int64_t res_store_shards=0, int64_t res_server_port=0, std::vector&lt; std::string &gt; table_names={}, std::vector&lt; int64_t &gt; table_offsets={}, std::vector&lt; int64_t &gt; table_sizes={}, std::optional&lt; c10::intrusive_ptr&lt; <a class="el" href="structkv__mem_1_1_enrichment_config.html">kv_mem::EnrichmentConfig</a> &gt; &gt; enrichment_config=std::nullopt, bool enable_ssd_backend=false, std::optional&lt; c10::intrusive_ptr&lt; <a class="el" href="structkv__mem_1_1_row_storage_config.html">kv_mem::RowStorageConfig</a> &gt; &gt; row_storage_config=std::nullopt)</td></tr>
 <tr class="memitem:a3ec3ec693cdf42996def471797fcbba9" id="r_a3ec3ec693cdf42996def471797fcbba9"><td class="memItemLeft">at::Tensor&#160;</td><td class="memItemRight"><a class="el" href="#a3ec3ec693cdf42996def471797fcbba9">get_keys_in_range_impl</a> (int64_t start, int64_t end, std::optional&lt; int64_t &gt; offset=std::nullopt) override</td></tr>
 <tr class="memitem:ab197c34bb53bdad19a2521898a341ffc" id="r_ab197c34bb53bdad19a2521898a341ffc"><td class="memItemLeft">folly::SemiFuture&lt; std::vector&lt; folly::Unit &gt; &gt;&#160;</td><td class="memItemRight"><a class="el" href="#ab197c34bb53bdad19a2521898a341ffc">set_kv_db_async</a> (const at::Tensor &amp;indices, const at::Tensor &amp;weights, const at::Tensor &amp;count, const <a class="el" href="group__embedding-ssd.html#gaf1ce371b1e598c817791f840612cc1a3">kv_db::RocksdbWriteMode</a> w_mode=kv_db::RocksdbWriteMode::FWD_ROCKSDB_READ) override</td></tr>
 <tr class="memitem:ad07efe4886dc943a9ef2c427c60b0c86" id="r_ad07efe4886dc943a9ef2c427c60b0c86"><td class="memItemLeft">folly::SemiFuture&lt; std::vector&lt; folly::Unit &gt; &gt;&#160;</td><td class="memItemRight"><a class="el" href="#ad07efe4886dc943a9ef2c427c60b0c86">set_kv_db_async_on_enrichment_executor</a> (const at::Tensor &amp;indices, const at::Tensor &amp;weights, const at::Tensor &amp;count, uint64_t write_epoch, bool skip_nonzero_rows=false, const std::optional&lt; at::Tensor &gt; &amp;written_row_mask=std::nullopt)</td></tr>
@@ -183,8 +183,8 @@ Static Public Member Functions</h2></td></tr>
 <tr class="memitem:a21d97149087ad4be6db4e31a99d2a727" id="r_a21d97149087ad4be6db4e31a99d2a727"><td class="memItemLeft">static int64_t&#160;</td><td class="memItemRight"><a class="el" href="#a21d97149087ad4be6db4e31a99d2a727">decodeSIDFromWeights</a> (const weight_type *weights_ptr)</td></tr>
 </table>
 <a name="doc-constructors" id="doc-constructors"></a><h2 id="header-doc-constructors" class="groupheader">Constructor &amp; Destructor Documentation</h2>
-<a id="a59b88797ba6d36c6a0382360084b8589" name="a59b88797ba6d36c6a0382360084b8589"></a>
-<h2 class="memtitle"><span class="permalink"><a href="#a59b88797ba6d36c6a0382360084b8589">&#9670;&#160;</a></span>DramKVEmbeddingCache()</h2>
+<a id="a86b89161f3b8cf14d4807491621fd871" name="a86b89161f3b8cf14d4807491621fd871"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a86b89161f3b8cf14d4807491621fd871">&#9670;&#160;</a></span>DramKVEmbeddingCache()</h2>
 
 <div class="memitem">
 <div class="memproto">
@@ -297,7 +297,12 @@ template&lt;typename weight_type&gt; </div>
         <tr>
           <td class="paramkey"></td>
           <td></td>
-          <td class="paramtype">bool</td>          <td class="paramname"><span class="paramname"><em>enable_ssd_backend</em></span><span class="paramdefsep"> = </span><span class="paramdefval">false</span>&#160;)</td>
+          <td class="paramtype">bool</td>          <td class="paramname"><span class="paramname"><em>enable_ssd_backend</em></span><span class="paramdefsep"> = </span><span class="paramdefval">false</span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">std::optional&lt; c10::intrusive_ptr&lt; <a class="el" href="structkv__mem_1_1_row_storage_config.html">kv_mem::RowStorageConfig</a> &gt; &gt;</td>          <td class="paramname"><span class="paramname"><em>row_storage_config</em></span><span class="paramdefsep"> = </span><span class="paramdefval">std::nullopt</span>&#160;)</td>
         </tr>
       </table>
   </td>
@@ -327,6 +332,7 @@ template&lt;typename weight_type&gt; </div>
     <tr><td class="paramname">table_dims</td><td>the table dimension for each table </td></tr>
     <tr><td class="paramname">hash_size_cumsum</td><td>the hash size cumulative sum for each table </td></tr>
     <tr><td class="paramname">enable_ssd_backend</td><td>whether an SSD backend is wired up, enabling dirty-bit tracking so dirty DRAM blocks can be written back to SSD. The dirty bit denotes a change to the embedding value itself, as opposed to its metadata; in the embedding-cache use case this only happens when a new embedding is inserted, since the cache never updates an existing embedding's value. Defaults to false. </td></tr>
+    <tr><td class="paramname">row_storage_config</td><td>how the table stores written rows; without it, an enrichment config's rows are stored as they are </td></tr>
   </table>
   </dd>
 </dl>
@@ -1290,7 +1296,7 @@ template&lt;typename weight_type&gt; </div>
   </tr>
 </table>
 </div><div class="memdoc">
-<p>Bytes of an HBM row holding a written row: what DRAM stores for it, in the storage format (g8 bytes, INT8 row, or the first enrichment-dim fp16 columns). </p>
+<p>Bytes of an HBM row holding a written row: what DRAM stores for it, in the storage format (g8 bytes, INT8 row, or the first row-storage-dim fp16 columns). </p>
 
 </div>
 </div>
@@ -1498,7 +1504,7 @@ template&lt;typename weight_type&gt; </div>
   </tr>
 </table>
 </div><div class="memdoc">
-<p>Rewrites every stored embedding row as the values serving decodes from its rowwise publish (see EnrichmentConfig::serving_qdq_bit_rate_), for rows that bypassed the enrichment write path, e.g. checkpoint restores. </p><dl class="section return"><dt>Returns</dt><dd>rows changed, or -1 where unsupported </dd></dl>
+<p>Rewrites every stored embedding row as the values serving decodes from its rowwise publish (see <a class="el" href="structkv__mem_1_1_row_storage.html#a828a45f8e849161d034855a0e6dbf4b7">RowStorage::serving_qdq_bit_rate</a>), for rows that bypassed the enrichment write path, e.g. checkpoint restores. </p><dl class="section return"><dt>Returns</dt><dd>rows changed, or -1 where unsupported </dd></dl>
 
 <p>Reimplemented from <a class="el" href="classkv__db_1_1_embedding_k_v_d_b.html#a4d877b043dc04eb076f3dbdf3eaf61bf">EmbeddingKVDB</a>.</p>
 
