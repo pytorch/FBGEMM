@@ -630,6 +630,74 @@ def permute_sequence_embeddings_abstract(
     return permuted_lengths, permuted_embeddings
 
 
+def bucketize_sparse_features_abstract(
+    lengths: Tensor,
+    indices: Tensor,
+    bucketize_pos: bool,
+    my_size: int,
+    weights: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
+    torch._check(lengths.dtype == indices.dtype)
+    torch._check(indices.dtype in (torch.int32, torch.int64))
+    torch._check(lengths.device == indices.device)
+    if lengths.device.type == "cuda":
+        torch._check(
+            lengths.numel() <= torch.iinfo(torch.int32).max,
+            lambda: "lengths.numel() exceeds the supported range",
+        )
+    if weights is not None:
+        if lengths.device.type == "cpu":
+            torch._check(weights.device == lengths.device)
+        torch._check(
+            weights.dtype == torch.float32,
+            lambda: "bucketize_sparse_features only supports float32 weights",
+        )
+    return (
+        lengths.new_empty([lengths.numel() * my_size]),
+        torch.empty_like(indices),
+        torch.empty_like(weights) if weights is not None else None,
+        torch.empty_like(indices) if bucketize_pos else None,
+    )
+
+
+def permute102_baddbmm_permute102_abstract(
+    bias: Tensor, A: Tensor, B: Tensor
+) -> Tensor:
+    torch._check(A.dim() == 3)
+    torch._check(B.dim() == 3)
+    torch._check(A.size(1) == B.size(0))
+    torch._check(A.size(2) == B.size(1))
+    torch._check(bias.size(0) == B.size(0))
+    torch._check(bias.size(1) == B.size(2))
+    if A.device.type == "cpu":
+        # The CPU implementation permutes a contiguous baddbmm result.
+        return A.new_empty([B.size(0), A.size(0), B.size(2)]).permute(1, 0, 2)
+    return A.new_empty([A.size(0), B.size(0), B.size(2)])
+
+
+def bottom_k_per_row_abstract(
+    input: Tensor, k_offsets: Tensor, requires_unique: bool
+) -> Tensor:
+    torch._check(input.dtype == torch.int64)
+    torch._check(k_offsets.dtype == torch.int64)
+    torch._check(k_offsets.dim() == 1)
+    # The offsets' values determine k or the flattened total output size.
+    output_size = torch.library.get_ctx().new_dynamic_size()
+    if k_offsets.numel() == 2:
+        torch._check(
+            input.dim() >= 2, lambda: "fixed-k input must have rank at least 2"
+        )
+        torch._check(
+            input.size(0) > 0, lambda: "fixed-k input must have nonempty batches"
+        )
+        torch._check(
+            input.size(-1) > 0, lambda: "fixed-k input must have nonempty rows"
+        )
+        rows_per_batch = input.numel() // input.size(-1) // input.size(0)
+        return input.new_empty([input.size(0), rows_per_batch, output_size])
+    return input.new_empty([output_size])
+
+
 def block_bucketize_sparse_features_meta(
     lengths: torch.Tensor,
     indices: torch.Tensor,
@@ -1685,6 +1753,18 @@ def _setup() -> None:
         impl_abstract(
             "fbgemm::permute_sequence_embeddings",
             permute_sequence_embeddings_abstract,
+        )
+        impl_abstract(
+            "fbgemm::bucketize_sparse_features",
+            bucketize_sparse_features_abstract,
+        )
+        impl_abstract(
+            "fbgemm::permute102_baddbmm_permute102",
+            permute102_baddbmm_permute102_abstract,
+        )
+        impl_abstract(
+            "fbgemm::bottom_k_per_row",
+            bottom_k_per_row_abstract,
         )
         impl_abstract(
             "fbgemm::block_bucketize_sparse_features",

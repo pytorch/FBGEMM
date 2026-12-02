@@ -21,26 +21,8 @@
     "fbgemm::block_bucketize_sparse_features": {},
     "fbgemm::block_bucketize_sparse_features_2d_weights": {},
     "fbgemm::block_bucketize_sparse_features_inference": {},
-    "fbgemm::bottom_k_per_row": {
-      "MiscOpsTest.test_aot_dispatch_dynamic__test_bottom_unique_k_per_row": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "MiscOpsTest.test_faketensor__test_bottom_unique_k_per_row": {
-        "comment": "",
-        "status": "xfail"
-      }
-    },
-    "fbgemm::bucketize_sparse_features": {
-      "MiscOpsTest.test_aot_dispatch_dynamic__test_bucketize_sparse_features": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "MiscOpsTest.test_faketensor__test_bucketize_sparse_features": {
-        "comment": "",
-        "status": "xfail"
-      }
-    },
+    "fbgemm::bottom_k_per_row": {},
+    "fbgemm::bucketize_sparse_features": {},
     "fbgemm::cat_reorder_batched_ad_indices": {},
     "fbgemm::generic_histogram_binning_calibration_by_feature": {},
     "fbgemm::group_index_select_dim0": {},
@@ -74,16 +56,7 @@
       }
     },
     "fbgemm::pack_segments": {},
-    "fbgemm::permute102_baddbmm_permute102": {
-      "MiscOpsTest.test_aot_dispatch_dynamic__test_permute102_baddbmm_permute102": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "MiscOpsTest.test_faketensor__test_permute102_baddbmm_permute102": {
-        "comment": "",
-        "status": "xfail"
-      }
-    },
+    "fbgemm::permute102_baddbmm_permute102": {},
     "fbgemm::permute_1D_sparse_data": {},
     "fbgemm::permute_2D_sparse_data": {
       "PermuteEmbeddingsTest.test_aot_dispatch_dynamic__test_permute_2D_sparse_data_weights_dtype": {
