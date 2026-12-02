@@ -10,6 +10,7 @@
 import gc
 import math
 import pickle
+import sys
 import tempfile
 import threading
 import time
@@ -23,7 +24,13 @@ import torch
 from fbgemm_gpu.split_embedding_configs import SparseType
 from fbgemm_gpu.tbe.ssd import SSDTableBatchedEmbeddingBags
 from fbgemm_gpu.tbe.ssd.common import get_cache_assoc, pad4
-from fbgemm_gpu.tbe.ssd.ssd_config import EvictionPolicy
+from fbgemm_gpu.tbe.ssd.ssd_config import (
+    EnrichmentPolicy,
+    EnrichmentType,
+    EvictionPolicy,
+    KVFound,
+    RowStoragePolicy,
+)
 from fbgemm_gpu.tbe.ssd.training import BackendType, KVZCHParams
 from fbgemm_gpu.tbe.utils import round_up
 from hypothesis import given, settings, Verbosity
@@ -58,6 +65,26 @@ default_settings: dict[str, Any] = {
 # reliably runs while the held stream is still busy.
 _STREAM_HOLD_CYCLES = 2_000_000_000
 
+# Trigger and keep counts no test table reaches, so the table never evicts.
+_NEVER_EVICT_ROWS = 10**7
+
+
+def _write_counts(
+    inserted: int = 0,
+    overwritten: int = 0,
+    skipped_existing: int = 0,
+    skipped_zero: int = 0,
+    rescored: int = 0,
+) -> dict[str, int]:
+    """The counts set_rows_with_feature_score returns."""
+    return {
+        "inserted": inserted,
+        "overwritten": overwritten,
+        "skipped_existing": skipped_existing,
+        "skipped_zero": skipped_zero,
+        "rescored": rescored,
+    }
+
 
 class _HoldStreamBeforeFill(TorchFunctionMode):
     """Keeps the current stream busy just before ``target.fill_`` runs, so the
@@ -77,7 +104,6 @@ class _HoldStreamBeforeFill(TorchFunctionMode):
 @unittest.skipIf(*running_in_oss)
 @unittest.skipIf(*gpu_unavailable)
 class SSDCheckpointTest(unittest.TestCase):
-    # pyre-ignore[2]: the backend is a torch.classes.fbgemm custom class
     def coordinated_maybe_evict(
         self, backend, step: int = 0, free_mem_bytes: int = 0
     ) -> None:
@@ -108,6 +134,7 @@ class SSDCheckpointTest(unittest.TestCase):
         disable_random_init: bool = False,
         enable_blob_db: bool = False,
         backend_return_whole_row: bool = False,
+        row_storage_config: object | None = None,
     ) -> object:
         if backend_type == BackendType.SSD:
             assert ssd_directory
@@ -181,6 +208,7 @@ class SSDCheckpointTest(unittest.TestCase):
                 hash_size_cumsum=hash_size_cumsum,
                 backend_return_whole_row=backend_return_whole_row,
                 disable_random_init=disable_random_init,
+                row_storage_config=row_storage_config,
             )
         elif backend_type == BackendType.DRAM_SSD:
             eviction_config = None
@@ -422,12 +450,10 @@ class SSDCheckpointTest(unittest.TestCase):
         event = threading.Event()
         get_sleep_ms = 50
 
-        # pyre-ignore
         def trigger_get() -> None:
             event.set()
             emb.ssd_db.get(indices.clone(), weights_out, count, get_sleep_ms)
 
-        # pyre-ignore
         def trigger_set() -> None:
             event.wait()
             time.sleep(
@@ -1804,6 +1830,730 @@ class SSDCheckpointTest(unittest.TestCase):
         self.assertTrue(exec_duration_ms.item() >= 0)
         self.assertTrue(all(eviction_threshold_with_dry_run > 0))
 
+    def _feature_score_cache(
+        self,
+        max_D: int,
+        E: int,
+        trigger: int = _NEVER_EVICT_ROWS,
+        keep: int = _NEVER_EVICT_ROWS,
+        row_storage_config: object | None = None,
+        incremental_histogram: bool = True,
+    ) -> object:
+        """A count-bound feature score table, with the incremental histogram
+        that set_rows_with_feature_score needs unless incremental_histogram is
+        False."""
+        env = {"KVZCH_FS_INCREMENTAL_HISTOGRAM": "1" if incremental_histogram else ""}
+        with patch.dict("os.environ", env):
+            return self.generate_fbgemm_kv_backend(
+                max_D=max_D,
+                weight_precision=SparseType.FP16,
+                enable_l2=False,
+                feature_dims=torch.tensor([max_D], dtype=torch.int64),
+                hash_size_cumsum=torch.tensor([0, E], dtype=torch.int64),
+                backend_type=BackendType.DRAM,
+                eviction_policy=EvictionPolicy(
+                    eviction_trigger_mode=4,  # id count
+                    eviction_strategy=5,  # feature score
+                    feature_score_counter_decay_rates=[1.0],
+                    training_id_eviction_trigger_count=[trigger],
+                    training_id_keep_count=[keep],
+                    ttls_in_mins=[0],
+                    threshold_calculation_bucket_stride=0.01,
+                    threshold_calculation_bucket_num=100000,
+                    interval_for_insufficient_eviction_s=0,
+                    interval_for_sufficient_eviction_s=0,
+                    interval_for_feature_statistics_decay_s=10000,
+                    enable_eviction_for_feature_score_eviction_policy=[True],
+                ),
+                disable_random_init=True,
+                row_storage_config=row_storage_config,
+            )
+
+    @staticmethod
+    def _feature_scores(dram_kv_backend: object, keys: torch.Tensor) -> torch.Tensor:
+        metadata = dram_kv_backend.get_kv_zch_eviction_metadata_by_snapshot(
+            keys, torch.tensor([keys.numel()]), None
+        )
+        return ((metadata >> 32) & 0x7FFFFFFF).to(torch.int32).view(torch.float32)
+
+    def _check_round_keeps_top_scores(
+        self,
+        dram_kv_backend: object,
+        keys: torch.Tensor,
+        scores: torch.Tensor,
+        max_D: int,
+        E: int,
+        keep: int,
+    ) -> None:
+        """Runs an eviction round as a cache-mode TBE does, and checks that it
+        keeps about `keep` of `keys`, those with the top `scores`."""
+        # A round evicts a hashed share of its boundary bucket, which at
+        # _feature_score_cache's stride 0.01 holds a row or two of these tests'
+        # 1200 scores over a range of 100. Only those rows sway the kept count,
+        # and only that bucket holds both kept and evicted scores, less than a
+        # stride apart: the slacks leave a wide margin over both.
+        kept_count_slack, score_overlap_slack = 20, 0.02
+        # Nothing writes back, so gets resume rounds.
+        dram_kv_backend.set_resume_eviction_after_get(True)
+        n = keys.numel()
+        self.coordinated_maybe_evict(dram_kv_backend)
+        dram_kv_backend.get(
+            keys, torch.empty(n, max_D, dtype=torch.float16), torch.tensor([n])
+        )
+        dram_kv_backend.wait_until_eviction_done()
+        kept = set(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist())
+        self.assertLessEqual(abs(len(kept) - keep), kept_count_slack)
+        kept_mask = torch.tensor([k in kept for k in keys.tolist()])
+        self.assertGreater(
+            scores[kept_mask].min(), scores[~kept_mask].max() - score_overlap_slack
+        )
+
+    def test_dram_kv_set_rows_with_feature_score(self) -> None:
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([3, 7, 11, 19], dtype=torch.int64)
+        rows = torch.randn(4, max_D, dtype=torch.float16)
+        rows[2] = 0
+        stats = dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            rows.clone(),
+            torch.tensor([4]),
+            torch.tensor([0.5, 1.5, 2.5, -1.0]),
+            False,
+        )
+        self.assertEqual(stats, _write_counts(inserted=3, skipped_zero=1))
+        out = torch.empty(4, max_D, dtype=torch.float16)
+        dram_kv_backend.get(keys, out, torch.tensor([4]))
+        torch.testing.assert_close(out, rows)
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys[[0, 1, 3]]),
+            torch.tensor([0.5, 1.5, 0.0]),
+        )
+
+    def test_dram_kv_set_rows_with_feature_score_overwrite(self) -> None:
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([3, 7], dtype=torch.int64)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            torch.randn(2, max_D, dtype=torch.float16),
+            torch.tensor([2]),
+            torch.tensor([0.5, 1.5]),
+            False,
+        )
+        # Existing rows are only replaced with overwrite, and keep their score.
+        new_rows = torch.randn(2, max_D, dtype=torch.float16)
+        stats = dram_kv_backend.set_rows_with_feature_score(
+            keys, new_rows.clone(), torch.tensor([2]), torch.ones(2), False
+        )
+        self.assertEqual(stats, _write_counts(skipped_existing=2))
+        # trainer_rows only decides whether the rows go to RES, which is off here.
+        stats = dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            new_rows.clone(),
+            torch.tensor([2]),
+            torch.ones(2),
+            True,
+            trainer_rows=True,
+        )
+        self.assertEqual(stats, _write_counts(overwritten=2))
+        out = torch.empty(2, max_D, dtype=torch.float16)
+        dram_kv_backend.get(keys, out, torch.tensor([2]))
+        torch.testing.assert_close(out, new_rows)
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([0.5, 1.5])
+        )
+
+    def test_dram_kv_set_rows_with_feature_score_zero_rows_replace_no_row(
+        self,
+    ) -> None:
+        """A row of zeros, which reads as a miss anyway, adds no key and replaces
+        no stored row, with overwrite too, while a stored key still takes its new
+        score."""
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([3, 7], dtype=torch.int64)
+        rows = torch.randn(2, max_D, dtype=torch.float16)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys, rows.clone(), torch.tensor([2]), torch.tensor([0.5, 1.5]), False
+        )
+        stats = dram_kv_backend.set_rows_with_feature_score(
+            torch.tensor([3, 7, 11], dtype=torch.int64),
+            torch.zeros(3, max_D, dtype=torch.float16),
+            torch.tensor([3]),
+            torch.tensor([4.0, 2.0, 1.0]),
+            True,
+            replace_scores=True,
+        )
+        self.assertEqual(
+            stats, _write_counts(skipped_existing=2, skipped_zero=1, rescored=2)
+        )
+        out = torch.empty(2, max_D, dtype=torch.float16)
+        dram_kv_backend.get(keys, out, torch.tensor([2]))
+        torch.testing.assert_close(out, rows)
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([4.0, 2.0])
+        )
+        self.assertEqual(
+            sorted(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist()),
+            keys.tolist(),
+        )
+
+    def test_dram_kv_set_rows_with_feature_score_rejects_bad_args(self) -> None:
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([3, 7], dtype=torch.int64)
+        rows = torch.randn(2, max_D, dtype=torch.float16)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys, rows.clone(), torch.tensor([2]), torch.tensor([0.5, 1.5]), False
+        )
+        for score in (float("nan"), float("inf")):
+            with self.assertRaisesRegex(RuntimeError, "finite init_scores"):
+                dram_kv_backend.set_rows_with_feature_score(
+                    keys,
+                    rows.clone(),
+                    torch.tensor([2]),
+                    torch.tensor([1.0, score]),
+                    True,
+                )
+        # A count of one non-negative int64 or int32.
+        for count in (
+            torch.tensor([], dtype=torch.int64),
+            torch.tensor([2], dtype=torch.uint8),
+            torch.tensor([-1]),
+        ):
+            with self.assertRaises(RuntimeError):
+                dram_kv_backend.set_rows_with_feature_score(
+                    keys, rows.clone(), count, torch.ones(2), True
+                )
+        # A key past the table, which feature score eviction cannot place.
+        with self.assertRaisesRegex(RuntimeError, "past the tables' hash size"):
+            dram_kv_backend.set_rows_with_feature_score(
+                torch.tensor([5, E], dtype=torch.int64),
+                rows.clone(),
+                torch.tensor([2]),
+                torch.ones(2),
+                True,
+            )
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([0.5, 1.5])
+        )
+        self.assertEqual(
+            sorted(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist()),
+            sorted(keys.tolist()),
+        )
+
+    def test_dram_kv_set_rows_with_feature_score_needs_the_incremental_histogram(
+        self,
+    ) -> None:
+        """A histogram rebuilt in each round's scan would count twice the rows
+        inserted ahead of a paused round's cursor. check_feature_score_writes
+        says so before the first write."""
+        dram_kv_backend = self._feature_score_cache(
+            8, 1000, incremental_histogram=False
+        )
+        with self.assertRaisesRegex(RuntimeError, "KVZCH_FS_INCREMENTAL_HISTOGRAM"):
+            dram_kv_backend.check_feature_score_writes()
+        with self.assertRaisesRegex(RuntimeError, "KVZCH_FS_INCREMENTAL_HISTOGRAM"):
+            dram_kv_backend.set_rows_with_feature_score(
+                torch.tensor([3], dtype=torch.int64),
+                torch.ones(1, 8, dtype=torch.float16),
+                torch.tensor([1]),
+                torch.ones(1),
+                False,
+            )
+        self._feature_score_cache(8, 1000).check_feature_score_writes()
+
+    def test_dram_kv_set_rows_with_feature_score_replaces_scores(self) -> None:
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([3, 7], dtype=torch.int64)
+        rows = torch.randn(2, max_D, dtype=torch.float16)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys, rows.clone(), torch.tensor([2]), torch.tensor([0.5, 1.5]), False
+        )
+        # The stored keys take the new scores and keep their rows; a new key is
+        # inserted at its score.
+        all_keys = torch.tensor([3, 7, 11], dtype=torch.int64)
+        new_rows = torch.randn(3, max_D, dtype=torch.float16)
+        stats = dram_kv_backend.set_rows_with_feature_score(
+            all_keys,
+            new_rows.clone(),
+            torch.tensor([3]),
+            torch.tensor([4.0, -1.0, 2.0]),
+            False,
+            replace_scores=True,
+        )
+        self.assertEqual(
+            stats, _write_counts(inserted=1, skipped_existing=2, rescored=2)
+        )
+        out = torch.empty(3, max_D, dtype=torch.float16)
+        dram_kv_backend.get(all_keys, out, torch.tensor([3]))
+        torch.testing.assert_close(out, torch.cat([rows, new_rows[2:]]))
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, all_keys),
+            torch.tensor([4.0, 0.0, 2.0]),
+        )
+        # With overwrite, the rows too.
+        stats = dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            new_rows[:2].clone(),
+            torch.tensor([2]),
+            torch.tensor([6.0, 8.0]),
+            True,
+            replace_scores=True,
+        )
+        self.assertEqual(stats, _write_counts(overwritten=2, rescored=2))
+        out = torch.empty(2, max_D, dtype=torch.float16)
+        dram_kv_backend.get(keys, out, torch.tensor([2]))
+        torch.testing.assert_close(out, new_rows[:2])
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([6.0, 8.0])
+        )
+
+    def test_dram_kv_incremental_histogram_counts_changed_scores(self) -> None:
+        """Rescoring writes, adds and scored reads move the histogram buckets of
+        the rows they score."""
+        torch.manual_seed(0)
+        max_D, E, n, trigger, keep = 8, 100000, 1200, 1000, 800
+        keys = torch.randperm(E)[:n].to(torch.int64)
+        scores = torch.rand(n) * 100
+        # Lifts the lower half above the upper half. Only a histogram that
+        # moved their buckets puts the round's boundary among the new scores:
+        # the insert scores' boundary is below them all, so nothing would go.
+        added = (scores < 50).float() * 100
+
+        def rescore(backend: object) -> None:
+            backend.set_rows_with_feature_score(
+                keys,
+                torch.randn(n, max_D, dtype=torch.float16),
+                torch.tensor([n]),
+                scores + added,
+                False,
+                replace_scores=True,
+            )
+
+        def add_scores(backend: object) -> None:
+            backend.add_feature_scores_existing_only(keys, torch.tensor([n]), added)
+
+        def read_adding_scores(backend: object) -> None:
+            backend.get_with_found_mask(
+                indices=keys,
+                weights=torch.empty(n, max_D, dtype=torch.float16),
+                count=torch.tensor([n]),
+                found_mask=torch.zeros(n, dtype=torch.uint8),
+                scores=added,
+            )
+
+        for change in (rescore, add_scores, read_adding_scores):
+            with self.subTest(change=change.__name__):
+                dram_kv_backend = self._feature_score_cache(max_D, E, trigger, keep)
+                dram_kv_backend.set_rows_with_feature_score(
+                    keys,
+                    torch.randn(n, max_D, dtype=torch.float16),
+                    torch.tensor([n]),
+                    scores,
+                    False,
+                )
+                change(dram_kv_backend)
+                self._check_round_keeps_top_scores(
+                    dram_kv_backend, keys, scores + added, max_D, E, keep
+                )
+
+    def test_dram_kv_apply_queued_feature_score_decay(self) -> None:
+        torch.manual_seed(0)
+        max_D, E, n = 8, 1000, 100
+        # A round would keep half of the rows.
+        dram_kv_backend = self._feature_score_cache(max_D, E, n // 2, n // 2)
+        keys = torch.randperm(E)[:n].to(torch.int64)
+        scores = torch.rand(n) * 100
+        dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            torch.randn(n, max_D, dtype=torch.float16),
+            torch.tensor([n]),
+            scores,
+            False,
+        )
+        dram_kv_backend.set_external_feature_score_decay(enabled=True)
+        dram_kv_backend.decay_feature_scores(factor=0.5)
+        self.assertEqual(dram_kv_backend.pending_feature_score_decay(), 0.5)
+        dram_kv_backend.apply_queued_feature_score_decay()
+        self.assertEqual(dram_kv_backend.pending_feature_score_decay(), 1.0)
+        self.assertEqual(dram_kv_backend.get_keys_in_range(0, E).numel(), n)
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), scores * 0.5
+        )
+        # Spent: a second call decays nothing.
+        dram_kv_backend.apply_queued_feature_score_decay()
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), scores * 0.5
+        )
+
+    def test_dram_kv_decay_feature_scores_takes_factors_in_0_1(self) -> None:
+        dram_kv_backend = self._feature_score_cache(8, 1000)
+        dram_kv_backend.set_external_feature_score_decay(True)
+        dram_kv_backend.decay_feature_scores(1.0)
+        for factor in (0.0, -0.5, 1.5, float("nan"), float("inf")):
+            with self.subTest(factor=factor), self.assertRaises(RuntimeError):
+                dram_kv_backend.decay_feature_scores(factor)
+
+    def test_dram_kv_queued_decay_restores_from_its_floor(self) -> None:
+        # Their product, 1e-400, would underflow to 0, which a restore could not
+        # queue again.
+        dram_kv_backend = self._feature_score_cache(8, 1000)
+        dram_kv_backend.set_external_feature_score_decay(True)
+        dram_kv_backend.decay_feature_scores(1e-200)
+        dram_kv_backend.decay_feature_scores(1e-200)
+        pending = dram_kv_backend.pending_feature_score_decay()
+        self.assertEqual(pending, sys.float_info.min)
+        restored = self._feature_score_cache(8, 1000)
+        restored.set_external_feature_score_decay(True)
+        restored.decay_feature_scores(pending)
+        self.assertEqual(restored.pending_feature_score_decay(), pending)
+
+    def test_dram_kv_decay_feature_scores_needs_external_decay(self) -> None:
+        """Rounds apply no queued factor without it, so queueing one fails."""
+        dram_kv_backend = self._feature_score_cache(8, 1000)
+        for decay in (
+            lambda: dram_kv_backend.decay_feature_scores(0.5),
+            dram_kv_backend.apply_queued_feature_score_decay,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "set_external_feature_score_decay"
+            ):
+                decay()
+        dram_kv_backend.set_external_feature_score_decay(True)
+        dram_kv_backend.decay_feature_scores(0.5)
+        self.assertEqual(dram_kv_backend.pending_feature_score_decay(), 0.5)
+        # Off again, the factor stays queued for a round with it on.
+        dram_kv_backend.set_external_feature_score_decay(False)
+        with self.assertRaisesRegex(RuntimeError, "set_external_feature_score_decay"):
+            dram_kv_backend.apply_queued_feature_score_decay()
+        self.assertEqual(dram_kv_backend.pending_feature_score_decay(), 0.5)
+
+    def test_dram_kv_decay_feature_scores_needs_feature_score_eviction(
+        self,
+    ) -> None:
+        dram_kv_backend = self.generate_fbgemm_kv_backend(
+            max_D=8,
+            weight_precision=SparseType.FP16,
+            enable_l2=False,
+            feature_dims=torch.tensor([8], dtype=torch.int64),
+            hash_size_cumsum=torch.tensor([0, 1000], dtype=torch.int64),
+            backend_type=BackendType.DRAM,
+            disable_random_init=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, "feature score eviction"):
+            dram_kv_backend.set_external_feature_score_decay(True)
+        with self.assertRaisesRegex(RuntimeError, "feature score eviction"):
+            dram_kv_backend.decay_feature_scores(0.5)
+        with self.assertRaisesRegex(RuntimeError, "feature score eviction"):
+            dram_kv_backend.pending_feature_score_decay()
+
+    def test_dram_kv_feature_score_writes_need_feature_score_eviction(
+        self,
+    ) -> None:
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        keys = torch.randperm(E)[:4]
+        rows = torch.randn(4, max_D, dtype=torch.float16)
+        counter_backend = self.generate_fbgemm_kv_backend(
+            max_D=max_D,
+            weight_precision=SparseType.FP16,
+            enable_l2=False,
+            feature_dims=torch.tensor([max_D], dtype=torch.int64),
+            hash_size_cumsum=torch.tensor([0, E], dtype=torch.int64),
+            backend_type=BackendType.DRAM,
+            eviction_policy=EvictionPolicy(
+                eviction_trigger_mode=4,  # id count
+                eviction_strategy=1,  # counter
+                counter_thresholds=[1],
+                counter_decay_rates=[0.5],
+                training_id_eviction_trigger_count=[_NEVER_EVICT_ROWS],
+                training_id_keep_count=[_NEVER_EVICT_ROWS],
+                enable_eviction_for_feature_score_eviction_policy=[True],
+            ),
+            disable_random_init=True,
+        )
+        # The scores would land in the counts the counter policy evicts by.
+        with self.assertRaisesRegex(RuntimeError, "feature score eviction"):
+            counter_backend.set_rows_with_feature_score(
+                keys, rows.clone(), torch.tensor([4]), torch.ones(4), False
+            )
+        self.assertEqual(counter_backend.get_keys_in_range(0, E).numel(), 0)
+        self.assertEqual(
+            counter_backend.add_feature_scores_existing_only(
+                keys, torch.tensor([4]), torch.ones(4)
+            ),
+            -1,
+        )
+        # Without eviction, the rows are stored, with no scores to add to.
+        plain_backend = self.generate_fbgemm_kv_backend(
+            max_D=max_D,
+            weight_precision=SparseType.FP16,
+            enable_l2=False,
+            feature_dims=torch.tensor([max_D], dtype=torch.int64),
+            hash_size_cumsum=torch.tensor([0, E], dtype=torch.int64),
+            backend_type=BackendType.DRAM,
+            disable_random_init=True,
+        )
+        stats = plain_backend.set_rows_with_feature_score(
+            keys, rows.clone(), torch.tensor([4]), torch.ones(4), False
+        )
+        self.assertEqual(stats, _write_counts(inserted=4))
+        out = torch.empty(4, max_D, dtype=torch.float16)
+        plain_backend.get(keys, out, torch.tensor([4]))
+        torch.testing.assert_close(out, rows)
+        self.assertEqual(
+            plain_backend.add_feature_scores_existing_only(
+                keys, torch.tensor([4]), torch.ones(4)
+            ),
+            -1,
+        )
+
+    def test_dram_kv_set_rows_with_serving_qdq(self) -> None:
+        torch.manual_seed(0)
+        max_D, dim, E = 12, 8, 1000
+        # The first dim columns of a row are published at INT4.
+        dram_kv_backend = self._feature_score_cache(
+            max_D,
+            E,
+            row_storage_config=torch.classes.fbgemm.RowStorageConfig(
+                dim, serving_qdq_bit_rate=4
+            ),
+        )
+        keys = torch.randperm(E)[:16]
+        rows = torch.zeros(16, max_D, dtype=torch.float16)
+        rows[:, :dim] = torch.randn(16, dim, dtype=torch.float16)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys, rows.clone(), torch.tensor([16]), torch.ones(16), overwrite=False
+        )
+        stored = torch.empty(16, dim, dtype=torch.float16)
+        dram_kv_backend.get(keys, stored, torch.tensor([16]))
+
+        def round_trip(x: torch.Tensor) -> torch.Tensor:
+            return torch.ops.fbgemm.FusedNBitRowwiseQuantizedSBHalfToFloatOrHalf(
+                torch.ops.fbgemm.FloatOrHalfToFusedNBitRowwiseQuantizedSBHalf(x, 4),
+                4,
+                1,
+            )
+
+        # What serving decodes from the INT4 publish of the stored rows is the
+        # stored rows themselves.
+        torch.testing.assert_close(round_trip(stored), stored, atol=0, rtol=0)
+        torch.testing.assert_close(
+            stored, round_trip(rows[:, :dim].contiguous()), atol=0.5, rtol=0
+        )
+        self.assertFalse(torch.equal(stored, rows[:, :dim]))
+
+    def test_dram_kv_add_feature_scores_existing_only(self) -> None:
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([5, 6], dtype=torch.int64)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            torch.ones(2, max_D, dtype=torch.float16),
+            torch.tensor([2]),
+            torch.tensor([1.0, 2.0]),
+            False,
+        )
+        missing = torch.tensor([42], dtype=torch.int64)
+        updated = dram_kv_backend.add_feature_scores_existing_only(
+            indices=torch.cat([keys, missing]),
+            count=torch.tensor([3]),
+            scores=torch.tensor([0.5, 0.5, 9.0]),
+        )
+        self.assertEqual(updated, 2)
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([1.5, 2.5])
+        )
+        # A count past the keys or the scores.
+        with self.assertRaises(RuntimeError):
+            dram_kv_backend.add_feature_scores_existing_only(
+                keys, torch.tensor([3]), torch.tensor([0.5, 0.5, 0.5])
+            )
+        with self.assertRaises(RuntimeError):
+            dram_kv_backend.add_feature_scores_existing_only(
+                keys, torch.tensor([2]), torch.tensor([0.5])
+            )
+        for score in (float("nan"), float("inf")):
+            with self.assertRaisesRegex(RuntimeError, "finite scores"):
+                dram_kv_backend.add_feature_scores_existing_only(
+                    keys, torch.tensor([2]), torch.tensor([0.5, score])
+                )
+        for count in (
+            torch.tensor([], dtype=torch.int64),
+            torch.tensor([2], dtype=torch.uint8),
+            torch.tensor([-1]),
+        ):
+            with self.assertRaises(RuntimeError):
+                dram_kv_backend.add_feature_scores_existing_only(
+                    keys, count, torch.tensor([0.5, 0.5])
+                )
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([1.5, 2.5])
+        )
+        self.assertEqual(
+            sorted(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist()),
+            [5, 6],
+        )
+
+    def test_dram_kv_add_feature_scores_existing_only_many_keys(self) -> None:
+        torch.manual_seed(0)
+        max_D, E, n, num_reads = 8, 10**6, 3000, 20000
+        # With the CU cache's read knobs, the num_reads keys take the segmented
+        # shard reads, their lookups prefetched 8 ahead.
+        cu_cache_reads = {
+            "KVZCH_DRAM_LOOKUP_PREFETCH_DISTANCE": "8",
+            "KVZCH_DRAM_SEGMENTED_SHARD_READS": "1",
+            "KVZCH_PARALLEL_DRAM_SHARD_INPUT": "1",
+            "KVZCH_SKIP_DRAM_PERF_TIMING": "1",
+        }
+        for env in ({}, cu_cache_reads):
+            with self.subTest(env=env), patch.dict("os.environ", env):
+                dram_kv_backend = self._feature_score_cache(max_D, E)
+                # The first n are stored, the rest are not.
+                all_keys = torch.randperm(E)[: 2 * n].to(torch.int64)
+                init_scores = torch.rand(n) * 10
+                dram_kv_backend.set_rows_with_feature_score(
+                    all_keys[:n],
+                    torch.randn(n, max_D, dtype=torch.float16),
+                    torch.tensor([n]),
+                    init_scores,
+                    False,
+                )
+                positions = torch.randint(0, 2 * n, (num_reads,))
+                read_scores = torch.randn(num_reads)
+                updated = dram_kv_backend.add_feature_scores_existing_only(
+                    all_keys[positions], torch.tensor([num_reads]), read_scores
+                )
+                stored = positions < n
+                self.assertEqual(updated, int(stored.sum()))
+                expected = init_scores.index_add(
+                    0, positions[stored], read_scores[stored].clamp(min=0)
+                )
+                torch.testing.assert_close(
+                    self._feature_scores(dram_kv_backend, all_keys[:n]), expected
+                )
+                self.assertEqual(
+                    sorted(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist()),
+                    sorted(all_keys[:n].tolist()),
+                )
+
+    def test_dram_kv_found_mask_reads_add_feature_scores(self) -> None:
+        torch.manual_seed(0)
+        max_D, E = 8, 1000
+        dram_kv_backend = self._feature_score_cache(max_D, E)
+        keys = torch.tensor([5, 6], dtype=torch.int64)
+        rows = torch.randn(2, max_D, dtype=torch.float16)
+        dram_kv_backend.set_rows_with_feature_score(
+            keys, rows.clone(), torch.tensor([2]), torch.tensor([1.0, 2.0]), False
+        )
+        indices = torch.tensor([6, 42, 5], dtype=torch.int64)
+        weights = torch.zeros(3, max_D, dtype=torch.float16)
+        found_mask = torch.zeros(3, dtype=torch.uint8)
+        dram_kv_backend.get_with_found_mask(
+            indices=indices,
+            weights=weights,
+            count=torch.tensor([3]),
+            found_mask=found_mask,
+            scores=torch.tensor([0.5, 9.0, -1.0]),
+        )
+        torch.testing.assert_close(
+            found_mask, torch.tensor([1, 0, 1], dtype=torch.uint8)
+        )
+        torch.testing.assert_close(weights[[0, 2]], rows[[1, 0]])
+        # Key 6 takes 0.5 and key 5 nothing, its score being negative; key 42
+        # stays absent.
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys), torch.tensor([1.0, 2.5])
+        )
+        self.assertEqual(
+            sorted(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist()),
+            [5, 6],
+        )
+        with self.assertRaisesRegex(RuntimeError, "finite scores"):
+            dram_kv_backend.get_with_found_mask(
+                indices=indices,
+                weights=weights,
+                count=torch.tensor([3]),
+                found_mask=found_mask,
+                scores=torch.tensor([0.5, float("nan"), 0.5]),
+            )
+
+    def test_dram_kv_payload_reads_add_feature_scores(self) -> None:
+        torch.manual_seed(0)
+        dim, E = 16, 1000
+        dram_kv_backend = self._feature_score_cache(
+            dim,
+            E,
+            row_storage_config=torch.classes.fbgemm.RowStorageConfig(
+                dim,
+                serving_qdq_bit_rate=4,
+                serving_qdq_group_size=8,
+                packed_storage=True,
+            ),
+        )
+        keys = torch.tensor([5, 6, 7], dtype=torch.int64)
+        rows = torch.randn(3, dim, dtype=torch.float16)
+        # No serving fixed point, so kept as fp16 outside its packed block.
+        rows[2, 3] = float("inf")
+        dram_kv_backend.set_rows_with_feature_score(
+            keys, rows, torch.tensor([3]), torch.tensor([1.0, 2.0, 3.0]), False
+        )
+        indices = torch.tensor([7, 42, 5, 6], dtype=torch.int64)
+        payloads = torch.full(
+            (4, dram_kv_backend.hbm_written_row_bytes()), 0xAB, dtype=torch.uint8
+        )
+        found_mask = torch.zeros(4, dtype=torch.uint8)
+        dram_kv_backend.get_int8_payloads(
+            indices=indices,
+            rows=payloads,
+            count=torch.tensor([4]),
+            found_mask=found_mask,
+            scores=torch.tensor([0.5, 9.0, 0.25, -1.0]),
+        )
+        # Key 7 is present, with no g8 bytes to read.
+        torch.testing.assert_close(
+            found_mask,
+            torch.tensor(
+                [KVFound.FP16_FALLBACK, KVFound.ABSENT, KVFound.FOUND, KVFound.FOUND],
+                dtype=torch.uint8,
+            ),
+        )
+        self.assertEqual(int(payloads[:2].count_nonzero()), 0)
+        self.assertGreater(int(payloads[2:].count_nonzero()), 0)
+        torch.testing.assert_close(
+            self._feature_scores(dram_kv_backend, keys),
+            torch.tensor([1.25, 2.0, 3.5]),
+        )
+        self.assertEqual(
+            sorted(dram_kv_backend.get_keys_in_range(0, E).flatten().tolist()),
+            [5, 6, 7],
+        )
+
+    def test_dram_kv_feature_score_eviction_keeps_top_scores(self) -> None:
+        torch.manual_seed(0)
+        max_D, E, n, trigger, keep = 8, 100000, 1200, 1000, 800
+        dram_kv_backend = self._feature_score_cache(max_D, E, trigger, keep)
+        keys = torch.randperm(E)[:n].to(torch.int64)
+        scores = torch.rand(n) * 100
+        dram_kv_backend.set_rows_with_feature_score(
+            keys,
+            torch.randn(n, max_D, dtype=torch.float16),
+            torch.tensor([n]),
+            scores,
+            False,
+        )
+        self._check_round_keeps_top_scores(
+            dram_kv_backend, keys, scores, max_D, E, keep
+        )
+
     @given(
         T=st.integers(min_value=2, max_value=10),
         D=st.integers(min_value=2, max_value=128),
@@ -2480,6 +3230,413 @@ class SSDCheckpointTest(unittest.TestCase):
             )
             self.assertEqual(keys_out.numel(), E)
             self.assertEqual(sorted(keys_out.flatten().tolist()), list(range(E)))
+
+    def _build_row_storage_tbe(
+        self,
+        ssd_directory: str,
+        row_storage_policy: RowStoragePolicy | None = None,
+        externally_written: bool = False,
+        weights_precision: SparseType = SparseType.FP32,
+        backend_type: BackendType = BackendType.DRAM,
+        enrichment_policy: EnrichmentPolicy | None = None,
+        prefetch_pipeline: bool = False,
+        dims: tuple[int, ...] = (16,),
+    ) -> SSDTableBatchedEmbeddingBags:
+        """An embedding-cache TBE of a table of 100 rows per dim in `dims`."""
+        T = len(dims)
+        E = 100
+        bucket_size = 50
+        kv_zch_params = KVZCHParams(
+            bucket_offsets=[(0, E // bucket_size)] * T,
+            bucket_sizes=[bucket_size] * T,
+            enable_optimizer_offloading=True,
+            embedding_cache_mode=True,
+            backend_return_whole_row=True,
+            eviction_policy=EvictionPolicy(
+                eviction_trigger_mode=0,
+                meta_header_lens=[16 // (weights_precision.bit_rate() // 8)] * T,
+            ),
+            enrichment_policy=enrichment_policy,
+            row_storage_policy=row_storage_policy,
+            externally_written=externally_written,
+        )
+        return SSDTableBatchedEmbeddingBags(
+            embedding_specs=[(E, D) for D in dims],
+            feature_table_map=list(range(T)),
+            ssd_storage_directory=ssd_directory,
+            cache_sets=1,
+            ssd_uniform_init_lower=-0.1,
+            ssd_uniform_init_upper=0.1,
+            weights_precision=weights_precision,
+            kv_zch_params=kv_zch_params,
+            backend_type=backend_type,
+            prefetch_pipeline=prefetch_pipeline,
+        )
+
+    def test_embedding_cache_stores_rows_in_each_row_storage_format(self) -> None:
+        """An FP16 table takes each row storage format without enrichment."""
+        for policy, raw_rows in (
+            (RowStoragePolicy(int8_storage=True), True),
+            (
+                RowStoragePolicy(
+                    serving_qdq_bit_rate=4,
+                    serving_qdq_group_size=8,
+                    packed_storage=True,
+                ),
+                True,
+            ),
+            (RowStoragePolicy(serving_qdq_bit_rate=4), False),
+        ):
+            with self.subTest(policy=policy):
+                with tempfile.TemporaryDirectory() as ssd_directory:
+                    emb = self._build_row_storage_tbe(
+                        ssd_directory, policy, weights_precision=SparseType.FP16
+                    )
+                    self.assertEqual(emb.row_storage_policy, policy)
+                    self.assertFalse(emb.externally_written)
+                    self.assertEqual(emb.ssd_db.get_raw_row_bytes() > 0, raw_rows)
+                    if not raw_rows:
+                        # A set stores fp16 rows as given; the restore rewrite of
+                        # apply_state_dict turns them into their serving values,
+                        # fixed points that a second rewrite leaves as they are.
+                        rows = torch.randn(
+                            8,
+                            emb.cache_row_dim,
+                            generator=torch.Generator().manual_seed(0),
+                        ).half()
+                        emb.ssd_db.set(torch.arange(8), rows, torch.tensor([8]))
+                        emb.apply_state_dict()
+                        stored = torch.empty_like(rows)
+                        emb.ssd_db.get(torch.arange(8), stored, torch.tensor([8]))
+                        self.assertFalse(torch.equal(stored, rows))
+                        self.assertEqual(emb.ssd_db.serving_qdq_existing_rows(), 0)
+
+    def test_a_row_storage_policy_leaves_the_table_written_through_the_tbe(
+        self,
+    ) -> None:
+        """A row storage policy only sets the stored bytes: a flush still writes
+        the L1 rows back, which direct_write_embedding writes into."""
+        with tempfile.TemporaryDirectory() as ssd_directory:
+            emb = self._build_row_storage_tbe(ssd_directory, RowStoragePolicy())
+            self.assertFalse(emb.externally_written)
+            # One occupied L1 slot.
+            emb.lxu_cache_state.view(-1)[0] = 3
+            emb.lxu_cache_weights[0] = 0.5
+            emb.flush()
+            stored = torch.zeros(1, emb.cache_row_dim)
+            emb.ssd_db.get(torch.tensor([3]), stored, torch.tensor([1]))
+            torch.testing.assert_close(stored, torch.full_like(stored, 0.5))
+
+    def test_a_direct_write_cache_takes_no_ring_pad_still_queued(self) -> None:
+        """A table written by direct_write_embedding keeps its scratch pads
+        queued until the call pops them. Forwards that no call follows, as an
+        in-train eval runs them, leave more pads queued than the ring has slots:
+        their prefetches take fresh pads rather than ones still queued, and the
+        TBE warns once."""
+        with tempfile.TemporaryDirectory() as ssd_directory:
+            emb = self._build_row_storage_tbe(ssd_directory, prefetch_pipeline=True)
+            self.assertFalse(emb.externally_written)
+            device = emb.current_device
+            keys = torch.tensor([3, 7, 11, 19])
+            offsets = torch.arange(keys.numel() + 1)
+            rows = (
+                torch.rand(
+                    keys.numel(),
+                    emb.cache_row_dim,
+                    generator=torch.Generator().manual_seed(2),
+                )
+                + 0.5
+            )
+            emb.ssd_db.set(keys, rows, torch.tensor([keys.numel()]))
+            # More forwards than the three pads of the ring.
+            forwards = 5
+            with self.assertLogs(level="WARNING") as logs:
+                for _ in range(forwards):
+                    with torch.no_grad():
+                        emb(keys.to(device), offsets.to(device))
+            torch.cuda.synchronize()
+            queued = [
+                entry[0].untyped_storage().data_ptr()
+                for entry in emb.ssd_scratch_pad_eviction_data
+            ]
+            self.assertEqual(len(queued), forwards)
+            self.assertEqual(len(set(queued)), forwards)
+            self.assertEqual(
+                len([r for r in logs.records if "fresh UVA pad" in r.getMessage()]),
+                1,
+            )
+
+    def test_externally_written_embedding_cache_flush_writes_no_row_back(
+        self,
+    ) -> None:
+        """Without enrichment, an externally_written table is written from outside
+        the TBE: a flush drops its L1 rows read as all zeros instead of writing
+        them back."""
+        with tempfile.TemporaryDirectory() as ssd_directory:
+            emb = self._build_row_storage_tbe(ssd_directory, externally_written=True)
+            self.assertTrue(emb.externally_written)
+            self.assertIsNone(emb.row_storage_policy)
+            # Two occupied L1 slots, the first all zeros.
+            slots = emb.lxu_cache_state.view(-1)
+            slots[:2] = torch.tensor([3, 7], dtype=slots.dtype, device=slots.device)
+            emb.lxu_cache_weights[0] = 0
+            emb.lxu_cache_weights[1] = 0.5
+            emb.flush()
+            self.assertEqual(slots[:2].tolist(), [-1, 7])
+            # Neither row was written back: both keys still read as zeros.
+            stored = torch.ones(2, emb.cache_row_dim)
+            emb.ssd_db.get(torch.tensor([3, 7]), stored, torch.tensor([2]))
+            self.assertEqual(int(stored.count_nonzero()), 0)
+
+    def test_direct_write_embedding_rejects_an_externally_written_cache(
+        self,
+    ) -> None:
+        """Its flush would not write back the L1 rows the call writes."""
+        with tempfile.TemporaryDirectory() as ssd_directory:
+            emb = self._build_row_storage_tbe(ssd_directory, externally_written=True)
+            device = emb.current_device
+            with self.assertRaisesRegex(RuntimeError, "externally written"):
+                emb.direct_write_embedding(
+                    torch.tensor([3, 7], device=device),
+                    torch.tensor([0, 2], device=device),
+                    torch.ones(2, 16, device=device),
+                )
+
+    def test_row_storage_policy_requires_the_dram_backend(self) -> None:
+        """Even without a format, which another backend would ignore."""
+        with tempfile.TemporaryDirectory() as ssd_directory:
+            with self.assertRaisesRegex(ValueError, "requires the DRAM backend"):
+                self._build_row_storage_tbe(
+                    ssd_directory,
+                    RowStoragePolicy(),
+                    backend_type=BackendType.DRAM_SSD,
+                )
+
+    def test_row_storage_with_enrichment_needs_the_table_dimension(self) -> None:
+        """Even one without a format, whose dim is the table dimension."""
+        with tempfile.TemporaryDirectory() as ssd_directory:
+            with self.assertRaisesRegex(ValueError, "enrichment_dim"):
+                self._build_row_storage_tbe(
+                    ssd_directory,
+                    RowStoragePolicy(),
+                    enrichment_policy=EnrichmentPolicy(
+                        enrichment_type=EnrichmentType.IN_MEMORY_TEST_ONLY,
+                        enrichment_dim=8,
+                    ),
+                )
+
+    def test_row_storage_formats_need_tables_they_fit(self) -> None:
+        """Without enrichment too, a format needs FP16 weights, a group size
+        that divides the table dimension, and every table at that dimension."""
+        for policy, weights_precision, dims, message in (
+            (
+                RowStoragePolicy(int8_storage=True),
+                SparseType.FP32,
+                (16,),
+                "needs FP16 weights",
+            ),
+            (
+                RowStoragePolicy(serving_qdq_bit_rate=4, serving_qdq_group_size=6),
+                SparseType.FP16,
+                (16,),
+                "needs to divide the table dimension",
+            ),
+            (
+                RowStoragePolicy(serving_qdq_bit_rate=4),
+                SparseType.FP16,
+                (16, 8),
+                "needs every table at the table dimension",
+            ),
+        ):
+            with self.subTest(policy=policy, dims=dims):
+                with tempfile.TemporaryDirectory() as ssd_directory:
+                    with self.assertRaisesRegex(ValueError, message):
+                        self._build_row_storage_tbe(
+                            ssd_directory,
+                            policy,
+                            weights_precision=weights_precision,
+                            dims=dims,
+                        )
+
+    def test_externally_written_requires_the_dram_backend(self) -> None:
+        """As a row storage policy does."""
+        with tempfile.TemporaryDirectory() as ssd_directory:
+            with self.assertRaisesRegex(
+                ValueError, "externally_written requires the DRAM backend"
+            ):
+                self._build_row_storage_tbe(
+                    ssd_directory,
+                    externally_written=True,
+                    backend_type=BackendType.DRAM_SSD,
+                )
+
+    def test_externally_written_forward_fetches_zero_rows_again(self) -> None:
+        """A no_grad forward of an externally written table under the prefetch
+        pipeline, as torchrec's embedding_cache_mode forwards run: its forward
+        hook releases the L1 locks its prefetch took, it keeps no scratch pad
+        for eviction, and the rows it read as all zeros are fetched again once
+        written."""
+        with tempfile.TemporaryDirectory() as ssd_directory:
+            emb = self._build_row_storage_tbe(
+                ssd_directory, externally_written=True, prefetch_pipeline=True
+            )
+            device = emb.current_device
+            keys = torch.tensor([3, 7, 11, 19])
+            offsets = torch.arange(keys.numel() + 1)
+            rows = (
+                torch.rand(
+                    keys.numel(),
+                    emb.cache_row_dim,
+                    generator=torch.Generator().manual_seed(0),
+                )
+                + 0.5
+            )
+            # The first two keys are written before the first forward, the
+            # other two before the second.
+            for written in (2, 4):
+                emb.ssd_db.set(keys[:written], rows[:written], torch.tensor([written]))
+                with torch.no_grad():
+                    out = emb(keys.to(device), offsets.to(device))
+                torch.cuda.synchronize()
+                expected = torch.zeros(keys.numel(), 16)
+                expected[:written] = rows[:written, :16]
+                torch.testing.assert_close(out.cpu(), expected)
+                self.assertEqual(int(emb.lxu_cache_locking_counter.count_nonzero()), 0)
+                self.assertEqual(len(emb.ssd_scratch_pad_eviction_data), 0)
+                self.assertEqual(len(emb.ssd_location_update_data), 0)
+                # Only the rows read as non-zero stay in L1.
+                self.assertEqual(
+                    torch.isin(keys, emb.lxu_cache_state.view(-1).cpu()).tolist(),
+                    [True] * written + [False] * (keys.numel() - written),
+                )
+
+    def test_externally_written_forward_needs_no_grad(self) -> None:
+        """A backward would train L1 rows that nobody keeps, so the forward
+        through L1 of an externally written or enriched table with grad raises,
+        before its prefetch takes any L1 lock, and leaves the TBE usable: a
+        no_grad forward then reads the rows and releases its locks."""
+        keys = torch.tensor([3, 7])
+        offsets = torch.arange(keys.numel() + 1)
+        for externally_written, enrichment_policy in (
+            (True, None),
+            (
+                False,
+                EnrichmentPolicy(
+                    enrichment_type=EnrichmentType.IN_MEMORY_TEST_ONLY,
+                    enrichment_dim=16,
+                ),
+            ),
+        ):
+            with self.subTest(enriched=enrichment_policy is not None):
+                with tempfile.TemporaryDirectory() as ssd_directory:
+                    emb = self._build_row_storage_tbe(
+                        ssd_directory,
+                        externally_written=externally_written,
+                        weights_precision=SparseType.FP16,
+                        enrichment_policy=enrichment_policy,
+                        prefetch_pipeline=True,
+                    )
+                    self.assertTrue(emb.externally_written)
+                    device = emb.current_device
+                    rows = (
+                        torch.rand(
+                            keys.numel(),
+                            emb.cache_row_dim,
+                            generator=torch.Generator().manual_seed(4),
+                        )
+                        + 0.5
+                    ).half()
+                    emb.ssd_db.set(keys, rows, torch.tensor([keys.numel()]))
+                    with self.assertRaisesRegex(
+                        RuntimeError, "must run under torch.no_grad"
+                    ):
+                        emb(keys.to(device), offsets.to(device))
+                    self.assertEqual(
+                        int(emb.lxu_cache_locking_counter.count_nonzero()), 0
+                    )
+                    with torch.no_grad():
+                        out = emb(keys.to(device), offsets.to(device))
+                    torch.cuda.synchronize()
+                    torch.testing.assert_close(out.cpu(), rows[:, :16].float())
+                    self.assertEqual(
+                        int(emb.lxu_cache_locking_counter.count_nonzero()), 0
+                    )
+
+    def test_drop_last_split_ids_lets_the_next_split_see_new_rows(self) -> None:
+        """The split after a raw-row checkpoint, which reuse_last_split_ids()
+        makes reuse its ids, misses the rows written since. A forward drops the
+        ids, but an externally written table's writer, whose writes no forward
+        need follow, calls drop_last_split_ids()."""
+        with tempfile.TemporaryDirectory() as ssd_directory:
+            emb = self._build_row_storage_tbe(
+                ssd_directory,
+                RowStoragePolicy(int8_storage=True),
+                externally_written=True,
+                weights_precision=SparseType.FP16,
+            )
+            generator = torch.Generator().manual_seed(5)
+
+            def write(keys: torch.Tensor) -> None:
+                rows = (
+                    torch.rand(keys.numel(), emb.cache_row_dim, generator=generator)
+                    + 0.5
+                )
+                emb.ssd_db.set(keys, rows.half(), torch.tensor([keys.numel()]))
+
+            def checkpoint_write_and_export(key: int, drop: bool) -> tuple[int, int]:
+                """The numbers of ids that a raw-row checkpoint saves and that the
+                split after it exports, once the writer has written `key`."""
+                self.assertTrue(emb.set_int8_checkpoint_rows(True))
+                _, saved, _, _ = emb.split_embedding_weights()
+                self.assertTrue(emb.set_int8_checkpoint_rows(False))
+                emb.reuse_last_split_ids()
+                write(torch.tensor([key]))
+                if drop:
+                    emb.drop_last_split_ids()
+                _, exported, _, _ = emb.split_embedding_weights()
+                assert saved is not None and exported is not None
+                return saved[0].numel(), exported[0].numel()
+
+            write(torch.tensor([3, 7]))
+            self.assertEqual(checkpoint_write_and_export(11, drop=False), (2, 2))
+            self.assertEqual(checkpoint_write_and_export(19, drop=True), (3, 4))
+
+    def test_invalidate_l1_cache_drops_the_rows_a_writer_replaced(self) -> None:
+        """L1 keeps the rows a forward read after its writer overwrites them, until
+        invalidate_l1_cache() drops them, which an externally written table
+        allows in training too."""
+        with tempfile.TemporaryDirectory() as ssd_directory:
+            emb = self._build_row_storage_tbe(
+                ssd_directory, externally_written=True, prefetch_pipeline=True
+            )
+            device = emb.current_device
+            keys = torch.tensor([3, 7])
+            offsets = torch.arange(keys.numel() + 1)
+            generator = torch.Generator().manual_seed(1)
+            old_rows, new_rows = (
+                torch.rand(keys.numel(), emb.cache_row_dim, generator=generator) + 0.5
+                for _ in range(2)
+            )
+
+            def lookup() -> torch.Tensor:
+                with torch.no_grad():
+                    out = emb(keys.to(device), offsets.to(device))
+                torch.cuda.synchronize()
+                return out.cpu()
+
+            emb.ssd_db.set(keys, old_rows, torch.tensor([keys.numel()]))
+            torch.testing.assert_close(lookup(), old_rows[:, :16])
+            emb.ssd_db.set(keys, new_rows, torch.tensor([keys.numel()]))
+            torch.testing.assert_close(lookup(), old_rows[:, :16])
+            self.assertTrue(emb.training)
+            # Drops the scratch pad the pipeline keeps for the next prefetch too.
+            emb.invalidate_l1_cache()
+            self.assertEqual(len(emb.ssd_scratch_pads), 0)
+            torch.testing.assert_close(lookup(), new_rows[:, :16])
+        with tempfile.TemporaryDirectory() as ssd_directory:
+            emb = self._build_row_storage_tbe(ssd_directory, RowStoragePolicy())
+            with self.assertRaisesRegex(RuntimeError, "loses data in training mode"):
+                emb.invalidate_l1_cache()
 
     def test_dram_ssd_tbe_construction(self) -> None:
         """Test that SSDTableBatchedEmbeddingBags can be constructed with BackendType.DRAM_SSD."""

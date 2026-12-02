@@ -120,9 +120,6 @@ class SparseArch(nn.Module):
 
 
 class QuantizedSplitEmbeddingsTest(unittest.TestCase):
-    # pyre-fixme[56]: Pyre was not able to infer the type of argument
-    #  `hypothesis.strategies.integers($parameter$min_value = 1, $parameter$max_value =
-    #  10)` to decorator factory `hypothesis.given`.
     @given(
         T=st.integers(min_value=1, max_value=10),
         D=st.integers(min_value=2, max_value=128),
@@ -238,9 +235,6 @@ class QuantizedSplitEmbeddingsTest(unittest.TestCase):
     @unittest.skipIf(*on_arm_platform)
     # pyrefly: ignore [bad-argument-type]
     @unittest.skipIf(*running_on_github)
-    # pyre-fixme[56]: Pyre was not able to infer the type of argument
-    #  `hypothesis.strategies.booleans() if test_utils.gpu_available else
-    #  hypothesis.strategies.just(True)` to decorator factory `hypothesis.given`.
     @given(
         use_cpu=st.booleans() if gpu_available else st.just(True),
         use_array_for_index_remapping=st.booleans(),
@@ -326,9 +320,6 @@ class QuantizedSplitEmbeddingsTest(unittest.TestCase):
                 rtol=1.0e-1,
             )
 
-    # pyre-fixme[56]: Pyre was not able to infer the type of argument
-    #  `hypothesis.strategies.integers($parameter$min_value = 1, $parameter$max_value =
-    #  10)` to decorator factory `hypothesis.given`.
     @given(
         T=st.integers(min_value=1, max_value=10),
         D=st.integers(min_value=2, max_value=128),

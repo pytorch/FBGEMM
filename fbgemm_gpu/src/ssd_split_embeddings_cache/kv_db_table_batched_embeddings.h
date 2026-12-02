@@ -15,9 +15,12 @@
 #include <condition_variable>
 #include <mutex>
 #include <optional>
+#include <ostream>
 #include <random>
+#include <string>
 
 #include <ATen/ATen.h>
+#include <ATen/core/Dict.h>
 #include <ATen/record_function.h>
 
 #include <folly/container/F14Map.h>
@@ -140,6 +143,51 @@ struct QueueItem {
     weights = src_weights;
     count = src_count;
     mode = src_mode;
+  }
+};
+
+/// What a set_rows_with_feature_score call did with its rows.
+struct FeatureScoreWriteCounts {
+  int64_t inserted{0};
+  int64_t overwritten{0};
+  // Existing rows kept: without overwrite, or for a row of zeros.
+  int64_t skipped_existing{0};
+  // New keys not added, for a row of zeros.
+  int64_t skipped_zero{0};
+  // Existing rows that took their new score (replace_scores), kept or
+  // overwritten.
+  int64_t rescored{0};
+
+  FeatureScoreWriteCounts& operator+=(const FeatureScoreWriteCounts& other) {
+    inserted += other.inserted;
+    overwritten += other.overwritten;
+    skipped_existing += other.skipped_existing;
+    skipped_zero += other.skipped_zero;
+    rescored += other.rescored;
+    return *this;
+  }
+
+  bool operator==(const FeatureScoreWriteCounts&) const = default;
+
+  /// The counts keyed by their field names, as TorchScript returns them.
+  c10::Dict<std::string, int64_t> to_dict() const {
+    c10::Dict<std::string, int64_t> counts;
+    counts.insert("inserted", inserted);
+    counts.insert("overwritten", overwritten);
+    counts.insert("skipped_existing", skipped_existing);
+    counts.insert("skipped_zero", skipped_zero);
+    counts.insert("rescored", rescored);
+    return counts;
+  }
+
+  friend std::ostream& operator<<(
+      std::ostream& os,
+      const FeatureScoreWriteCounts& counts) {
+    return os << "{inserted=" << counts.inserted
+              << ", overwritten=" << counts.overwritten
+              << ", skipped_existing=" << counts.skipped_existing
+              << ", skipped_zero=" << counts.skipped_zero
+              << ", rescored=" << counts.rescored << "}";
   }
 };
 
@@ -301,11 +349,74 @@ class EmbeddingKVDB : public std::enable_shared_from_this<EmbeddingKVDB> {
       at::Tensor count) = 0;
 
   /// Rewrites every stored embedding row as the values serving decodes from
-  /// its rowwise publish (see EnrichmentConfig::serving_qdq_bit_rate_), for
+  /// its rowwise publish (see RowStorage::serving_qdq_bit_rate), for
   /// rows that bypassed the enrichment write path, e.g. checkpoint restores.
   /// @return rows changed, or -1 where unsupported
   virtual int64_t serving_qdq_existing_rows() {
     return -1;
+  }
+
+  /// Raises unless set_rows_with_feature_score can write into this table (see
+  /// there), for a writer that checks before its first write.
+  virtual void check_feature_score_writes() const {
+    FBEXCEPTION("Not implemented");
+  }
+
+  /// Synchronously stores rows of a cache-mode table written from outside the
+  /// TBE, each with an initial feature score. A new key gets feature score
+  /// init_scores[i] (a negative one is stored as 0) and the current timestamp.
+  /// An existing key, including one promoted to the exclusive HBM tier, takes
+  /// init_scores[i] as its score if replace_scores is set, whatever its row,
+  /// and is overwritten, keeping its score, only if overwrite is set; else its
+  /// row stays. A row all zeros, as given or as the serving QDQ below rounds
+  /// it, adds no key and replaces no row (a miss reads zeros anyway): it counts
+  /// as skipped_zero for a new key and skipped_existing for an existing one.
+  /// Negative keys are skipped; a key past the tables' hash size fails the
+  /// call.
+  /// The rows written are first round-tripped in place in `weights` through
+  /// the serving QDQ of the table's row storage: the caller hands over a
+  /// staging tensor. They go to RES when raw embedding streaming is on; with
+  /// trainer_rows, they are rows the trainer already has, which go only with
+  /// KVZCH_ROW_WRITE_RES too, as the rows of set_embedding_cache_rows_async
+  /// do. On a failed shard task, the rows stored, the failed task's included,
+  /// are streamed before the error is rethrown. A key that repeats within the
+  /// call takes its rows in order, the later ones as an existing key's,
+  /// counted so: without overwrite the first row stored stays; with overwrite
+  /// the last one does, and every row stored streams.
+  /// Needs feature score eviction, or none, and
+  /// KVZCH_FS_INCREMENTAL_HISTOGRAM=1 for the feature score eviction of a
+  /// count-bound table in training (check_feature_score_writes). Pauses an
+  /// ongoing eviction round, and in training does not interleave with a stream
+  /// write (a checkpoint restore). The round pause counts no pausers: a TBE get
+  /// or backward on the table that overlaps the call lifts the call's round
+  /// pause, and the call lifts theirs, a cost in latency, not correctness.
+  /// The copies a TBE keeps of the rows it overwrites, in L1 or a non-exclusive
+  /// owner-local HBM cache, stay as they were.
+  virtual FeatureScoreWriteCounts set_rows_with_feature_score(
+      const at::Tensor& /*indices*/,
+      const at::Tensor& /*weights*/,
+      const at::Tensor& /*count*/,
+      const at::Tensor& /*init_scores*/,
+      bool /*overwrite*/,
+      bool /*replace_scores*/,
+      bool /*trainer_rows*/) {
+    FBEXCEPTION("Not implemented");
+  }
+
+  /// Synchronously adds scores to the feature scores of the keys present,
+  /// refreshing their timestamps; absent keys are left absent, and negative
+  /// scores add nothing. A caller that reads the keys too can pass the scores
+  /// to the read instead (get_with_found_mask), which adds them in its pass.
+  /// Pauses an ongoing eviction round as set_rows_with_feature_score does: a
+  /// TBE get or backward on the table that overlaps the call lifts the call's
+  /// round pause, and the call lifts theirs, a cost in latency, not
+  /// correctness.
+  /// @return keys updated, or -1 without feature score eviction
+  virtual int64_t add_feature_scores_existing_only(
+      const at::Tensor& /*indices*/,
+      const at::Tensor& /*count*/,
+      const at::Tensor& /*scores*/) {
+    FBEXCEPTION("Not implemented");
   }
 
   /// Writes rows into an embedding cache through its enrichment write path.
@@ -353,6 +464,20 @@ class EmbeddingKVDB : public std::enable_shared_from_this<EmbeddingKVDB> {
       const at::Tensor& weights,
       const at::Tensor& count,
       const at::Tensor& found_mask);
+
+  /// Synchronous get_cuda_with_found_mask() on CPU tensors, for callers that
+  /// read on their own thread instead of a CUDA host callback. With scores
+  /// (contiguous CPU float, finite, at least count entries), each row found
+  /// also takes its score as add_feature_scores_existing_only adds it, in the
+  /// same pass under the shard write lock, which serializes the read splits
+  /// of a shard; without feature score eviction, the scores are checked and
+  /// not applied, as there.
+  void get_with_found_mask(
+      const at::Tensor& indices,
+      const at::Tensor& weights,
+      const at::Tensor& count,
+      const at::Tensor& found_mask,
+      const std::optional<at::Tensor>& scores = std::nullopt);
 
   void set_cuda(
       const at::Tensor& indices,
@@ -468,6 +593,40 @@ class EmbeddingKVDB : public std::enable_shared_from_this<EmbeddingKVDB> {
    */
   virtual bool restores_row_timestamps() const {
     return false;
+  }
+
+  /// With enabled, the rounds of a feature score policy decay the scores by
+  /// the factors decay_feature_scores queues only, no longer on the policy's
+  /// decay interval, so that a caller decays them on its own clock. A round
+  /// takes the setting as it starts. Checkpoints do not keep it: the caller
+  /// sets it again as it starts. Off by default.
+  virtual void set_external_feature_score_decay(bool /*enabled*/) {
+    FBEXCEPTION("Not implemented");
+  }
+
+  /// Queues a decay of the feature scores by factor, in (0, 1], for the next
+  /// eviction round; needs set_external_feature_score_decay(true). The queued
+  /// product stops at the smallest normal double.
+  virtual void decay_feature_scores(double /*factor*/) {
+    FBEXCEPTION("Not implemented");
+  }
+
+  /// Applies the factor queued by decay_feature_scores now, in a round that
+  /// evicts nothing, and waits for it; needs
+  /// set_external_feature_score_decay(true). It drives an ongoing round to its
+  /// end first, resuming the rounds others pause, and returns early once
+  /// triggers are suspended (a stream write). The round leaves the last
+  /// eviction round's metrics and sufficiency, which eviction triggers read.
+  /// A wait_until_eviction_done on another thread may return before it ends.
+  virtual void apply_queued_feature_score_decay() {
+    FBEXCEPTION("Not implemented");
+  }
+
+  /// The factor queued by decay_feature_scores that no round has taken yet,
+  /// 1.0 if none: at least the smallest normal double, so that a restore can
+  /// queue it again.
+  virtual double pending_feature_score_decay() {
+    FBEXCEPTION("Not implemented");
   }
 
   virtual bool is_evicting();
@@ -681,6 +840,11 @@ class EmbeddingKVDB : public std::enable_shared_from_this<EmbeddingKVDB> {
     return 0;
   }
 
+ protected:
+  /// The data of found_mask, checked as a contiguous CPU uint8 1D tensor with
+  /// an entry for each of n rows.
+  static uint8_t* checked_found_mask(const at::Tensor& found_mask, int64_t n);
+
  private:
   void maybe_resume_eviction_after_get();
 
@@ -760,13 +924,15 @@ class EmbeddingKVDB : public std::enable_shared_from_this<EmbeddingKVDB> {
   virtual void flush_or_compact(const int64_t timestep) = 0;
 
   /// The same validity contract as get_cuda_with_found_mask(): weights rows
-  /// with a zero mask entry are unspecified and may remain untouched.
+  /// with a zero mask entry are unspecified and may remain untouched. With
+  /// scores, as get_with_found_mask().
   virtual folly::SemiFuture<std::vector<folly::Unit>>
   get_kv_db_async_with_found_mask(
       const at::Tensor& /*indices*/,
       const at::Tensor& /*weights*/,
       const at::Tensor& /*count*/,
-      const at::Tensor& /*found_mask*/) {
+      const at::Tensor& /*found_mask*/,
+      const std::optional<at::Tensor>& /*scores*/) {
     FBEXCEPTION("Backend does not support found-mask reads");
   }
 
@@ -778,12 +944,18 @@ class EmbeddingKVDB : public std::enable_shared_from_this<EmbeddingKVDB> {
       const at::Tensor& indices,
       const at::Tensor& weights);
 
+  void check_found_mask_read(
+      const at::Tensor& indices,
+      const at::Tensor& weights,
+      const at::Tensor& found_mask);
+
   void get_impl(
       const at::Tensor& indices,
       const at::Tensor& weights,
       const at::Tensor& count,
       const std::optional<at::Tensor>& found_mask,
-      int64_t sleep_ms);
+      int64_t sleep_ms,
+      const std::optional<at::Tensor>& scores = std::nullopt);
 
   std::unique_ptr<l2_cache::CacheLibCache> l2_cache_;
   // Config that l2_cache_ was built from, kept so invalidate_l2_cache() can

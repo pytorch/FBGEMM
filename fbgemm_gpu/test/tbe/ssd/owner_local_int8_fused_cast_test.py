@@ -603,10 +603,13 @@ def _dram_backend(
         "",
         dim,
         1,  # THRIFT_FLOAT
-        int8_storage=int8_storage,
+    )
+    row_storage_config = torch.classes.fbgemm.RowStorageConfig(
+        dim,
         serving_qdq_bit_rate=4 if packed_storage else 0,
         serving_qdq_group_size=8 if packed_storage else 0,
         packed_storage=packed_storage,
+        int8_storage=int8_storage,
     )
     return torch.classes.fbgemm.DramKVEmbeddingCacheWrapper(
         max_D=dim,
@@ -618,6 +621,7 @@ def _dram_backend(
         hash_size_cumsum=torch.tensor([0, num_rows]),
         disable_random_init=True,
         enrichment_config=enrichment_config,
+        row_storage_config=row_storage_config,
     )
 
 
@@ -826,15 +830,29 @@ class ExclusiveOwnerCacheTest(unittest.TestCase):
     def test_dram_only_row_formats_reject_other_backends(self) -> None:
         for name, packed in (("int8_storage", False), ("packed_storage", True)):
             with self.subTest(name=name):
-                # A packed policy may already fail on its serving_qdq_bit_rate.
                 with self.assertRaisesRegex(
-                    ValueError, f"({name}|serving_qdq_bit_rate) requires the DRAM"
+                    ValueError, f"{name}=True.*requires the DRAM backend"
                 ):
                     self._cu_tbe(
                         backend_type=BackendType.DRAM_SSD,
                         int8_storage=not packed,
                         packed_storage=packed,
                     )
+
+    def test_direct_gather_forward_runs_with_grad(self) -> None:
+        """It reads no L1 row, so unlike the L1 forwards of an enriched table it
+        needs no torch.no_grad()."""
+        device = _cuda_device()
+        tbe = self._cu_tbe(int8_storage=False)
+        keys = torch.tensor([7, 31])
+        rows = (
+            torch.rand(2, 132, generator=torch.Generator().manual_seed(0)) + 0.5
+        ).half()
+        tbe.ssd_db.set(keys, rows, torch.tensor([2]))
+        tbe.ssd_db.wait_util_filling_work_done()
+        self.assertTrue(torch.is_grad_enabled())
+        out = tbe(keys.to(device), torch.arange(3, device=device))
+        torch.testing.assert_close(out.cpu(), rows[:, :128].float(), rtol=0, atol=0)
 
     def test_mb_config_fp16_weights_bf16_output_keeps_the_cuda_gather(self) -> None:
         """mb's CU TBE: FP16 weights, BF16 output, read-populate, reserved
@@ -1548,12 +1566,9 @@ class ExclusiveOwnerCacheTest(unittest.TestCase):
             row_storage_bitwidth=16,
             hash_size_cumsum=torch.tensor([0, 1 << 20]),
             disable_random_init=True,
-            enrichment_config=torch.classes.fbgemm.EnrichmentConfig(
-                4,
-                "",
-                "",
+            enrichment_config=torch.classes.fbgemm.EnrichmentConfig(4, "", "", 128, 1),
+            row_storage_config=torch.classes.fbgemm.RowStorageConfig(
                 128,
-                1,
                 serving_qdq_bit_rate=4 if g8 else 0,
                 serving_qdq_group_size=8 if g8 else 0,
                 packed_storage=g8,

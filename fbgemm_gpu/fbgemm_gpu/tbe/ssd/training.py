@@ -57,10 +57,10 @@ from fbgemm_gpu.tbe.monitoring import (
 
 from .ssd_config import (  # usort:skip
     BackendType,
-    EnrichmentPolicy,
     EnrichmentType,
     EvictionPolicy,
     KVZCHParams,
+    RowStoragePolicy,
 )
 from torch import distributed as dist, nn, Tensor  # usort:skip
 import sys
@@ -1908,7 +1908,10 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         self.backend_return_whole_row: bool = False
         self._embedding_cache_mode: bool = False
         self._enrichment_enabled: bool = False
-        # Bytes of a raw INT8 checkpoint row (EnrichmentPolicy.int8_storage);
+        # The row_storage_policy and externally_written properties.
+        self._row_storage: RowStoragePolicy | None = None
+        self._external_write_cache: bool = False
+        # Bytes of a raw INT8 checkpoint row (RowStoragePolicy.int8_storage);
         # 0 when the backend stores fp16 rows.
         self._int8_row_bytes: int = 0
         # Bytes of a raw checkpoint row in the stored format (int8_storage or
@@ -1943,18 +1946,11 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         self.load_ckpt_without_opt: bool = False
         if self.kv_zch_params:
             self.kv_zch_params.validate()
-            self.load_ckpt_without_opt = (
-                # pyre-ignore [16]
-                self.kv_zch_params.load_ckpt_without_opt
-            )
+            self.load_ckpt_without_opt = self.kv_zch_params.load_ckpt_without_opt
             self.enable_optimizer_offloading = (
-                # pyre-ignore [16]
                 self.kv_zch_params.enable_optimizer_offloading
             )
-            self.backend_return_whole_row = (
-                # pyre-ignore [16]
-                self.kv_zch_params.backend_return_whole_row
-            )
+            self.backend_return_whole_row = self.kv_zch_params.backend_return_whole_row
 
             if self.enable_optimizer_offloading:
                 logging.info("Optimizer state offloading is enabled")
@@ -1966,7 +1962,6 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 logging.info(
                     "Backend will return whole row including metaheader, weight and optimizer for checkpoint"
                 )
-            # pyre-ignore [16]
             self._embedding_cache_mode = self.kv_zch_params.embedding_cache_mode
             if self._embedding_cache_mode:
                 logging.info("KVZCH is in embedding_cache_mode")
@@ -1982,7 +1977,6 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             # paths (early-return flush, async enrichment writeback) that would
             # otherwise cause fp16 weight overflow on unrelated tables.
             self._enrichment_enabled = (
-                # pyre-ignore [16]
                 self.kv_zch_params.enrichment_policy is not None
                 and self._embedding_cache_mode
             )
@@ -2029,33 +2023,31 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 self._owner_cache_write_direct = (
                     enrichment_policy.owner_cache_write_direct
                 )
-                if enrichment_policy.packed_storage:
-                    self._owner_cache_packed_group_size = (
-                        enrichment_policy.serving_qdq_group_size
-                    )
-                if (
-                    enrichment_policy.serving_qdq_bit_rate
-                    and self.backend_type != BackendType.DRAM
-                ):
-                    raise ValueError("serving_qdq_bit_rate requires the DRAM backend")
-                if (
-                    enrichment_policy.packed_storage
-                    and self.backend_type != BackendType.DRAM
-                ):
-                    raise ValueError("packed_storage requires the DRAM backend")
-                if (
-                    enrichment_policy.int8_storage
-                    and self.backend_type != BackendType.DRAM
-                ):
-                    raise ValueError("int8_storage requires the DRAM backend")
                 if (
                     self._owner_cache_exclusive
                     and self.backend_type != BackendType.DRAM
                 ):
                     raise ValueError("owner_cache_exclusive requires the DRAM backend")
+            if self._embedding_cache_mode:
+                self._row_storage = self.kv_zch_params.effective_row_storage_policy()
+                self._external_write_cache = (
+                    self._enrichment_enabled or self.kv_zch_params.externally_written
+                )
+            if (
+                self.kv_zch_params.externally_written
+                and self.backend_type != BackendType.DRAM
+            ):
+                raise ValueError("externally_written requires the DRAM backend")
+            row_storage = self._row_storage
+            if row_storage is not None:
+                if self.backend_type != BackendType.DRAM:
+                    raise ValueError(f"{row_storage} requires the DRAM backend")
+                if row_storage.packed_storage:
+                    self._owner_cache_packed_group_size = (
+                        row_storage.serving_qdq_group_size
+                    )
             if self.load_ckpt_without_opt:
                 if (
-                    # pyre-ignore [16]
                     self.kv_zch_params.optimizer_type_for_st
                     == OptimType.PARTIAL_ROWWISE_ADAM.value
                 ):
@@ -2063,11 +2055,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                     logging.info(
                         f"Override optimizer type with {self.optimizer=} for st publish"
                     )
-                if (
-                    # pyre-ignore [16]
-                    self.kv_zch_params.optimizer_state_dtypes_for_st
-                    is not None
-                ):
+                if self.kv_zch_params.optimizer_state_dtypes_for_st is not None:
                     optimizer_state_dtypes = {}
                     for k, v in dict(
                         self.kv_zch_params.optimizer_state_dtypes_for_st
@@ -2147,6 +2135,8 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
         # Max number of elements required to store a row in the cache
         self.max_D: int = max(dims)
+        if self._row_storage is not None:
+            self._check_row_storage(self._row_storage)
         self.register_buffer(
             "D_offsets",
             torch.tensor(D_offsets, device=self.current_device, dtype=torch.int32),
@@ -2271,7 +2261,8 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         # Set prefetch pipeline
         self.prefetch_pipeline: bool = prefetch_pipeline
 
-        # Reusable UVA scratch pads, enrichment mode only. See _get_scratch_pad.
+        # Reusable UVA scratch pads, for embedding cache mode under the prefetch
+        # pipeline. See _get_scratch_pad.
         self._scratch_pad_ring: list[Optional[Tensor]] = [None, None, None]
 
         # Scratch for _invalidate_zero_rows, allocated on first use and reused:
@@ -2664,45 +2655,16 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                     eviction_policy.enable_ssd_writeback,
                     eviction_policy.eviction_free_mem_threshold_gb,  # free_mem_threshold_gb if trigger mode is free_mem
                 )
-            enrichment_config = None
-            if (
-                self.kv_zch_params
-                and self.kv_zch_params.enrichment_policy is not None
-                and self._embedding_cache_mode
-            ):
-                ep = self.kv_zch_params.enrichment_policy
-                if ep.enrichment_type is None:
-                    raise ValueError(
-                        "enrichment_policy is set but enrichment_type is None. "
-                        "Please specify a valid EnrichmentType."
-                    )
-                enrichment_config = torch.classes.fbgemm.EnrichmentConfig(
-                    ep.enrichment_type.value,
-                    ep.provider_name,
-                    ep.client_id,
-                    ep.enrichment_dim,
-                    ep.response_format.value,
-                    ep.opentab_tier_name,
-                    ep.opentab_payload_ids,
-                    ep.opentab_payload_types,
-                    ep.opentab_column_group_ids,
-                    ep.opentab_vec_payload_indexes,
-                    ep.opentab_timeout_ms,
-                    ep.opentab_batch_size,
-                    ep.fs_tier,
-                    ep.fs_caller_id,
-                    ep.fs_timeout_ms,
-                    ep.fs_batch_size,
-                    ep.fs_feature_group_id,
-                    ep.fs_feature_group_name,
-                    ep.fs_feature_name,
-                    ep.laser_batch_size,
-                    ep.laser_key_suffix,
-                    list(ep.laser_key_suffixes),
-                    self._serving_qdq_bit_rate(ep),
-                    ep.serving_qdq_group_size,
-                    ep.packed_storage,
-                    self._int8_storage(ep),
+            enrichment_config = self._enrichment_config()
+            row_storage_config = None
+            if self._row_storage is not None:
+                row_storage = self._row_storage
+                row_storage_config = torch.classes.fbgemm.RowStorageConfig(
+                    self.max_D,
+                    row_storage.serving_qdq_bit_rate,
+                    row_storage.serving_qdq_group_size,
+                    row_storage.packed_storage,
+                    row_storage.int8_storage,
                 )
             self._ssd_db = torch.classes.fbgemm.DramKVEmbeddingCacheWrapper(
                 self.cache_row_dim,
@@ -2727,7 +2689,8 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 self.res_params.table_names,
                 self.res_params.table_offsets,
                 self.res_params.table_sizes,
-                enrichment_config,  # enrichment_config
+                enrichment_config=enrichment_config,
+                row_storage_config=row_storage_config,
             )
             self._int8_row_bytes = self._ssd_db.get_int8_row_bytes()
             self._raw_row_bytes = self._ssd_db.get_raw_row_bytes()
@@ -2798,42 +2761,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                     eviction_policy.enable_ssd_writeback,
                     eviction_policy.eviction_free_mem_threshold_gb,  # free_mem_threshold_gb if trigger mode is free_mem
                 )
-            enrichment_config = None
-            if (
-                self.kv_zch_params
-                and self.kv_zch_params.enrichment_policy is not None
-                and self._embedding_cache_mode
-            ):
-                ep = self.kv_zch_params.enrichment_policy
-                if ep.enrichment_type is None:
-                    raise ValueError(
-                        "enrichment_policy is set but enrichment_type is None. "
-                        "Please specify a valid EnrichmentType."
-                    )
-                enrichment_config = torch.classes.fbgemm.EnrichmentConfig(
-                    ep.enrichment_type.value,
-                    ep.provider_name,
-                    ep.client_id,
-                    ep.enrichment_dim,
-                    ep.response_format.value,
-                    ep.opentab_tier_name,
-                    ep.opentab_payload_ids,
-                    ep.opentab_payload_types,
-                    ep.opentab_column_group_ids,
-                    ep.opentab_vec_payload_indexes,
-                    ep.opentab_timeout_ms,
-                    ep.opentab_batch_size,
-                    ep.fs_tier,
-                    ep.fs_caller_id,
-                    ep.fs_timeout_ms,
-                    ep.fs_batch_size,
-                    ep.fs_feature_group_id,
-                    ep.fs_feature_group_name,
-                    ep.fs_feature_name,
-                    ep.laser_batch_size,
-                    ep.laser_key_suffix,
-                    list(ep.laser_key_suffixes),
-                )
+            enrichment_config = self._enrichment_config()
             # Create the composite DRAM+SSD wrapper. The wrapper is the sole
             # initializer of the DRAM+SSD backend: it builds the RocksDB (L3)
             # tier internally (including the MetaHeader-adjusted max_D /
@@ -3077,6 +3005,8 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         )
         self._inserted_rows_pool: list[torch.Tensor] = []
         self._inserted_rows_pool_idx: int = 0
+        # Retained-slot fallbacks of the pool and of the cache-mode scratch pad
+        # ring; see _retained_slot_fallback_pad.
         self._inserted_rows_pool_fallback_count: int = 0
         self._inserted_rows_pool_fallback_warned: bool = False
 
@@ -3175,9 +3105,12 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             self.register_full_backward_pre_hook(
                 self._update_cache_counter_and_pointers
             )
-            if self._enrichment_enabled:
-                # The backward pre-hook above never fires in enrichment mode, so
-                # release the L1 locks at the end of forward instead.
+            if self._external_write_cache:
+                # Its forwards through L1 run under no_grad, as forward
+                # requires, so the backward pre-hook above never fires;
+                # direct_write_embedding runs it instead (its step 0), but never
+                # on an externally written cache, so release the L1 locks at the
+                # end of forward.
                 self.register_forward_hook(self._release_iteration_locks)
 
         # stats reporter
@@ -3488,6 +3421,30 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         """
         return self.ssd_db.get_l2_cache_hit_rate()
 
+    @property
+    def row_storage_policy(self) -> RowStoragePolicy | None:
+        """How this table stores the rows written into it: an
+        embedding_cache_mode table's KVZCHParams.effective_row_storage_policy(),
+        None for any other table or without one."""
+        return self._row_storage
+
+    @property
+    def externally_written(self) -> bool:
+        """Whether the rows of this embedding_cache_mode table are written from
+        outside the TBE, by enrichment or by its caller
+        (KVZCHParams.externally_written), rather than by direct_write_embedding:
+        its forwards keep no scratch pads for eviction, a flush writes no L1 row
+        back, and rows read as all zeros are fetched again. Its forwards through
+        L1 (not direct_backend_gather ones, which read no L1 row) must run under
+        torch.no_grad(): a backward would train L1 rows that nobody keeps. The
+        L1 copies of the rows its forwards read stay as they were when the
+        writer overwrites the rows or the table evicts them, until their slots
+        are reused: invalidate_l1_cache() drops them, for the lookups that
+        follow to read the rows anew. A split that reuses the ids of a raw-row
+        checkpoint (reuse_last_split_ids) misses the rows written since, unless
+        the writer first drops them (drop_last_split_ids)."""
+        return self._external_write_cache
+
     def _lazy_initialize_ssd_tbe(self) -> None:
         """
         Initialize the SSD TBE with random weights. This function should only be
@@ -3495,7 +3452,6 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         """
         if self.bulk_init_chunk_size > 0:
             self.lazy_init_thread = threading.Thread(target=self._insert_all_kv)
-            # pyre-ignore
             self.lazy_init_thread.start()
             logging.info(
                 f"lazy ssd tbe initialization started since bulk_init_chunk_size is set to {self.bulk_init_chunk_size}"
@@ -3851,9 +3807,6 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         (`inserted_rows`) on the `ssd_eviction_stream`. This is a hook
         that is invoked right after TBE backward.
 
-        In enrichment mode, scratch pad eviction data is not populated
-        (skipped in _prefetch), so this hook returns early.
-
         Conflict missed indices are specified in
         `post_bwd_evicted_indices_cpu`. Indices that are not -1 and
         their positions < `actions_count_cpu` (i.e., rows
@@ -3867,9 +3820,9 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             None
         """
         with record_function("## ssd_evict_from_scratch_pad_pipeline ##"):
-            # In enrichment mode, scratch pad eviction data is not populated
-            # (_prefetch skips the append), so nothing to do here.
-            if self._enrichment_enabled:
+            # For an externally written cache, scratch pad eviction data is not
+            # populated (_prefetch skips the append), so nothing to do here.
+            if self._external_write_cache:
                 return
 
             current_stream = torch.cuda.current_stream()
@@ -3929,6 +3882,17 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         """
         slot = self.timestep % len(self._scratch_pad_ring)
         buf = self._scratch_pad_ring[slot]
+        if (
+            buf is not None
+            and not self._external_write_cache
+            and self._inserted_rows_slot_retained(buf)
+        ):
+            # A table written by direct_write_embedding keeps its pads queued
+            # until the call pops them: one that lags would have this slot
+            # overwritten first.
+            return self._retained_slot_fallback_pad(
+                num_rows, "cache-mode scratch pad ring", len(self._scratch_pad_ring)
+            )
         if buf is None or buf.size(0) < num_rows:
             # Only on growth, so this converges and then stops.
             self._scratch_pad_ring[slot] = self._new_inserted_rows_pad(num_rows)
@@ -3992,10 +3956,11 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
     ) -> None:
         """Release the L1 cache lines locked by the iteration that just ran.
 
-        Forward hook. In enrichment mode the TBE forward runs under `no_grad`, so
-        `_update_cache_counter_and_pointers` -- which normally calls
-        `lxu_cache_locking_counter_decrement` -- never fires. Without this the
-        counter only ever increments, every way ends up reporting
+        Forward hook of an externally written cache. Its forwards through L1 run
+        under `no_grad`, as `forward` requires, and no direct_write_embedding
+        follows them, so `_update_cache_counter_and_pointers` -- which normally
+        calls `lxu_cache_locking_counter_decrement` -- never fires. Without this
+        the counter only ever increments, every way ends up reporting
         `is_slot_locked`, and L1 can no longer accept any row.
 
         Forward hooks are not autograd-dependent, so this fires under `no_grad`.
@@ -4500,8 +4465,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         eviction/location FIFOs until a bwd hook drains it, recording
         ssd_event_sp_evict for the evict read. A slot still held by either
         FIFO is never handed out again (see _inserted_rows_slot_retained):
-        this falls back to a fresh pad, counts it in
-        _inserted_rows_pool_fallback_count and warns once per TBE. Eval,
+        this falls back to a fresh pad (_retained_slot_fallback_pad). Eval,
         no_grad (no bwd hook drains the FIFOs) and cache mode (sp_evict is
         never recorded) always take a fresh pad.
 
@@ -4540,22 +4504,38 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         if self._inserted_rows_slot_retained(buf):
             # Backward hasn't drained the entry holding this slot: fall
             # back to a fresh pad rather than aliasing live retention.
-            self._inserted_rows_pool_fallback_count += 1
-            if not self._inserted_rows_pool_fallback_warned:
-                self._inserted_rows_pool_fallback_warned = True
-                logging.warning(
-                    "Inserted-rows pool (depth=%d) slot is still held by a "
-                    "retention FIFO (eviction=%d, location=%d entries); using a "
-                    "fresh UVA pad. A lagging FIFO (e.g. no_grad forward in "
-                    "train mode) keeps hitting this fallback, paying "
-                    "a fresh UVA allocation per prefetch; see "
-                    "_inserted_rows_pool_fallback_count. Warning once per TBE.",
-                    depth,
-                    len(self.ssd_scratch_pad_eviction_data),
-                    len(self.ssd_location_update_data),
-                )
-            return self._new_inserted_rows_pad(num_rows), False
+            return (
+                self._retained_slot_fallback_pad(num_rows, "inserted-rows pool", depth),
+                False,
+            )
         return buf.narrow(0, 0, num_rows), True
+
+    def _retained_slot_fallback_pad(
+        self, num_rows: int, pads: str, depth: int
+    ) -> torch.Tensor:
+        """A fresh pad for a slot of `pads`, the inserted-rows pool or the
+        cache-mode scratch pad ring, of `depth` pads, that a retention FIFO
+        still holds. A FIFO that lags (e.g. after forwards in train mode that no
+        backward or direct_write_embedding drains, as an in-train eval runs
+        them) takes one per prefetch, a UVA allocation freed with a device sync:
+        counted in _inserted_rows_pool_fallback_count, warned about once per
+        TBE."""
+        self._inserted_rows_pool_fallback_count += 1
+        if not self._inserted_rows_pool_fallback_warned:
+            self._inserted_rows_pool_fallback_warned = True
+            logging.warning(
+                "Slot of the %s (depth=%d) is still held by a retention FIFO "
+                "(eviction=%d, location=%d entries); using a fresh UVA pad. A "
+                "lagging FIFO (e.g. no_grad forward in train mode) keeps hitting "
+                "this fallback, paying a fresh UVA allocation, freed with a "
+                "device sync, per prefetch; see "
+                "_inserted_rows_pool_fallback_count. Warning once per TBE.",
+                pads,
+                depth,
+                len(self.ssd_scratch_pad_eviction_data),
+                len(self.ssd_location_update_data),
+            )
+        return self._new_inserted_rows_pad(num_rows)
 
     def prefetch(
         self,
@@ -4819,10 +4799,11 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             # only when opted in (see _get_inserted_rows_scratch).
             if linear_cache_indices.numel() > 0:
                 if self.prefetch_pipeline and self._embedding_cache_mode:
-                    # Assumes enrichment. Without it, ssd_location_update_data
-                    # and ssd_scratch_pad_eviction_data retain inserted_rows and
-                    # are drained by backward hooks that never fire under
-                    # no_grad, outliving a ring slot.
+                    # An externally written cache retains no pad past the next
+                    # prefetch. A table written by direct_write_embedding
+                    # retains them in ssd_location_update_data and
+                    # ssd_scratch_pad_eviction_data until the call pops them,
+                    # and takes a fresh pad for a ring slot still retained.
                     inserted_rows = self._get_scratch_pad(assigned_cache_slots.numel())
                     # Pre-existing ring: keep its original (later-only)
                     # fencing; the gated early fence below covers only the
@@ -4844,7 +4825,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 )
                 inserted_rows_reused = False
 
-            if inserted_rows_reused and not self._enrichment_enabled:
+            if inserted_rows_reused and not self._external_write_cache:
                 # The pad aliases pooled storage whose async evict read
                 # may still be in flight: fence BEFORE the lookup write.
                 # Fresh pads skip this so the lookup below can still
@@ -4928,7 +4909,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                         use_pipeline=self.prefetch_pipeline,
                     )
 
-                    if not self._enrichment_enabled:
+                    if not self._external_write_cache:
                         # Record the tensors that will be pushed into a queue
                         # on the forward stream
                         if forward_stream:
@@ -4949,7 +4930,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             # pads take this later fence (their lookup above still
             # overlapped the eviction); reused pads already fenced
             # before the lookup, for which this is a no-op.
-            if not self._enrichment_enabled:
+            if not self._external_write_cache:
                 current_stream.wait_event(self.ssd_event_sp_evict)
             # Ensure that D2H is done
             current_stream.wait_event(self.ssd_event_get_inputs_cpy)
@@ -5024,9 +5005,9 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 use_pipeline=self.prefetch_pipeline,
             )
 
-            # When enrichment is enabled, invalidate L1 slots that received all-zero
-            # rows from DRAM so they will be re-fetched next prefetch
-            if self._enrichment_enabled:
+            # For an externally written cache, invalidate L1 slots that received
+            # all-zero rows from DRAM so they will be re-fetched next prefetch
+            if self._external_write_cache:
                 self._invalidate_zero_rows(assigned_cache_slots, actions_count_gpu)
 
             if self.training:
@@ -5144,10 +5125,10 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
             # Store scratch pad info for post backward eviction only for training
             # for eval job, no backward pass, so no need to store this info
-            # Skip for enrichment mode: the backward hook only pops without
-            # evicting (embedding_cache_mode skips evict), so retaining
-            # pads would only pin UVA memory.
-            if self.training and not self._enrichment_enabled:
+            # Skip for an externally written cache: direct_write_embedding,
+            # which pops these after a no_grad forward (its step 2), never
+            # writes it, so retaining pads would only pin UVA memory.
+            if self.training and not self._external_write_cache:
                 self.ssd_scratch_pad_eviction_data.append(
                     (
                         inserted_rows,
@@ -5227,8 +5208,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         # pyre-fixme[7]: Expected `Tensor` but got implicit return value of `None`.
     ) -> Tensor:
         # Training changes the rows, so the next split scans the backend again.
-        self._reuse_split_ids = False
-        self._last_split_ids = None
+        self.drop_last_split_ids()
         if self._direct_backend_gather:
             prefetched_output = self._consume_direct_enrichment_prefetch(indices)
             if prefetched_output is not None:
@@ -5238,6 +5218,12 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 "## kvzch_enrichment_direct_backend_gather ##"
             ):
                 return self._direct_enrichment_lookup(indices)
+        if self._external_write_cache and torch.is_grad_enabled():
+            raise RuntimeError(
+                "The forward through L1 of an externally written or enriched "
+                f"embedding cache ({self.table_names=}) must run under "
+                "torch.no_grad(): a backward would train L1 rows that nobody keeps"
+            )
         self.clear_cache()
         if vbe_output is not None or vbe_output_offsets is not None:
             # CPU is not supported in SSD TBE
@@ -5429,7 +5415,6 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             itertools.accumulate([r * d for r, d in self.embedding_specs])
         )
 
-        # pyre-ignore[53]
         def _slice(tensor: Tensor, t: int, rowwise: bool) -> Tensor:
             d: int = dims[t]
             e: int = rows[t]
@@ -5492,7 +5477,6 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             itertools.accumulate([r * d for r, d in self.embedding_specs])
         )
 
-        # pyre-ignore[53]
         def _slice(state_name: str, tensor: Tensor, t: int, rowwise: bool) -> Tensor:
             d: int = dims[t]
 
@@ -5585,7 +5569,6 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             should_flush=should_flush,
         )
 
-        # pyre-ignore[53]
         def _fetch_offloaded_optimizer_states(
             t: int,
         ) -> list[Tensor]:
@@ -5789,7 +5772,6 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 for _ in dims_
             ]
 
-        # pyre-ignore[53]
         def _fetch_offloaded_optimizer_states(
             t: int,
         ) -> list[Tensor]:
@@ -5803,12 +5785,10 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
             # When backend returns whole row, the optimizer will be returned as
             # PMT directly
-            # pyre-ignore[16]
             if sorted_ids[t].size(0) == 0 and self.local_weight_counts[t] > 0:
                 logging.info(
                     f"Before opt PMT loading, resetting id tensor with {self.local_weight_counts[t]}"
                 )
-                # pyre-ignore[16]
                 sorted_ids[t] = torch.zeros(
                     (self.local_weight_counts[t], 1),
                     device=torch.device("cpu"),
@@ -6122,13 +6102,13 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             self.ssd_db.wait_until_eviction_done()
             evict_wait_ms = (time.time() - evict_wait_start_time) * 1000
 
-            # Flush L1 GPU cache (may return early when enrichment is enabled).
+            # Flush L1 GPU cache (returns early for an externally written cache).
             l1_flush_start = time.time()
             self.flush(force=should_flush)
             l1_flush_ms = (time.time() - l1_flush_start) * 1000
 
-            # Explicitly flush L2 DRAM -> SSD, since self.flush() skips it when
-            # enrichment is enabled. Double-flush is a safe no-op.
+            # Explicitly flush L2 DRAM -> SSD, since self.flush() skips it for
+            # an externally written cache. Double-flush is a safe no-op.
             l2_flush_start = time.time()
             self.ssd_db.flush()
             l2_flush_ms = (time.time() - l2_flush_start) * 1000
@@ -6260,8 +6240,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         start_time = time.time()
         last_split_ids = self._last_split_ids if self._reuse_split_ids else None
         reuse_split_ids = last_split_ids is not None
-        self._reuse_split_ids = False
-        self._last_split_ids = None
+        self.drop_last_split_ids()
         split_ids: list[tuple[Tensor, Tensor, Tensor]] | None = []
         pmt_splits = []
         bucket_sorted_id_splits = [] if self.kv_zch_params else None
@@ -6542,26 +6521,99 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                     False,
                 )
 
-    def _int8_storage(self, ep: EnrichmentPolicy) -> bool:
-        """Validated EnrichmentPolicy.int8_storage for this TBE."""
-        if not ep.int8_storage:
-            return False
+    def _enrichment_config(self) -> object | None:
+        """The torch.classes.fbgemm.EnrichmentConfig of the DRAM backends for an
+        enriched embedding_cache_mode table, None for any other."""
+        kv_zch_params = self.kv_zch_params
+        if not self._enrichment_enabled or kv_zch_params is None:
+            return None
+        ep = kv_zch_params.enrichment_policy
+        assert ep is not None
+        if ep.enrichment_type is None:
+            raise ValueError(
+                "enrichment_policy is set but enrichment_type is None. "
+                "Please specify a valid EnrichmentType."
+            )
+        return torch.classes.fbgemm.EnrichmentConfig(
+            ep.enrichment_type.value,
+            ep.provider_name,
+            ep.client_id,
+            ep.enrichment_dim,
+            ep.response_format.value,
+            ep.opentab_tier_name,
+            ep.opentab_payload_ids,
+            ep.opentab_payload_types,
+            ep.opentab_column_group_ids,
+            ep.opentab_vec_payload_indexes,
+            ep.opentab_timeout_ms,
+            ep.opentab_batch_size,
+            ep.fs_tier,
+            ep.fs_caller_id,
+            ep.fs_timeout_ms,
+            ep.fs_batch_size,
+            ep.fs_feature_group_id,
+            ep.fs_feature_group_name,
+            ep.fs_feature_name,
+            ep.laser_batch_size,
+            ep.laser_key_suffix,
+            list(ep.laser_key_suffixes),
+        )
+
+    def _check_row_storage(self, row_storage: RowStoragePolicy) -> None:
+        """Raises unless this TBE can store its rows as `row_storage` says,
+        beyond the rules RowStoragePolicy.validate() checks on its fields: with
+        enrichment, an enrichment_dim equal to the table dimension, and for a
+        format, FP16 weights, an embedding payload, tables all of that dimension
+        and a table dimension that its codes and groups divide."""
+        kv_zch_params = self.kv_zch_params
+        enrichment_policy = (
+            kv_zch_params.enrichment_policy if kv_zch_params is not None else None
+        )
+        if (
+            enrichment_policy is not None
+            and enrichment_policy.enrichment_dim != self.max_D
+        ):
+            raise ValueError(
+                "a row storage needs an enrichment_dim "
+                f"({enrichment_policy.enrichment_dim}) equal to the table "
+                f"dimension ({self.max_D})"
+            )
+        bit_rate = row_storage.serving_qdq_bit_rate
+        if row_storage.int8_storage:
+            name, divisor = "int8_storage", 4
+        elif bit_rate:
+            name, divisor = "serving_qdq_bit_rate", 8 // bit_rate
+        else:
+            return
         if self.weights_precision != SparseType.FP16:
-            raise ValueError(
-                f"int8_storage needs FP16 weights, got {self.weights_precision}"
-            )
-        if ep.enrichment_dim != self.max_D:
-            raise ValueError(
-                "int8_storage needs enrichment_dim to match the table dimension"
-            )
-        if ep.enrichment_type not in (
+            raise ValueError(f"{name} needs FP16 weights, got {self.weights_precision}")
+        if enrichment_policy is not None and enrichment_policy.enrichment_type not in (
             EnrichmentType.IGR_LASER_EMBEDDING,
             EnrichmentType.IN_MEMORY_TEST_ONLY,
         ):
             raise ValueError(
-                f"int8_storage needs an embedding payload, got {ep.enrichment_type}"
+                f"{name} needs an embedding payload, got "
+                f"{enrichment_policy.enrichment_type}"
             )
-        return True
+        # A format encodes the first max_D columns of every row, which would
+        # mix a narrower table's padding into its quantization.
+        dims = [dim for _, dim in self.embedding_specs]
+        if any(dim != self.max_D for dim in dims):
+            raise ValueError(
+                f"{name} needs every table at the table dimension ({self.max_D}), "
+                f"got {dims}"
+            )
+        if self.max_D % divisor != 0:
+            raise ValueError(
+                f"{name} needs a table dimension divisible by {divisor}, "
+                f"got {self.max_D}"
+            )
+        group_size = row_storage.serving_qdq_group_size
+        if group_size != 0 and self.max_D % group_size != 0:
+            raise ValueError(
+                f"serving_qdq_group_size {group_size} needs to divide the table "
+                f"dimension ({self.max_D})"
+            )
 
     @torch.jit.ignore
     def checkpoints_raw_rows(self) -> bool:
@@ -6626,73 +6678,32 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         """The next split_embedding_weights() reuses the ids, bucket counts and
         metadata of the last one instead of scanning the backend again, so the
         fp16 split built for a publish after a raw-row checkpoint save covers
-        exactly the rows that checkpoint saved. Cleared by that split or by the
-        next forward()."""
+        exactly the rows that checkpoint saved. Cleared by that split, by the
+        next forward() or by drop_last_split_ids()."""
         self._reuse_split_ids = True
+
+    @torch.jit.ignore
+    def drop_last_split_ids(self) -> None:
+        """Drops the ids, bucket counts and metadata kept from the last split for
+        reuse_last_split_ids(), so that the next split_embedding_weights() scans
+        the backend again, as after a forward(): training changes the rows. So
+        do the writes into an externally written table, which no forward need
+        follow: the writer calls this once they may have changed the rows,
+        before the next split."""
+        self._reuse_split_ids = False
+        self._last_split_ids = None
 
     def _int8_checkpoint_rows_active(self, is_loading_checkpoint: bool) -> bool:
         return self._int8_checkpoint_rows and self.checkpoints_raw_rows()
 
-    def _serving_qdq_bit_rate(self, ep: EnrichmentPolicy) -> int:
-        """Validated EnrichmentPolicy.serving_qdq_bit_rate for this TBE, also
-        validating serving_qdq_group_size, which depends on it."""
-        bit_rate, group_size = ep.serving_qdq_bit_rate, ep.serving_qdq_group_size
-        if ep.packed_storage and (bit_rate != 4 or group_size != 8):
-            raise ValueError(
-                "packed_storage needs serving_qdq_bit_rate 4 and "
-                f"serving_qdq_group_size 8, got {bit_rate} and {group_size}"
-            )
-        if bit_rate == 0:
-            if group_size != 0:
-                raise ValueError("serving_qdq_group_size needs serving_qdq_bit_rate 4")
-            return 0
-        if group_size != 0 and (
-            bit_rate != 4
-            or group_size < 0
-            or group_size % 2 != 0
-            or ep.enrichment_dim % group_size != 0
-        ):
-            raise ValueError(
-                f"serving_qdq_group_size {group_size} needs serving_qdq_bit_rate 4 "
-                f"and an even group size dividing enrichment_dim ({ep.enrichment_dim})"
-            )
-        if bit_rate not in (2, 4):
-            raise ValueError(f"serving_qdq_bit_rate must be 0, 2 or 4, got {bit_rate}")
-        if ep.enrichment_type not in (
-            EnrichmentType.IGR_LASER_EMBEDDING,
-            EnrichmentType.IN_MEMORY_TEST_ONLY,
-        ):
-            raise ValueError(
-                f"serving_qdq_bit_rate needs an embedding payload, got {ep.enrichment_type}"
-            )
-        if self.weights_precision != SparseType.FP16:
-            raise ValueError(
-                f"serving_qdq_bit_rate needs FP16 weights, got {self.weights_precision}"
-            )
-        if ep.enrichment_dim != self.max_D:
-            raise ValueError(
-                f"serving_qdq_bit_rate needs enrichment_dim ({ep.enrichment_dim}) "
-                f"== table dim ({self.max_D})"
-            )
-        codes_per_byte = 8 // bit_rate
-        if ep.enrichment_dim <= 0 or ep.enrichment_dim % codes_per_byte != 0:
-            raise ValueError(
-                f"serving_qdq_bit_rate={bit_rate} needs a positive enrichment_dim "
-                f"divisible by {codes_per_byte}, got {ep.enrichment_dim}"
-            )
-        return bit_rate
-
     @torch.jit.ignore
     def _serving_qdq_restored_rows(self) -> None:
-        """Rewrites rows restored from a checkpoint as their serving values;
-        rows written while serving_qdq_bit_rate was set are left unchanged."""
-        if not self._enrichment_enabled or self.backend_type != BackendType.DRAM:
-            return
-        kv_zch_params = self.kv_zch_params
+        """Rewrites rows not yet at their serving values: rows restored from a
+        checkpoint, or set or set_cuda rows without packed_storage."""
         if (
-            kv_zch_params is None
-            or kv_zch_params.enrichment_policy is None
-            or kv_zch_params.enrichment_policy.serving_qdq_bit_rate == 0
+            self._row_storage is None
+            or self._row_storage.serving_qdq_bit_rate == 0
+            or self.backend_type != BackendType.DRAM
         ):
             return
         # Restore writes issued through set_cuda run as stream host callbacks.
@@ -6849,7 +6860,6 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 self.local_weight_counts[i] > 0
             ), f"local_weight_counts for table {i} is not set"
 
-        # pyre-ignore [16]
         self._cached_kvzch_data.cached_optimizer_states_per_table = (
             self.optimizer.empty_states(
                 self.local_weight_counts,
@@ -6863,15 +6873,12 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             bucket_id_start, bucket_id_end = self.kv_zch_params.bucket_offsets[i]
             rows = self.local_weight_counts[i]
             weight_state = torch.empty(rows, emb_dim, dtype=dtype, device="cpu")
-            # pyre-ignore [16]
             self._cached_kvzch_data.cached_weight_tensor_per_table.append(weight_state)
             logging.info(
                 f"for checkpoint loading, table {i}, weight_state shape is {weight_state.shape}"
             )
             id_tensor = torch.zeros((rows, 1), dtype=torch.int64, device="cpu")
-            # pyre-ignore [16]
             self._cached_kvzch_data.cached_id_tensor_per_table.append(id_tensor)
-            # pyre-ignore [16]
             self._cached_kvzch_data.cached_bucket_splits.append(
                 torch.empty(
                     (bucket_id_end - bucket_id_start, 1),
@@ -6914,8 +6921,9 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             # for eval mode, we should not write anything to embedding
             return
 
-        if self._enrichment_enabled:
-            # When enrichment is enabled, reset cache state for slots where weights are all zeros
+        if self._external_write_cache:
+            # For an externally written cache, reset cache state for slots where
+            # weights are all zeros
             active_slots_mask = self.lxu_cache_state != -1
             if active_slots_mask.any():
                 # Get flat indices of active slots
@@ -7018,11 +7026,11 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         so the next prefetch can reuse rows from it, and nothing else reads it
         once that iteration's forward has run. After a backend rewrite those
         rows are pre-load values the hand-off would copy back into L1, so the
-        switch drops them instead. Eval only, where a scratch pad holds no rows
-        awaiting write-back; a sharded TBE does not see ``model.eval()``, so the
-        caller must put it in eval mode itself (SsdReadSnapshotCoordinator
-        does). A prefetch still in flight is left alone for the drain check to
-        reject.
+        switch drops them instead. Eval only, or an externally written cache,
+        where a scratch pad holds no rows awaiting write-back; a sharded TBE does
+        not see ``model.eval()``, so the caller must put it in eval mode itself
+        (SsdReadSnapshotCoordinator does). A prefetch still in flight is left
+        alone for the drain check to reject.
         """
         if (
             not self.prefetch_pipeline
@@ -7053,7 +7061,11 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         rows are already discarded rather than written back on ordinary cache
         eviction, and ``flush`` is a no-op as well. In training L1 is the
         authoritative copy of a row until it is evicted, so dropping it loses
-        writes -- hence the guard below.
+        writes -- hence the guard below. Not so for an externally written cache,
+        whose L1 rows are copies in training too (its flush writes none back):
+        it skips the guard, and also drops the scratch pads kept for the next
+        prefetch, which hold copies as well, so that the lookups that follow
+        read the rows its writer overwrote or the table evicted since anew.
 
         Marking every slot empty is all that is required; the weights
         themselves are never read through a slot tagged ``-1``, so the large
@@ -7078,7 +7090,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             eval-only run. Callers that know the store is authoritative must
             say so rather than relying on a flag nobody maintains.
         """
-        if self.training and not backend_rewritten:
+        if self.training and not backend_rewritten and not self._external_write_cache:
             raise RuntimeError(
                 "invalidate_l1_cache drops cached rows without writing them "
                 "down, which loses data in training mode. It is only valid on "
@@ -7088,6 +7100,8 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 "stale by construction. Note that a sharded TBE never sees "
                 "model.eval(), so this flag can be True in an eval job."
             )
+        if self._external_write_cache:
+            self._discard_retained_scratch_pads()
         self._assert_lookup_pipeline_drained("invalidate_l1_cache")
         invalidate_start = time.time()
 
@@ -8574,6 +8588,13 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         assert (
             self._embedding_cache_mode
         ), "Must be in embedding_cache_mode to support direct_write_embedding method."
+        # An externally written cache never writes its L1 rows back, and its
+        # forward hook already releases the L1 locks of a no_grad forward, which
+        # step 0 would release again.
+        if self._external_write_cache:
+            raise RuntimeError(
+                "direct_write_embedding cannot write an externally written cache"
+            )
 
         B_offsets = None
         max_B = -1
