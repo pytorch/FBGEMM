@@ -8,11 +8,15 @@
 
 #pragma once
 
-#include <cstdint>
+#include <cstddef>
 #include <span>
 
-namespace fbgemm_gpu::utils {
+#include "fbgemm/detail/PlatformSpecificKernelsInterface.h"
 
-int64_t count_true(std::span<const bool> mask);
+namespace fbgemm {
 
-} // namespace fbgemm_gpu::utils
+inline size_t countTrue(std::span<const bool> mask) noexcept {
+  return platformKernels().CountTrue(mask.data(), mask.size());
+}
+
+} // namespace fbgemm
