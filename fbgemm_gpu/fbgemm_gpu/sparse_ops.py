@@ -198,6 +198,19 @@ def invert_permute_abstract(permute: Tensor) -> Tensor:
     return torch.empty_like(permute)
 
 
+def jagged_1d_to_truncated_values_meta(
+    values: Tensor,
+    lengths: Tensor,
+    max_truncated_length: int,
+) -> Tensor:
+    torch._check(values.dim() == 1)
+    torch._check(lengths.dim() == 1)
+    torch._check(values.device.type == "cpu")
+    torch._check(lengths.device.type == "cpu")
+    output_size = torch.library.get_ctx().new_dynamic_size()
+    return values.new_empty([output_size])
+
+
 def get_source_mask_meta(
     num_sources: Tensor, num_targets: Tensor, output_size: int | None = None
 ) -> Tensor:
@@ -1620,6 +1633,10 @@ def _setup() -> None:
         impl_abstract(
             "fbgemm::permute_2D_sparse_preallocated_out",
             permute_2D_sparse_preallocated_out_meta,
+        )
+        impl_abstract(
+            "fbgemm::jagged_1d_to_truncated_values",
+            jagged_1d_to_truncated_values_meta,
         )
         impl_abstract("fbgemm::get_source_mask", get_source_mask_meta)
         impl_abstract("fbgemm::repeat_arange", repeat_arange_meta)
