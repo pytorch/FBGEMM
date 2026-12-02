@@ -144,7 +144,10 @@ function(fbgemm_get_warning_flags)
     -Wincompatible-function-pointer-types
     -Wambiguous-reversed-operator
     -Wbitwise-instead-of-logical
+    -Wunreachable-code-break
     -Wunreachable-code-fallthrough
+    -Wunreachable-code-loop-increment
+    -Wunreachable-code-return
     # This is the singular name. This list keeps it, so that the set of
     # flags stays complete. The plural name in `_cc_common` already applies to
     # both compilers.

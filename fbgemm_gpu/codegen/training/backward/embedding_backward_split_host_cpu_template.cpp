@@ -252,7 +252,6 @@ Tensor split_embedding_codegen_lookup_{{ optimizer }}_function_cpu(
       {{ args.split_function_arg_names_autograd | join(", ") }})[0];
   {% else %}
   TORCH_CHECK(false, "split_embedding_codegen_lookup_{{ optimizer }}_function_cpu is deprecated. Please see https://github.com/pytorch/FBGEMM/discussions/1727 for more detail.");
-  return Tensor();
   {% endif %} // if has_cpu_support
 }
 

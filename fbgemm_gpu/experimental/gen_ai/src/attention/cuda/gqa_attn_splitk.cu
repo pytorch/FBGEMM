@@ -1787,7 +1787,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> gqa_attn_splitk(
         "use_tensor_cores=True (",
         dprops->major,
         ")");
-#endif
     return gqa_attn_splitk_wmma_impl(
         XQ,
         cache_K,
@@ -1797,6 +1796,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> gqa_attn_splitk(
         num_split_ks,
         kv_cache_quant_num_groups,
         kv_data_type);
+#endif
   }
   TORCH_CHECK(
       kv_data_type != CacheLogicalDtype::FP8,
