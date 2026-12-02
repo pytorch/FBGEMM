@@ -40,6 +40,23 @@ INT4_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d64_gfx942(
     const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits>
         offsets,
     pta::PackedTensorAccessor32<at::Half, 2, at::RestrictPtrTraits> output);
+
+__launch_bounds__(4 * 64)
+__global__ void
+INT8_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d128(
+    const pta::PackedTensorAccessor64<uint8_t, 1, at::RestrictPtrTraits>
+        dev_weights,
+    const pta::PackedTensorAccessor32<int64_t, 1, at::RestrictPtrTraits>
+        weights_offsets,
+    const pta::PackedTensorAccessor32<uint8_t, 1, at::RestrictPtrTraits>
+        weights_tys,
+    const int32_t B,
+    const int32_t total_L,
+    const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits>
+        indices,
+    const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits>
+        offsets,
+    pta::PackedTensorAccessor32<at::Half, 2, at::RestrictPtrTraits> output);
 {% endif %}
 
 /*
@@ -449,6 +466,65 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
         constexpr auto sparse_type = SparseType::INT8;
         auto max_int8_128b_rows = nbit::div_round_up(nbit::padded_row_size_in_bytes(max_D, sparse_type, row_alignment), 128);
         TORCH_CHECK(max_int8_128b_rows <= 32);
+        {%- if is_rocm and nobag and not weighted %}
+        if constexpr (
+            std::is_same_v<index_t, int32_t> &&
+            std::is_same_v<output_t, at::Half>) {
+          // Same guard, grid sizing and launch contract as the INT4 D64
+          // long-L dispatch above, for INT8 D128 tables: each row uses 32
+          // lanes, so a wave covers 2 rows.
+          constexpr int32_t kLongLMinRowsPerBag = 8;
+          constexpr int32_t kLongLMaxBags = 4096;
+          constexpr int32_t kLongLTargetWavesPerCu = 32;
+          constexpr int32_t kLongLWarpsPerBlock = 4;
+          constexpr int32_t kWave64Size = 64;
+          constexpr int32_t kLongLRowsPerWave = kWave64Size / 32;
+          const int64_t num_bags = static_cast<int64_t>(T) * B;
+          const auto* device_properties =
+              at::cuda::getCurrentDeviceProperties();
+          const std::string_view arch(device_properties->gcnArchName);
+          const bool is_supported_arch =
+              arch.compare(0, 6, "gfx942") == 0 ||
+              arch.compare(0, 6, "gfx950") == 0;
+          // The gate is read last, so only calls inside the guard look it up.
+          const auto use_rocm_nobag_long_l_int8 = [] {
+            const static bool enabled =
+                fbgemm_gpu::config::is_feature_enabled(
+                    fbgemm_gpu::config::FeatureGateName::
+                        TBE_ROCM_INFERENCE_NOBAG_LONG_L_INT8);
+            return enabled;
+          };
+          if (is_supported_arch && device_only && D == 128 && num_bags > 0 &&
+              row_alignment == 16 && num_bags <= kLongLMaxBags &&
+              total_L >= num_bags * kLongLMinRowsPerBag &&
+              use_rocm_nobag_long_l_int8()) {
+            constexpr int32_t rows_per_block =
+                kLongLWarpsPerBlock * kLongLRowsPerWave;
+            const int64_t requested_blocks =
+                nbit::div_round_up(total_L, rows_per_block);
+            const int64_t resident_blocks =
+                device_properties->multiProcessorCount *
+                kLongLTargetWavesPerCu / kLongLWarpsPerBlock;
+            const int64_t blocks =
+                std::min(requested_blocks, resident_blocks);
+            FBGEMM_LAUNCH_KERNEL(
+                (nbit::INT8_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d128),
+                blocks,
+                dim3(kWave64Size, kLongLWarpsPerBlock),
+                0,
+                at::cuda::getCurrentCUDAStream(),
+                PTA_B(dev_weights, uint8_t, 1, 64),
+                PTA_B(weights_offsets, int64_t, 1, 32),
+                PTA_B(weights_tys, uint8_t, 1, 32),
+                B,
+                total_L,
+                PTA_B(indices, int32_t, 1, 32),
+                PTA_B(offsets, int32_t, 1, 32),
+                PTA_B(output, at::Half, 2, 32));
+            return;
+          }
+        }
+        {%- endif %}
         if(use_rocm_packed_bag_mode) {
           if (max_int8_128b_rows > 0) {
             Y(2, 4, 0, 2);

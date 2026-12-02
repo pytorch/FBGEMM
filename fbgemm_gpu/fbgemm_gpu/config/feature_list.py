@@ -94,6 +94,9 @@ class FeatureGateName(Enum):
     # Enable the gfx942 INT4 D64 no-bag long-L kernel in TBE inference
     TBE_ROCM_INFERENCE_NOBAG_LONG_L = auto()
 
+    # Enable the gfx942/gfx950 INT8 D128 no-bag long-L kernel in TBE inference
+    TBE_ROCM_INFERENCE_NOBAG_LONG_L_INT8 = auto()
+
     def is_enabled(self) -> bool:
         return FeatureGate.is_enabled(self)
 
