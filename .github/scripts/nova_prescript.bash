@@ -126,7 +126,7 @@ fi
 
 # Install the necessary Python eggs for building
 cd "${FBGEMM_REPO}/fbgemm_gpu" || exit 1
-prepare_fbgemm_gpu_build "${BUILD_ENV_NAME}"
+prepare_fbgemm_gpu_build "${BUILD_ENV_NAME}" || exit 1
 end_time=$(date +%s)
 runtime=$((end_time-start_time))
 start_time=${end_time}
@@ -142,7 +142,7 @@ if [[ ${CHANNEL} == "" ]]; then
 fi
 
 # Build the wheel
-build_fbgemm_gpu_package "${BUILD_ENV_NAME}" "${CHANNEL}" "${fbgemm_build_target}/${fbgemm_build_variant}"
+build_fbgemm_gpu_package "${BUILD_ENV_NAME}" "${CHANNEL}" "${fbgemm_build_target}/${fbgemm_build_variant}" || exit 1
 end_time=$(date +%s)
 runtime=$((end_time-start_time))
 start_time=${end_time}

@@ -403,7 +403,7 @@ endif()
 if(FBGEMM_BUILD_SVE)
   message(STATUS "Processor is ${CMAKE_SYSTEM_PROCESSOR}; will build SVE target")
 
-  read_from_defs_bzl("get_fbgemm_inline_sve_srcs(msvc=${MSVC_BOOL})" FBGEMM_SVE_SRCS)
+  read_from_defs_bzl("get_fbgemm_inline_sve_srcs()" FBGEMM_SVE_SRCS)
 
   cpp_library(
     PREFIX
