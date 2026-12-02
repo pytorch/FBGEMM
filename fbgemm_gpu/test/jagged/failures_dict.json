@@ -19,16 +19,7 @@
     "fbgemm::expand_into_jagged_permute": {},
     "fbgemm::get_source_mask": {},
     "fbgemm::jagged_1d_to_dense": {},
-    "fbgemm::jagged_1d_to_truncated_values": {
-      "JaggedTensorOpsTest.test_aot_dispatch_dynamic__test_jagged_1d_to_truncated_values": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "JaggedTensorOpsTest.test_faketensor__test_jagged_1d_to_truncated_values": {
-        "comment": "",
-        "status": "xfail"
-      }
-    },
+    "fbgemm::jagged_1d_to_truncated_values": {},
     "fbgemm::jagged_2d_to_dense": {},
     "fbgemm::jagged_acc_weights_and_counts": {
       "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_acc_weights_and_counts_1d": {
