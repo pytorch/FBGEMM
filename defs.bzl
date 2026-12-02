@@ -230,6 +230,7 @@ def get_fbgemm_public_headers():
         "include/fbgemm/Fbgemm.h",
         "include/fbgemm/FbgemmBuild.h",
         "include/fbgemm/FbgemmConvert.h",
+        "include/fbgemm/FbgemmCountTrue.h",
         "include/fbgemm/FbgemmEmbedding.h",
         "include/fbgemm/detail/EmbeddingSpMDMFP8.h",
         "include/fbgemm/detail/PlatformSpecificKernelsInterface.h",
@@ -267,6 +268,7 @@ def get_fbgemm_platform_kernels_srcs():
     return [
         "src/isa_specific/FbgemmBfloat16ConvertKernelsAutovectorized.cc",
         "src/isa_specific/FbgemmBfloat16ConvertKernelsIntrinsics.cc",
+        "src/isa_specific/FbgemmCountTrueKernelsAutovectorized.cc",
         "src/isa_specific/FbgemmFloat16ConvertKernelsAutovectorized.cc",
         "src/isa_specific/FbgemmFloat16ConvertKernelsIntrinsics.cc",
         "src/isa_specific/PlatformSpecificKernelsIsa.cc",
@@ -421,7 +423,7 @@ def get_fbgemm_inline_avx512_srcs(msvc = False, buck = False):
         })
     return asm_srcs if not msvc else intrinsics_srcs
 
-def get_fbgemm_inline_sve_srcs(msvc = False, buck = False):
+def get_fbgemm_inline_sve_srcs(buck = False):
     srcs = [
         "src/FbgemmFP16UKernelsSve128.cc",
         "src/UtilsSve.cc",

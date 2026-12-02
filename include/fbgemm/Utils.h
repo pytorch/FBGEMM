@@ -16,6 +16,9 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -67,6 +70,30 @@ struct is_8bit {
 /// @brief Concept for 8-bit integer types (int8_t or uint8_t).
 template <typename T>
 concept Int8Type = is_8bit<T>::value;
+
+template <typename T, typename... Ts>
+concept is_one_of = (std::same_as<T, Ts> || ...);
+
+namespace detail {
+
+template <std::size_t N>
+auto uintOfSize() {
+  if constexpr (N == 1) {
+    return std::uint8_t{};
+  } else if constexpr (N == 2) {
+    return std::uint16_t{};
+  } else if constexpr (N == 4) {
+    return std::uint32_t{};
+  } else if constexpr (N == 8) {
+    return std::uint64_t{};
+  }
+}
+
+} // namespace detail
+
+template <std::size_t N>
+  requires(N == 1 || N == 2 || N == 4 || N == 8)
+using uint_n_t = decltype(detail::uintOfSize<N>());
 
 /**
  * @brief Typed enum to specify matrix operations.
