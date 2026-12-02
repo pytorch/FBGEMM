@@ -14,7 +14,9 @@ Tests cover:
 - Import path correctness
 - EvictionPolicy.validate() behavior
 - EnrichmentPolicy.validate() behavior
+- RowStoragePolicy.validate() behavior
 - KVZCHParams.validate() behavior
+- KVZCHTBEConfig repr
 - BackendType.from_str() behavior
 - Field order of the config NamedTuples
 """
@@ -34,6 +36,7 @@ class SsdConfigImportTest(unittest.TestCase):
             EvictionPolicy,
             KVZCHParams,
             KVZCHTBEConfig,
+            RowStoragePolicy,
         )
 
         self.assertIsNotNone(BackendType)
@@ -43,6 +46,7 @@ class SsdConfigImportTest(unittest.TestCase):
         self.assertIsNotNone(EvictionPolicy)
         self.assertIsNotNone(KVZCHParams)
         self.assertIsNotNone(KVZCHTBEConfig)
+        self.assertIsNotNone(RowStoragePolicy)
 
     def test_opentab_id_list_type_matches_native_api(self) -> None:
         from fbgemm_gpu.tbe.ssd import EnrichmentType
@@ -173,6 +177,44 @@ class EnrichmentPolicyValidateTest(unittest.TestCase):
             changed = policy._asdict()
             changed[name] = not changed[name]
             self.assertIn(f", {name}=", repr(EnrichmentPolicy(**changed)))
+
+
+class RowStoragePolicyValidateTest(unittest.TestCase):
+    """RowStoragePolicy.validate() checks the rules on its fields alone."""
+
+    def test_formats_validate(self) -> None:
+        from fbgemm_gpu.tbe.ssd import RowStoragePolicy
+
+        for policy in (
+            RowStoragePolicy(),
+            RowStoragePolicy(serving_qdq_bit_rate=2),
+            RowStoragePolicy(serving_qdq_bit_rate=4, serving_qdq_group_size=16),
+            RowStoragePolicy(
+                serving_qdq_bit_rate=4, serving_qdq_group_size=8, packed_storage=True
+            ),
+            RowStoragePolicy(int8_storage=True),
+        ):
+            with self.subTest(policy=policy):
+                policy.validate()
+
+    def test_invalid_fields_fail(self) -> None:
+        from fbgemm_gpu.tbe.ssd import KVZCHParams, RowStoragePolicy
+
+        for policy in (
+            RowStoragePolicy(serving_qdq_bit_rate=3),
+            RowStoragePolicy(serving_qdq_group_size=8),
+            RowStoragePolicy(serving_qdq_bit_rate=2, serving_qdq_group_size=8),
+            RowStoragePolicy(serving_qdq_bit_rate=4, serving_qdq_group_size=7),
+            RowStoragePolicy(serving_qdq_bit_rate=4, packed_storage=True),
+            RowStoragePolicy(int8_storage=True, serving_qdq_bit_rate=4),
+        ):
+            with self.subTest(policy=policy):
+                with self.assertRaises(ValueError):
+                    policy.validate()
+                with self.assertRaises(ValueError):
+                    KVZCHParams(
+                        embedding_cache_mode=True, row_storage_policy=policy
+                    ).validate()
 
 
 class KVZCHParamsValidateTest(unittest.TestCase):
@@ -353,10 +395,11 @@ class KVZCHParamsValidateTest(unittest.TestCase):
             int8._replace(
                 serving_qdq_bit_rate=4, serving_qdq_group_size=8, packed_storage=True
             ),
-            int8._replace(enrichment_dim=130),
         ):
-            with self.assertRaises(AssertionError):
+            with self.assertRaisesRegex(ValueError, "int8_storage excludes"):
                 KVZCHParams(enrichment_policy=policy).validate()
+        with self.assertRaises(AssertionError):
+            KVZCHParams(enrichment_policy=int8._replace(enrichment_dim=130)).validate()
 
     def test_owner_cache_gather_reserved_sms_requires_owner_cache(self) -> None:
         from fbgemm_gpu.tbe.ssd import EnrichmentPolicy, KVZCHParams
@@ -406,6 +449,76 @@ class KVZCHParamsValidateTest(unittest.TestCase):
         )
         with self.assertRaises(AssertionError):
             params.validate()
+
+    def test_row_storage_policy_requires_embedding_cache_mode(self) -> None:
+        from fbgemm_gpu.tbe.ssd import KVZCHParams, RowStoragePolicy
+
+        policy = RowStoragePolicy(int8_storage=True)
+        KVZCHParams(embedding_cache_mode=True, row_storage_policy=policy).validate()
+        with self.assertRaisesRegex(
+            ValueError, "row_storage_policy needs embedding_cache_mode"
+        ):
+            KVZCHParams(row_storage_policy=policy).validate()
+
+    def test_row_storage_is_set_in_one_policy_only(self) -> None:
+        from fbgemm_gpu.tbe.ssd import EnrichmentPolicy, KVZCHParams, RowStoragePolicy
+
+        params = KVZCHParams(
+            embedding_cache_mode=True,
+            enrichment_policy=EnrichmentPolicy(enrichment_dim=128),
+            row_storage_policy=RowStoragePolicy(int8_storage=True),
+        )
+        params.validate()
+        with self.assertRaisesRegex(
+            ValueError, "row_storage_policy or enrichment_policy, not both"
+        ):
+            params._replace(
+                enrichment_policy=EnrichmentPolicy(
+                    enrichment_dim=128, int8_storage=True
+                )
+            ).validate()
+
+    def test_externally_written_requires_embedding_cache_mode(self) -> None:
+        from fbgemm_gpu.tbe.ssd import KVZCHParams
+
+        KVZCHParams(embedding_cache_mode=True, externally_written=True).validate()
+        with self.assertRaisesRegex(
+            ValueError, "externally_written needs embedding_cache_mode"
+        ):
+            KVZCHParams(externally_written=True).validate()
+
+
+class KVZCHTBEConfigReprTest(unittest.TestCase):
+    """The torchrec planner hashes str() of the config into its context hash."""
+
+    def test_repr_omits_fields_from_row_storage_policy_on_at_defaults(self) -> None:
+        from fbgemm_gpu.tbe.ssd import KVZCHTBEConfig
+
+        config = KVZCHTBEConfig(kvzch_eviction_trigger_mode=4)
+
+        self.assertNotIn("row_storage_policy", repr(config))
+        self.assertNotIn("externally_written", repr(config))
+        self.assertTrue(
+            repr(config).startswith("KVZCHTBEConfig(kvzch_eviction_trigger_mode=4, ")
+        )
+        self.assertTrue(repr(config).endswith(", eviction_mem_threshold_gb=None)"))
+        self.assertEqual(str(config), repr(config))
+
+    def test_repr_keeps_fields_from_row_storage_policy_on_when_set(self) -> None:
+        from fbgemm_gpu.tbe.ssd import KVZCHTBEConfig, RowStoragePolicy
+
+        policy = RowStoragePolicy(int8_storage=True)
+
+        self.assertTrue(
+            repr(KVZCHTBEConfig(row_storage_policy=policy)).endswith(
+                f", eviction_mem_threshold_gb=None, row_storage_policy={policy!r})"
+            )
+        )
+        self.assertTrue(
+            repr(KVZCHTBEConfig(externally_written=True)).endswith(
+                ", eviction_mem_threshold_gb=None, externally_written=True)"
+            )
+        )
 
 
 # Field order before rank-coordinated eviction. NamedTuples are constructed and
@@ -542,9 +655,11 @@ class SsdImportCycleRegressionTest(unittest.TestCase):
             EvictionPolicy,
             KVZCHParams,
             KVZCHTBEConfig,
+            RowStoragePolicy,
         )
 
         self.assertIsNotNone(BackendType)
         self.assertIsNotNone(EvictionPolicy)
         self.assertIsNotNone(KVZCHParams)
         self.assertIsNotNone(KVZCHTBEConfig)
+        self.assertIsNotNone(RowStoragePolicy)

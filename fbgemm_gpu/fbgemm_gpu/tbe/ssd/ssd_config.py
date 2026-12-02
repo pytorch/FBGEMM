@@ -12,8 +12,8 @@
 """
 SSD/KVZCH-specific type definitions for TBE.
 
-Contains EvictionPolicy, EnrichmentType, EnrichmentPolicy, KVZCHParams,
-KVZCHTBEConfig, and BackendType.
+Contains EvictionPolicy, EnrichmentType, RowStoragePolicy, EnrichmentPolicy,
+KVZCHParams, KVZCHTBEConfig, and BackendType.
 """
 
 import enum
@@ -285,6 +285,78 @@ class EnrichmentResponseFormat(enum.IntEnum):
     THRIFT_INT64 = 2
 
 
+class RowStoragePolicy(NamedTuple):
+    """How an embedding_cache_mode table of the DRAM backend stores its rows,
+    with or without enrichment. packed_storage and int8_storage encode every row
+    written into the table, whoever writes it; serving_qdq_bit_rate alone applies
+    to the writes its comment lists. The formats encode the first dim columns of
+    a row, dim being the table dimension, and need FP16 weights."""
+
+    # Rowwise bit rate the table is published at (0 = off). When set, the rows
+    # of enrichment writes and of the trainer's row writes
+    # (set_embedding_cache_rows_async, enriched tables only) are stored as the
+    # values serving decodes from that publish, and rows restored from a
+    # checkpoint are rewritten as them (serving_qdq_existing_rows). set and
+    # set_cuda writes (e.g. ssd_db.set, direct_write_embedding, a flush's
+    # write-back) store their rows as given, unless packed_storage.
+    serving_qdq_bit_rate: int = 0
+    # 0: the publish is rowwise (fp16 scale and bias per row). Otherwise the
+    # publish is group-wise INT4 with one float8_e4m3fn scale per this many dims
+    # (fbgemm.FloatOrHalfToGroupedInt4E4M3); requires serving_qdq_bit_rate 4.
+    serving_qdq_group_size: int = 0
+    # Store DRAM rows in that group-wise INT4 encoding (dim / 2 code bytes plus
+    # dim / group_size scale bytes) instead of fp16. Reads and writes take and
+    # return fp16 rows, except get_int8_payloads, which returns the stored
+    # bytes. With SSDTableBatchedEmbeddingBags.set_int8_checkpoint_rows,
+    # checkpoints carry these raw rows. Requires serving_qdq_bit_rate 4 and
+    # serving_qdq_group_size 8.
+    packed_storage: bool = False
+    # Store DRAM rows as row-wise INT8 (dim codes, then fp32 scale and bias: the
+    # INT8 publish row and the owner-local HBM row) instead of fp16. Reads and
+    # writes take and return fp16 rows, except get_int8_payloads, which returns
+    # the stored bytes. With SSDTableBatchedEmbeddingBags.set_int8_checkpoint_rows,
+    # checkpoints carry these bytes instead of fp16 rows. Excludes
+    # packed_storage and serving_qdq_bit_rate; needs a dim divisible by 4.
+    int8_storage: bool = False
+
+    def validate(self) -> None:
+        """Raises ValueError unless the rules on these fields alone hold; the TBE
+        checks the ones on the table (its dimension, weights precision and
+        enrichment payload), raising ValueError too."""
+        bit_rate = self.serving_qdq_bit_rate
+        group_size = self.serving_qdq_group_size
+        if bit_rate not in (0, 2, 4):
+            raise ValueError(f"serving_qdq_bit_rate {bit_rate} not in 0, 2, 4")
+        if group_size != 0 and not (
+            bit_rate == 4 and group_size > 0 and group_size % 2 == 0
+        ):
+            raise ValueError(
+                f"serving_qdq_group_size {group_size} needs serving_qdq_bit_rate 4 "
+                "and a positive even group size"
+            )
+        if self.packed_storage and (bit_rate != 4 or group_size != 8):
+            raise ValueError(
+                "packed_storage needs serving_qdq_bit_rate 4 and "
+                f"serving_qdq_group_size 8, got {bit_rate} and {group_size}"
+            )
+        if self.int8_storage and (self.packed_storage or bit_rate != 0):
+            raise ValueError(
+                "int8_storage excludes packed_storage and serving_qdq_bit_rate"
+            )
+
+
+def _repr_without_defaults_from(config: NamedTuple, first: str) -> str:
+    """repr of a config without the fields from `first` on that are at their
+    defaults."""
+    later = config._fields[config._fields.index(first) :]
+    fields = ", ".join(
+        f"{name}={value!r}"
+        for name, value in config._asdict().items()
+        if not (name in later and value == config._field_defaults[name])
+    )
+    return f"{type(config).__name__}({fields})"
+
+
 class EnrichmentPolicy(NamedTuple):
     # Model and method identifier
     enrichment_type: EnrichmentType = EnrichmentType.IGR_LASER_EMBEDDING
@@ -339,19 +411,12 @@ class EnrichmentPolicy(NamedTuple):
     # Whole SMs the owner-cache gather leaves free for concurrent kernels such as
     # NCCL collectives: its grid is capped at (SM count - this) CTAs. 0 = uncapped.
     owner_cache_gather_reserved_sms: int = 0
-    # Rowwise bit rate the cache is published at (0 = off). When set, every
-    # embedding row written into the cache, and every row restored from a
-    # checkpoint, is stored as the values serving decodes from that publish.
+    # serving_qdq_bit_rate, serving_qdq_group_size, packed_storage and
+    # int8_storage store the table's rows as RowStoragePolicy does
+    # (to_row_storage_policy()). Set them or KVZCHParams.row_storage_policy,
+    # not both.
     serving_qdq_bit_rate: int = 0
-    # 0: the publish is rowwise (fp16 scale and bias per row). Otherwise the
-    # publish is group-wise INT4 with one float8_e4m3fn scale per this many dims
-    # (fbgemm.FloatOrHalfToGroupedInt4E4M3); requires serving_qdq_bit_rate 4.
     serving_qdq_group_size: int = 0
-    # Store DRAM rows in that group-wise INT4 encoding (dim / 2 code bytes plus
-    # dim / group_size scale bytes) instead of fp16; reads and writes stay
-    # fp16. With SSDTableBatchedEmbeddingBags.set_int8_checkpoint_rows,
-    # checkpoints carry these raw rows. Requires serving_qdq_bit_rate 4 and
-    # serving_qdq_group_size 8.
     packed_storage: bool = False
     # Exclusive owner-local cache: a row moved into the HBM cache is dropped
     # from DRAM (only its timestamp stays there), so the HBM budget adds
@@ -381,12 +446,7 @@ class EnrichmentPolicy(NamedTuple):
     # instead of waiting for the next write to warm them; the exclusive cache
     # holds them as their only copy. Requires owner_cache_size_mb.
     owner_cache_write_direct: bool = False
-    # Store DRAM rows as row-wise INT8 (enrichment_dim codes, then fp32 scale
-    # and bias: the INT8 publish row and the owner-local HBM row) instead of
-    # fp16; reads and writes stay fp16. With
-    # SSDTableBatchedEmbeddingBags.set_int8_checkpoint_rows, checkpoints carry
-    # these bytes instead of fp16 rows. Excludes packed_storage and
-    # serving_qdq_bit_rate; needs an enrichment_dim divisible by 4.
+    # See serving_qdq_bit_rate.
     int8_storage: bool = False
 
     # Match the DRAM row format instead of selecting it with owner_cache_int8.
@@ -462,26 +522,35 @@ class EnrichmentPolicy(NamedTuple):
         assert (
             not self.owner_cache_write_direct or self.owner_cache_size_mb > 0
         ), "owner_cache_write_direct requires owner_cache_size_mb"
-        assert not self.int8_storage or (
-            not self.packed_storage and self.serving_qdq_bit_rate == 0
-        ), "int8_storage excludes packed_storage and serving_qdq_bit_rate"
+        row_storage_policy = self.to_row_storage_policy()
+        if row_storage_policy is not None:
+            row_storage_policy.validate()
         assert (
             not self.int8_storage or self.enrichment_dim % 4 == 0
         ), f"int8_storage needs an enrichment_dim divisible by 4, actual {self.enrichment_dim}"
+
+    def to_row_storage_policy(self) -> RowStoragePolicy | None:
+        """The row storage its storage fields set, None with all of them off."""
+        if not (
+            self.serving_qdq_bit_rate
+            or self.serving_qdq_group_size
+            or self.packed_storage
+            or self.int8_storage
+        ):
+            return None
+        return RowStoragePolicy(
+            serving_qdq_bit_rate=self.serving_qdq_bit_rate,
+            serving_qdq_group_size=self.serving_qdq_group_size,
+            packed_storage=self.packed_storage,
+            int8_storage=self.int8_storage,
+        )
 
     def __repr__(self) -> str:
         # The torchrec planner hashes str() of the policy into its context hash
         # and plan cache key. Leaving serving_qdq_* fields at 0, and the fields
         # declared after them at their defaults, out keeps both unchanged for
         # policies that do not use them.
-        later_fields = self._fields[self._fields.index("serving_qdq_group_size") + 1 :]
-        fields = ", ".join(
-            f"{name}={value!r}"
-            for name, value in self._asdict().items()
-            if not (name.startswith("serving_qdq_") and value == 0)
-            and not (name in later_fields and value == self._field_defaults[name])
-        )
-        return f"{type(self).__name__}({fields})"
+        return _repr_without_defaults_from(self, "serving_qdq_bit_rate")
 
 
 class KVZCHParams(NamedTuple):
@@ -504,6 +573,26 @@ class KVZCHParams(NamedTuple):
     # Enrichment config for embedding cache enrichment from external sources
     enrichment_policy: EnrichmentPolicy | None = None
     feature_score_collection_enabled: bool = False
+    # How an embedding_cache_mode table stores the rows written into it, with
+    # or without enrichment_policy (whose storage fields it replaces).
+    row_storage_policy: RowStoragePolicy | None = None
+    # The rows of an embedding_cache_mode table of the DRAM backend are written
+    # from outside the TBE (e.g. through its ssd_db), as enrichment writes an
+    # enriched table's, rather than by direct_write_embedding. Its forwards
+    # through L1 (not direct_backend_gather ones, which read no L1 row) must
+    # run under torch.no_grad(). The L1 copies of the rows its forwards read
+    # stay as they were when a writer overwrites the rows or the table evicts
+    # them, until their slots are reused or
+    # SSDTableBatchedEmbeddingBags.invalidate_l1_cache() drops them.
+    externally_written: bool = False
+
+    def effective_row_storage_policy(self) -> RowStoragePolicy | None:
+        """row_storage_policy, else the one enrichment_policy's storage fields set."""
+        if self.row_storage_policy is not None:
+            return self.row_storage_policy
+        if self.enrichment_policy is not None:
+            return self.enrichment_policy.to_row_storage_policy()
+        return None
 
     def validate(self) -> None:
         offsets = self.bucket_offsets if self.bucket_offsets is not None else []
@@ -518,6 +607,20 @@ class KVZCHParams(NamedTuple):
         ), "backend_return_whole_row can only be enabled when enable_optimizer_offloading is enabled"
         if self.enrichment_policy is not None:
             self.enrichment_policy.validate()
+        if self.externally_written and not self.embedding_cache_mode:
+            raise ValueError("externally_written needs embedding_cache_mode")
+        if self.row_storage_policy is not None:
+            if not self.embedding_cache_mode:
+                raise ValueError("row_storage_policy needs embedding_cache_mode")
+            if (
+                self.enrichment_policy is not None
+                and self.enrichment_policy.to_row_storage_policy() is not None
+            ):
+                raise ValueError(
+                    "set the row storage in row_storage_policy or "
+                    "enrichment_policy, not both"
+                )
+            self.row_storage_policy.validate()
 
 
 class KVZCHTBEConfig(NamedTuple):
@@ -554,6 +657,21 @@ class KVZCHTBEConfig(NamedTuple):
     # DRAM usage (GB) above which mem_util (2) triggers. None reuses
     # l2_cache_size, as before.
     eviction_mem_threshold_gb: int | None = None
+    # How the table stores the rows written into it (KVZCHParams). Like
+    # externally_written, it applies to every embedding_cache_mode TBE of the
+    # DRAM backend that takes this config: one shared by several cache tables
+    # sets it for each.
+    row_storage_policy: RowStoragePolicy | None = None
+    # Its rows are written from outside the TBE, and its forwards through L1
+    # must run under torch.no_grad() (KVZCHParams).
+    externally_written: bool = False
+
+    def __repr__(self) -> str:
+        # The torchrec planner hashes str() of KeyValueParams, which holds this
+        # config, into its context hash and plan cache key. Leaving the fields
+        # from row_storage_policy on out while at their defaults keeps both
+        # unchanged for configs that do not set them.
+        return _repr_without_defaults_from(self, "row_storage_policy")
 
 
 class BackendType(enum.IntEnum):

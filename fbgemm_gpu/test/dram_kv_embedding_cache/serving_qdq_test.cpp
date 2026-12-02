@@ -138,37 +138,13 @@ at::Tensor dex_like_rows(int64_t num_rows, uint64_t seed) {
 }
 
 c10::intrusive_ptr<EnrichmentConfig> fake_enrichment_config(
-    int64_t serving_qdq_bit_rate,
-    int64_t serving_qdq_group_size,
-    bool packed_storage = false,
-    bool int8_storage = false) {
+    EnrichmentType type = EnrichmentType::IN_MEMORY_TEST_ONLY) {
   return c10::make_intrusive<EnrichmentConfig>(
-      static_cast<int64_t>(EnrichmentType::IN_MEMORY_TEST_ONLY),
+      static_cast<int64_t>(type),
       /*provider_name=*/"",
       /*client_id=*/"",
       kDim,
-      static_cast<int64_t>(EnrichmentResponseFormat::THRIFT_FLOAT),
-      /*opentab_tier_name=*/"",
-      /*opentab_payload_ids=*/"",
-      /*opentab_payload_types=*/"",
-      /*opentab_column_group_ids=*/"",
-      /*opentab_vec_payload_indexes=*/"",
-      /*opentab_timeout_ms=*/5000,
-      /*opentab_batch_size=*/100,
-      /*fs_tier=*/"",
-      /*fs_caller_id=*/"",
-      /*fs_timeout_ms=*/5000,
-      /*fs_batch_size=*/500,
-      /*fs_feature_group_id=*/0,
-      /*fs_feature_group_name=*/"",
-      /*fs_feature_name=*/"",
-      /*laser_batch_size=*/0,
-      /*laser_key_suffix=*/"",
-      /*laser_key_suffixes=*/std::vector<std::string>{},
-      serving_qdq_bit_rate,
-      serving_qdq_group_size,
-      packed_storage,
-      int8_storage);
+      static_cast<int64_t>(EnrichmentResponseFormat::THRIFT_FLOAT));
 }
 
 struct CacheOptions {
@@ -179,20 +155,25 @@ struct CacheOptions {
   std::optional<c10::intrusive_ptr<FeatureEvictConfig>> feature_evict_config;
   bool enable_ssd_backend{false};
   bool int8_storage{false};
+  // The RowStorageConfig alone, with no enrichment config.
+  bool without_enrichment{false};
 };
 
-std::shared_ptr<DramKVEmbeddingCache<at::Half>> make_cache(
-    int64_t serving_qdq_bit_rate,
-    int64_t serving_qdq_group_size = 0,
+// A cache with the given configs; options.packed_storage, int8_storage and
+// without_enrichment are unused.
+template <typename weight_type = at::Half>
+std::shared_ptr<DramKVEmbeddingCache<weight_type>> make_cache_with(
+    std::optional<c10::intrusive_ptr<EnrichmentConfig>> enrichment_config,
+    std::optional<c10::intrusive_ptr<RowStorageConfig>> row_storage_config,
     const CacheOptions& options = {}) {
-  return std::make_shared<DramKVEmbeddingCache<at::Half>>(
+  return std::make_shared<DramKVEmbeddingCache<weight_type>>(
       options.max_D,
       /*uniform_init_lower=*/-0.1,
       /*uniform_init_upper=*/0.1,
       options.feature_evict_config,
       options.num_shards,
       /*num_threads=*/4,
-      /*row_storage_bitwidth=*/16,
+      /*row_storage_bitwidth=*/static_cast<int64_t>(8 * sizeof(weight_type)),
       options.backend_return_whole_row,
       /*enable_async_update=*/false,
       /*table_dims=*/std::nullopt,
@@ -205,12 +186,28 @@ std::shared_ptr<DramKVEmbeddingCache<at::Half>> make_cache(
       /*table_names=*/std::vector<std::string>{},
       /*table_offsets=*/std::vector<int64_t>{},
       /*table_sizes=*/std::vector<int64_t>{},
-      fake_enrichment_config(
+      std::move(enrichment_config),
+      options.enable_ssd_backend,
+      std::move(row_storage_config));
+}
+
+std::shared_ptr<DramKVEmbeddingCache<at::Half>> make_cache(
+    int64_t serving_qdq_bit_rate,
+    int64_t serving_qdq_group_size = 0,
+    const CacheOptions& options = {}) {
+  std::optional<c10::intrusive_ptr<EnrichmentConfig>> enrichment_config;
+  if (!options.without_enrichment) {
+    enrichment_config = fake_enrichment_config();
+  }
+  return make_cache_with(
+      std::move(enrichment_config),
+      c10::make_intrusive<RowStorageConfig>(
+          kDim,
           serving_qdq_bit_rate,
           serving_qdq_group_size,
           options.packed_storage,
           options.int8_storage),
-      options.enable_ssd_backend);
+      options);
 }
 
 at::Tensor read_rows(
@@ -876,6 +873,166 @@ TEST(PackedStorageTest, UnsupportedConfigsAreRefused) {
       /*embedding_dims=*/std::vector<int64_t>{kPackedMaxD});
   EXPECT_THROW(
       make_packed_cache({.feature_evict_config = l2_config}), c10::Error);
+}
+
+TEST(RowStorageTest, StoresTheSameBytesWithAndWithoutEnrichment) {
+  const auto ids = at::arange(64, at::kLong);
+  const auto rows = fixed_rows_with_tail(64, /*seed=*/60);
+  std::vector<at::Tensor> payloads;
+  for (const bool without_enrichment : {false, true}) {
+    auto cache = make_packed_cache({.without_enrichment = without_enrichment});
+    write_rows(*cache, ids, rows);
+    auto payload = at::zeros({64, cache->hbm_written_row_bytes()}, at::kByte);
+    cache->get_int8_payloads(ids, payload, at::tensor({64}, at::kLong));
+    payloads.push_back(payload);
+  }
+  EXPECT_TRUE(same_bits(payloads[0], payloads[1]));
+  EXPECT_GT(payloads[0].count_nonzero().item<int64_t>(), 0);
+}
+
+TEST(RowStorageTest, RestoredRowsAreRewrittenWithoutEnrichment) {
+  auto cache = make_cache(kBitRate, kGroupSize, {.without_enrichment = true});
+  const auto original = dex_like_rows(256, /*seed=*/61);
+  const auto ids = at::arange(256, at::kLong);
+  folly::coro::blockingWait(
+      cache->set_kv_db_async(ids, original, at::tensor({256}, at::kLong)));
+
+  EXPECT_GT(cache->serving_qdq_existing_rows(), 0);
+  const auto stored = read_rows(*cache, ids);
+  for (int64_t r = 0; r < stored.size(0); ++r) {
+    EXPECT_TRUE(same_bits(
+        row_ptr(stored, r),
+        grouped_fixed_point_ref(row_ptr(original, r)).data(),
+        kDim))
+        << "row " << r;
+  }
+}
+
+c10::intrusive_ptr<RowStorageConfig> packed_row_storage(int64_t dim) {
+  return c10::make_intrusive<RowStorageConfig>(
+      dim, kBitRate, kGroupSize, /*packed_storage=*/true);
+}
+
+TEST(RowStorageTest, RowStorageDimIsTheEnrichmentDim) {
+  EXPECT_NO_THROW(
+      make_cache_with(fake_enrichment_config(), packed_row_storage(kDim)));
+  EXPECT_THROW(
+      make_cache_with(fake_enrichment_config(), packed_row_storage(kDim / 2)),
+      c10::Error);
+}
+
+TEST(RowStorageTest, ServingQdqArgsAreCheckedAtConstruction) {
+  // A bit rate no publish has, and a group size without bit rate 4.
+  EXPECT_THROW(
+      make_cache_with(
+          std::nullopt,
+          c10::make_intrusive<RowStorageConfig>(
+              kDim, /*serving_qdq_bit_rate=*/3)),
+      c10::Error);
+  EXPECT_THROW(
+      make_cache_with(
+          std::nullopt,
+          c10::make_intrusive<RowStorageConfig>(kDim, 2, kGroupSize)),
+      c10::Error);
+  EXPECT_NO_THROW(make_cache_with(
+      std::nullopt,
+      c10::make_intrusive<RowStorageConfig>(kDim, kBitRate, kGroupSize)));
+}
+
+TEST(RowStorageTest, FormatDimIsCheckedAtConstruction) {
+  // A format encodes the first dim columns of a row, so the dim must fit in
+  // max_D, with or without an enrichment config.
+  EXPECT_THROW(
+      make_cache_with(
+          std::nullopt,
+          c10::make_intrusive<RowStorageConfig>(kDim + 8, kBitRate)),
+      c10::Error);
+  EXPECT_THROW(
+      make_cache_with(
+          fake_enrichment_config(),
+          c10::make_intrusive<RowStorageConfig>(kDim, kBitRate),
+          {.max_D = kDim - 8}),
+      c10::Error);
+}
+
+TEST(RowStorageTest, DimAndGroupSizeAreCheckedWithoutAFormat) {
+  // The written rows are the first dim columns of a row, format or not.
+  for (const int64_t dim : {int64_t{0}, kDim + 8}) {
+    EXPECT_THROW(
+        make_cache_with(
+            std::nullopt, c10::make_intrusive<RowStorageConfig>(dim)),
+        c10::Error)
+        << "dim " << dim;
+  }
+  // No publish has a negative group size.
+  EXPECT_THROW(
+      make_cache_with(
+          std::nullopt,
+          c10::make_intrusive<RowStorageConfig>(kDim, kBitRate, -kGroupSize)),
+      c10::Error);
+}
+
+TEST(RowStorageTest, WrittenRowBytesNeedARowStorage) {
+  // The fp16 columns of the row storage dim, or of the enrichment dim.
+  EXPECT_EQ(
+      make_cache_with(std::nullopt, c10::make_intrusive<RowStorageConfig>(kDim))
+          ->hbm_written_row_bytes(),
+      kDim * static_cast<int64_t>(sizeof(at::Half)));
+  EXPECT_EQ(
+      make_cache_with(fake_enrichment_config(), std::nullopt)
+          ->hbm_written_row_bytes(),
+      kDim * static_cast<int64_t>(sizeof(at::Half)));
+  // No written rows without a row storage or an enrichment config.
+  EXPECT_THROW(
+      make_cache_with(std::nullopt, std::nullopt)->hbm_written_row_bytes(),
+      c10::Error);
+}
+
+TEST(RowStorageTest, SidPayloadsTakeNoFormat) {
+  // SID payloads are bit-cast integers, which a row storage may not store in a
+  // format: serving QDQ, packed or INT8. Embedding payloads may.
+  const auto qdq = [](EnrichmentType type, int64_t group_size) {
+    return make_cache_with(
+        fake_enrichment_config(type),
+        c10::make_intrusive<RowStorageConfig>(kDim, kBitRate, group_size));
+  };
+  const auto packed = [](EnrichmentType type) {
+    return make_cache_with(
+        fake_enrichment_config(type), packed_row_storage(kDim));
+  };
+  const auto int8 = [](EnrichmentType type) {
+    return make_cache_with(
+        fake_enrichment_config(type),
+        c10::make_intrusive<RowStorageConfig>(
+            kDim, 0, 0, /*packed_storage=*/false, /*int8_storage=*/true));
+  };
+  constexpr auto kSid = EnrichmentType::ONEFLOW_FEATURE_STORE_SID;
+  constexpr auto kEmbedding = EnrichmentType::IN_MEMORY_TEST_ONLY;
+  EXPECT_THROW(qdq(kSid, /*group_size=*/0), c10::Error);
+  EXPECT_THROW(qdq(kSid, kGroupSize), c10::Error);
+  EXPECT_THROW(packed(kSid), c10::Error);
+  EXPECT_THROW(int8(kSid), c10::Error);
+  EXPECT_NO_THROW(qdq(kEmbedding, /*group_size=*/0));
+  EXPECT_NO_THROW(qdq(kEmbedding, kGroupSize));
+  EXPECT_NO_THROW(packed(kEmbedding));
+  EXPECT_NO_THROW(int8(kEmbedding));
+  // Without a format, a SID payload is stored as it comes.
+  EXPECT_NO_THROW(make_cache_with(fake_enrichment_config(kSid), std::nullopt));
+  EXPECT_NO_THROW(make_cache_with(
+      fake_enrichment_config(kSid),
+      c10::make_intrusive<RowStorageConfig>(kDim)));
+}
+
+TEST(RowStorageTest, FormatsNeedFp16Weights) {
+  // The writers of every format are FP16 only: an FP32 table would store its
+  // rows as given.
+  EXPECT_THROW(
+      make_cache_with<float>(
+          std::nullopt, c10::make_intrusive<RowStorageConfig>(kDim, kBitRate)),
+      c10::Error);
+  EXPECT_NO_THROW(
+      make_cache_with<float>(
+          std::nullopt, c10::make_intrusive<RowStorageConfig>(kDim)));
 }
 
 // Throughput of the packed read path; set KVZCH_PACKED_BENCH=1 and build in
