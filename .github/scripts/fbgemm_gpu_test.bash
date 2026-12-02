@@ -59,6 +59,11 @@ run_python_test () {
     echo "################################################################################"
   fi
 
+  if [[ "${python_test_file##*/}" == "permute_2d_chunked_test.py" ]]; then
+    local -x FBGEMM_FLAT_PERMUTE_2D=1
+    local -x FBGEMM_TEST_FLAT_PERMUTE_2D_MAX_BLOCKS=2
+  fi
+
   # shellcheck disable=SC2155
   local env_prefix=$(env_name_or_prefix "${env_name}")
   # shellcheck disable=SC2155
