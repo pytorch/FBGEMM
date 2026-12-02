@@ -301,7 +301,7 @@ class EmbeddingKVDB : public std::enable_shared_from_this<EmbeddingKVDB> {
       at::Tensor count) = 0;
 
   /// Rewrites every stored embedding row as the values serving decodes from
-  /// its rowwise publish (see EnrichmentConfig::serving_qdq_bit_rate_), for
+  /// its rowwise publish (see RowStorage::serving_qdq_bit_rate), for
   /// rows that bypassed the enrichment write path, e.g. checkpoint restores.
   /// @return rows changed, or -1 where unsupported
   virtual int64_t serving_qdq_existing_rows() {
