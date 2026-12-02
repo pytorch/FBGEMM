@@ -170,7 +170,6 @@ class KvTensorWrapperTest(TestCase):
                 enable_async_update=False,
             )
 
-    # pyre-ignore[56]
     @given(
         precision=st.sampled_from(
             [
@@ -247,7 +246,6 @@ class KvTensorWrapperTest(TestCase):
                 # pyrefly: ignore [missing-attribute]
                 self.assertEqual(ssd_db.get_snapshot_count(), 0)
 
-    # pyre-ignore[56]
     @given(
         precision=st.sampled_from(
             [
@@ -344,7 +342,6 @@ class KvTensorWrapperTest(TestCase):
                 # pyrefly: ignore [missing-attribute]
                 self.assertEqual(ssd_db.get_snapshot_count(), 0)
 
-    # pyre-ignore[56]
     @given(
         precision=st.sampled_from(
             [
@@ -453,7 +450,6 @@ class KvTensorWrapperTest(TestCase):
                 # pyrefly: ignore [missing-attribute]
                 self.assertEqual(ssd_db.get_snapshot_count(), 0)
 
-    # pyre-ignore[56]
     @given(
         precision=st.sampled_from(
             [
@@ -546,7 +542,6 @@ class KvTensorWrapperTest(TestCase):
                 # pyrefly: ignore [missing-attribute]
                 self.assertEqual(ssd_db.get_snapshot_count(), 0)
 
-    # pyre-ignore[56]
     @given(
         precision=st.sampled_from(
             [
@@ -700,6 +695,9 @@ class KvTensorWrapperTest(TestCase):
             client_id="",
             enrichment_dim=128,
             response_format=0,
+        )
+        row_storage_config = torch.classes.fbgemm.RowStorageConfig(
+            dim=128,
             serving_qdq_bit_rate=4 if packed_storage else 0,
             serving_qdq_group_size=group_size if packed_storage else 0,
             packed_storage=packed_storage,
@@ -717,6 +715,7 @@ class KvTensorWrapperTest(TestCase):
             backend_return_whole_row=True,
             disable_random_init=True,
             enrichment_config=enrichment_config,
+            row_storage_config=row_storage_config,
         )
 
     def _whole_row_pmt(

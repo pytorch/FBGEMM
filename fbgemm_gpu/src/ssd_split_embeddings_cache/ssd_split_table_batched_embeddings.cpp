@@ -1599,11 +1599,7 @@ auto enrichment_config =
                 std::string,
                 int64_t,
                 std::string,
-                std::vector<std::string>,
-                int64_t,
-                int64_t,
-                bool,
-                bool>(),
+                std::vector<std::string>>(),
             "",
             {
                 torch::arg("enrichment_type"),
@@ -1628,6 +1624,15 @@ auto enrichment_config =
                 torch::arg("laser_batch_size") = 0,
                 torch::arg("laser_key_suffix") = "",
                 torch::arg("laser_key_suffixes") = std::vector<std::string>{},
+            });
+
+auto row_storage_config =
+    torch::class_<kv_mem::RowStorageConfig>("fbgemm", "RowStorageConfig")
+        .def(
+            torch::init<int64_t, int64_t, int64_t, bool, bool>(),
+            "",
+            {
+                torch::arg("dim"),
                 torch::arg("serving_qdq_bit_rate") = 0,
                 torch::arg("serving_qdq_group_size") = 0,
                 torch::arg("packed_storage") = false,
@@ -1658,7 +1663,8 @@ auto dram_kv_embedding_cache_wrapper =
                 std::vector<std::string>,
                 std::vector<int64_t>,
                 std::vector<int64_t>,
-                std::optional<c10::intrusive_ptr<kv_mem::EnrichmentConfig>>>(),
+                std::optional<c10::intrusive_ptr<kv_mem::EnrichmentConfig>>,
+                std::optional<c10::intrusive_ptr<kv_mem::RowStorageConfig>>>(),
             "",
             {
                 torch::arg("max_D"),
@@ -1680,6 +1686,7 @@ auto dram_kv_embedding_cache_wrapper =
                 torch::arg("table_offsets") = std::vector<int64_t>{},
                 torch::arg("table_sizes") = std::vector<int64_t>{},
                 torch::arg("enrichment_config") = std::nullopt,
+                torch::arg("row_storage_config") = std::nullopt,
             })
         .def(
             "set_cuda",

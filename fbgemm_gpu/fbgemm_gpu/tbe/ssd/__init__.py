@@ -17,6 +17,7 @@ from .ssd_config import (  # noqa: F401
     EvictionPolicy,
     KVZCHParams,
     KVZCHTBEConfig,
+    RowStoragePolicy,
 )
 
 # `.common`, `.inference`, `.inference_serving`, `.training` ship only with the heavy
@@ -32,21 +33,21 @@ except ModuleNotFoundError as e:
         raise
 
 try:
-    # pyre-ignore[21]: fbgemm_gpu C extensions are not analyzed by Pyre.
+    # pyre-ignore[21]: `.inference` is only present in the heavy target.
     from .inference import SSDIntNBitTableBatchedEmbeddingBags  # noqa: F401
 except ModuleNotFoundError as e:
     if e.name != "fbgemm_gpu.tbe.ssd.inference":
         raise
 
 try:
-    # pyre-ignore[21]: fbgemm_gpu C extensions are not analyzed by Pyre.
+    # pyre-ignore[21]: `.inference_serving` is only present in the heavy target.
     from .inference_serving import TurboSSDInferenceModule  # noqa: F401
 except ModuleNotFoundError as e:
     if e.name != "fbgemm_gpu.tbe.ssd.inference_serving":
         raise
 
 try:
-    # pyre-ignore[21]: fbgemm_gpu C extensions are not analyzed by Pyre.
+    # pyre-ignore[21]: `.training` is only present in the heavy target.
     from .training import DramKvPerfStat, SSDTableBatchedEmbeddingBags  # noqa: F401
 except ModuleNotFoundError as e:
     if e.name != "fbgemm_gpu.tbe.ssd.training":
