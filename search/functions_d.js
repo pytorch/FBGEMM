@@ -9,7 +9,8 @@ var searchData=
   ['maybe_5fevict_6',['maybe_evict',['../classkv__mem_1_1_dram_k_v_inference_embedding.html#a089b321f90b6319a7c99cf01406cbd76',1,'kv_mem::DramKVInferenceEmbedding::maybe_evict()'],['../classkv__mem_1_1_k_v_inference_embedding_interface.html#ac987c114dfb448ed737b7bd23ce7957c',1,'kv_mem::KVInferenceEmbeddingInterface::maybe_evict()']]],
   ['metaequals_7',['metaEquals',['../classfbgemm_1_1_pack_b_matrix.html#aa03364175cb684a60f52bc80215e907b',1,'fbgemm::PackBMatrix']]],
   ['mismatchingparams_8',['mismatchingParams',['../classfbgemm_1_1_pack_weights_for_conv.html#ac8508d632e224b9a8ee2432c5b012393',1,'fbgemm::PackWeightsForConv']]],
-  ['murmur_5fhash3_5fcpu_9',['murmur_hash3_cpu',['../group__faster-hash-ops-cpu.html#ga4f61ccf02dd0ff377cb26e0032ad3d9a',1,'fbgemm_gpu']]],
-  ['murmur_5fhash3_5fcuda_10',['murmur_hash3_cuda',['../group__faster-hash-ops-cuda.html#ga3015cb500f9ca4b6fc44272df813a6f0',1,'fbgemm_gpu']]],
-  ['murmur_5fhash3_5fmeta_11',['murmur_hash3_meta',['../group__faster-hash-ops-cpu.html#ga8b278cc30f24cae8571384812aa95af9',1,'fbgemm_gpu']]]
+  ['missing_5frows_5fare_5fzero_9',['missing_rows_are_zero',['../classkv__mem_1_1_dram_k_v_inference_embedding.html#a8015e5ecd632b71ed68c67a54144a032',1,'kv_mem::DramKVInferenceEmbedding::missing_rows_are_zero()'],['../classkv__mem_1_1_k_v_inference_embedding_interface.html#a30ed262059ca68480c1bfab4318a7716',1,'kv_mem::KVInferenceEmbeddingInterface::missing_rows_are_zero()']]],
+  ['murmur_5fhash3_5fcpu_10',['murmur_hash3_cpu',['../group__faster-hash-ops-cpu.html#ga4f61ccf02dd0ff377cb26e0032ad3d9a',1,'fbgemm_gpu']]],
+  ['murmur_5fhash3_5fcuda_11',['murmur_hash3_cuda',['../group__faster-hash-ops-cuda.html#ga3015cb500f9ca4b6fc44272df813a6f0',1,'fbgemm_gpu']]],
+  ['murmur_5fhash3_5fmeta_12',['murmur_hash3_meta',['../group__faster-hash-ops-cpu.html#ga8b278cc30f24cae8571384812aa95af9',1,'fbgemm_gpu']]]
 ];

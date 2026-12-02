@@ -117,6 +117,7 @@ Functions</h2></td></tr>
 <tr class="memitem:ga802490706abaca9d86d780bbdc0922cc" id="r_ga802490706abaca9d86d780bbdc0922cc"><td class="memItemLeft">at::Tensor&#160;</td><td class="memItemRight"><a class="el" href="#ga802490706abaca9d86d780bbdc0922cc">_fusednbitrowwise_to_float_gpu</a> (const at::Tensor &amp;input, const int64_t bit_rate)</td></tr>
 <tr class="memitem:ga756a59a6b84321e9b91af3e5f3334c31" id="r_ga756a59a6b84321e9b91af3e5f3334c31"><td class="memItemLeft">at::Tensor&#160;</td><td class="memItemRight"><a class="el" href="#ga756a59a6b84321e9b91af3e5f3334c31">_fusednbitrowwise_to_half_gpu</a> (const at::Tensor &amp;input, const int64_t bit_rate)</td></tr>
 <tr class="memitem:ga3c4470ccad29f964a31ac68490f10d90" id="r_ga3c4470ccad29f964a31ac68490f10d90"><td class="memItemLeft">at::Tensor&#160;</td><td class="memItemRight"><a class="el" href="#ga3c4470ccad29f964a31ac68490f10d90">_fusednbitrowwise_to_single_or_half_precision_gpu</a> (const at::Tensor &amp;input, const int64_t bit_rate, const int64_t output_dtype, const bool scale_bias_last)</td></tr>
+<tr class="memitem:ga2277839bafb7406af42309be13bd1a9a" id="r_ga2277839bafb7406af42309be13bd1a9a"><td class="memItemLeft">Tensor&#160;</td><td class="memItemRight"><a class="el" href="#ga2277839bafb7406af42309be13bd1a9a">_grouped_int4_e4m3_to_half_gpu</a> (const Tensor &amp;input, const int64_t group_size, const int64_t dim, const bool as_bytes)</td></tr>
 <tr class="memitem:ga4050ec86de055f06ad3a89c8b9cd24e9" id="r_ga4050ec86de055f06ad3a89c8b9cd24e9"><td class="memItemLeft">at::Tensor&#160;</td><td class="memItemRight"><a class="el" href="#ga4050ec86de055f06ad3a89c8b9cd24e9">_float_to_hfp8_gpu</a> (const at::Tensor &amp;input, const int64_t ebits, const int64_t exponent_bias, const double max_pos)</td></tr>
 <tr class="memitem:ga1dd6b70398b542022b236f4c576609a2" id="r_ga1dd6b70398b542022b236f4c576609a2"><td class="memItemLeft">at::Tensor&#160;</td><td class="memItemRight"><a class="el" href="#ga1dd6b70398b542022b236f4c576609a2">_hfp8_to_float_gpu</a> (const at::Tensor &amp;input, const int64_t ebits, const int64_t exponent_bias)</td></tr>
 <tr class="memitem:ga63e0eb01baaf7a680056549386bd17ec" id="r_ga63e0eb01baaf7a680056549386bd17ec"><td class="memItemLeft">at::Tensor&#160;</td><td class="memItemRight"><a class="el" href="#ga63e0eb01baaf7a680056549386bd17ec">_float_to_msfp_gpu</a> (const at::Tensor &amp;input, const int64_t bounding_box_size, const int64_t ebits, const int64_t mbits, const int64_t bias, const double min_pos, const double max_pos)</td></tr>
@@ -695,6 +696,38 @@ Functions</h2></td></tr>
   </table>
   </dd>
 </dl>
+
+</div>
+</div>
+<a id="ga2277839bafb7406af42309be13bd1a9a" name="ga2277839bafb7406af42309be13bd1a9a"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#ga2277839bafb7406af42309be13bd1a9a">&#9670;&#160;</a></span>_grouped_int4_e4m3_to_half_gpu()</h2>
+
+<div class="memitem">
+<div class="memproto">
+      <table class="memname">
+        <tr>
+          <td class="memname">Tensor _grouped_int4_e4m3_to_half_gpu </td>
+          <td>(</td>
+          <td class="paramtype">const Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em>input</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const int64_t</td>          <td class="paramname"><span class="paramname"><em>group_size</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const int64_t</td>          <td class="paramname"><span class="paramname"><em>dim</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const bool</td>          <td class="paramname"><span class="paramname"><em>as_bytes</em></span>&#160;)</td>
+        </tr>
+      </table>
+</div><div class="memdoc">
+<p>Decodes group-wise INT4 rows with float8_e4m3fn group scales into FP16, as <span class="tt">GroupedInt4E4M3ToHalf</span> does on the CPU. Rows may be wider than the packed row (e.g. padded to a CUDA row alignment); the padding is ignored. </p>
 
 </div>
 </div>

@@ -118,10 +118,12 @@ Inheritance diagram for KVInferenceEmbeddingInterface&lt; weight_type &gt;:</div
 Public Member Functions</h2></td></tr>
 <tr class="memitem:abe63965b47917fc335c543c40cec1bc0" id="r_abe63965b47917fc335c543c40cec1bc0"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="#abe63965b47917fc335c543c40cec1bc0">initialize_initializers</a> (int64_t num_shards, int64_t max_D, double uniform_init_lower, double uniform_init_upper, int64_t row_storage_bitwidth, bool disable_random_init)=0</td></tr>
 <tr class="memitem:a0305a2692668e3c8bedec76c503d92cf" id="r_a0305a2692668e3c8bedec76c503d92cf"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="#a0305a2692668e3c8bedec76c503d92cf">set_disable_random_init</a> (bool)</td></tr>
+<tr class="memitem:a30ed262059ca68480c1bfab4318a7716" id="r_a30ed262059ca68480c1bfab4318a7716"><td class="memItemLeft">virtual std::optional&lt; bool &gt;&#160;</td><td class="memItemRight"><a class="el" href="#a30ed262059ca68480c1bfab4318a7716">missing_rows_are_zero</a> () const</td></tr>
 <tr class="memitem:a148e1a8f12d97d9c0570e82d7623a242" id="r_a148e1a8f12d97d9c0570e82d7623a242"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="#a148e1a8f12d97d9c0570e82d7623a242">set_kv_db_sync</a> (const at::Tensor &amp;indices, const at::Tensor &amp;weights, const at::Tensor &amp;count, std::optional&lt; uint32_t &gt; inplace_update_ts)=0</td></tr>
 <tr class="memitem:a20050d43486676ac326f530cc01bee58" id="r_a20050d43486676ac326f530cc01bee58"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="#a20050d43486676ac326f530cc01bee58">get_kv_db_sync</a> (const at::Tensor &amp;indices, const at::Tensor &amp;weights, const at::Tensor &amp;count)=0</td></tr>
 <tr class="memitem:adf5b1b467367fa75894c265535eb3ac2" id="r_adf5b1b467367fa75894c265535eb3ac2"><td class="memItemLeft">virtual folly::SemiFuture&lt; std::vector&lt; folly::Unit &gt; &gt;&#160;</td><td class="memItemRight"><a class="el" href="#adf5b1b467367fa75894c265535eb3ac2">inference_set_kv_db_async</a> (const at::Tensor &amp;indices, const at::Tensor &amp;weights, const at::Tensor &amp;count, std::optional&lt; uint32_t &gt; inplace_update_ts)=0</td></tr>
 <tr class="memitem:ac346e4fb361109aa7b64c7ee70582704" id="r_ac346e4fb361109aa7b64c7ee70582704"><td class="memItemLeft">virtual folly::SemiFuture&lt; std::vector&lt; folly::Unit &gt; &gt;&#160;</td><td class="memItemRight"><a class="el" href="#ac346e4fb361109aa7b64c7ee70582704">get_kv_db_async</a> (const at::Tensor &amp;indices, const at::Tensor &amp;weights, const at::Tensor &amp;count)=0</td></tr>
+<tr class="memitem:ada249a81cf619055d68c71d46e250760" id="r_ada249a81cf619055d68c71d46e250760"><td class="memItemLeft">virtual std::optional&lt; at::Tensor &gt;&#160;</td><td class="memItemRight"><a class="el" href="#ada249a81cf619055d68c71d46e250760">contains_keys</a> (const at::Tensor &amp;)</td></tr>
 <tr class="memitem:a9f516adf28eb5af517e13dda7b217c33" id="r_a9f516adf28eb5af517e13dda7b217c33"><td class="memItemLeft">virtual int64_t&#160;</td><td class="memItemRight"><a class="el" href="#a9f516adf28eb5af517e13dda7b217c33">mark_existing_keys</a> (const at::Tensor &amp;indices, const at::Tensor &amp;count, uint32_t inplace_update_ts)=0</td></tr>
 <tr class="memitem:a6ea6cba4fe2f20e3a79aefe4c0a1dae6" id="r_a6ea6cba4fe2f20e3a79aefe4c0a1dae6"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="#a6ea6cba4fe2f20e3a79aefe4c0a1dae6">trigger_feature_evict</a> (std::optional&lt; uint32_t &gt; inplace_update_ts=std::nullopt)=0</td></tr>
 <tr class="memitem:a850d5c94ddabe014ab85a73154bc2506" id="r_a850d5c94ddabe014ab85a73154bc2506"><td class="memItemLeft">virtual size_t&#160;</td><td class="memItemRight"><a class="el" href="#a850d5c94ddabe014ab85a73154bc2506">get_map_used_memsize_in_bytes</a> () const =0</td></tr>
@@ -138,6 +140,34 @@ Public Member Functions</h2></td></tr>
 <div class="textblock"><div class="compoundTemplParams">template&lt;typename weight_type&gt;<br />
 class kv_mem::KVInferenceEmbeddingInterface&lt; weight_type &gt;</div><p>This interface defines the core API that all KV embedding implementations must provide, enabling different backend implementations (DRAM, SSD, etc.) to be used interchangeably. </p>
 </div><a name="doc-func-members" id="doc-func-members"></a><h2 id="header-doc-func-members" class="groupheader">Member Function Documentation</h2>
+<a id="ada249a81cf619055d68c71d46e250760" name="ada249a81cf619055d68c71d46e250760"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#ada249a81cf619055d68c71d46e250760">&#9670;&#160;</a></span>contains_keys()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<div class="memtemplate">
+template&lt;typename weight_type&gt; </div>
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">virtual std::optional&lt; at::Tensor &gt; contains_keys </td>
+          <td>(</td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em></em></span></td><td>)</td>
+          <td></td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel virtual">virtual</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>Whether each key of the 1D CPU index tensor has a row, as a bool tensor, answered without reading rows. nullopt when the backend cannot do that. </p>
+
+</div>
+</div>
 <a id="a3dd24f09ec79e799cb3efdba544d339e" name="a3dd24f09ec79e799cb3efdba544d339e"></a>
 <h2 class="memtitle"><span class="permalink"><a href="#a3dd24f09ec79e799cb3efdba544d339e">&#9670;&#160;</a></span>flush_or_compact()</h2>
 
@@ -627,6 +657,36 @@ template&lt;typename weight_type&gt; </div>
 <dl class="section return"><dt>Returns</dt><dd>Number of rows that were found and refreshed </dd></dl>
 
 <p>Implemented in <a class="el" href="classkv__mem_1_1_dram_k_v_inference_embedding.html#a278ccda6f28c83750f55b4b39ca1a7d2">DramKVInferenceEmbedding&lt; weight_type &gt;</a>.</p>
+
+</div>
+</div>
+<a id="a30ed262059ca68480c1bfab4318a7716" name="a30ed262059ca68480c1bfab4318a7716"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a30ed262059ca68480c1bfab4318a7716">&#9670;&#160;</a></span>missing_rows_are_zero()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<div class="memtemplate">
+template&lt;typename weight_type&gt; </div>
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">virtual std::optional&lt; bool &gt; missing_rows_are_zero </td>
+          <td>(</td>
+          <td class="paramname"><span class="paramname"><em></em></span></td><td>)</td>
+          <td> const</td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel virtual">virtual</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>Whether a lookup miss returns an all-zero row. nullopt defers to the wrapper's initializer settings. </p>
+
+<p>Reimplemented in <a class="el" href="classkv__mem_1_1_dram_k_v_inference_embedding.html#a8015e5ecd632b71ed68c67a54144a032">DramKVInferenceEmbedding&lt; weight_type &gt;</a>.</p>
 
 </div>
 </div>

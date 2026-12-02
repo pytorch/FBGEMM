@@ -117,6 +117,7 @@ Inheritance diagram for DramKVInferenceEmbedding&lt; weight_type &gt;:</div>
 <tr class="heading"><td colspan="2"><h2 id="header-pub-methods" class="groupheader"><a id="pub-methods" name="pub-methods"></a>
 Public Member Functions</h2></td></tr>
 <tr class="memitem:a16a7af5693b7d11e24096d3add8165f4" id="r_a16a7af5693b7d11e24096d3add8165f4"><td class="memItemLeft">&#160;</td><td class="memItemRight"><a class="el" href="#a16a7af5693b7d11e24096d3add8165f4">DramKVInferenceEmbedding</a> (int64_t max_D, double uniform_init_lower, double uniform_init_upper, std::optional&lt; c10::intrusive_ptr&lt; kv_mem::FeatureEvictConfig &gt; &gt; feature_evict_config, int64_t num_shards=8, int64_t num_threads=32, int64_t row_storage_bitwidth=32, bool=false, std::optional&lt; at::Tensor &gt; table_dims=std::nullopt, std::optional&lt; at::Tensor &gt; hash_size_cumsum=std::nullopt, bool disable_random_init=false)</td></tr>
+<tr class="memitem:a8015e5ecd632b71ed68c67a54144a032" id="r_a8015e5ecd632b71ed68c67a54144a032"><td class="memItemLeft">std::optional&lt; bool &gt;&#160;</td><td class="memItemRight"><a class="el" href="#a8015e5ecd632b71ed68c67a54144a032">missing_rows_are_zero</a> () const override</td></tr>
 <tr class="memitem:a79b8b6ccaad97e6cf989a4051d6b3ac2" id="r_a79b8b6ccaad97e6cf989a4051d6b3ac2"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#a79b8b6ccaad97e6cf989a4051d6b3ac2">initialize_initializers</a> (int64_t num_shards, int64_t max_D, double uniform_init_lower, double uniform_init_upper, int64_t row_storage_bitwidth, bool disable_random_init) override</td></tr>
 <tr class="memitem:ae3d32d5c92b760ca5e7295de11bcf6e9" id="r_ae3d32d5c92b760ca5e7295de11bcf6e9"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#ae3d32d5c92b760ca5e7295de11bcf6e9">set_kv_db_sync</a> (const at::Tensor &amp;, const at::Tensor &amp;, const at::Tensor &amp;, std::optional&lt; uint32_t &gt;) override</td></tr>
 <tr class="memitem:adbfb164892af25a7ee57e0e0eb3d3d97" id="r_adbfb164892af25a7ee57e0e0eb3d3d97"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#adbfb164892af25a7ee57e0e0eb3d3d97">get_kv_db_sync</a> (const at::Tensor &amp;, const at::Tensor &amp;, const at::Tensor &amp;) override</td></tr>
@@ -134,6 +135,7 @@ Public Member Functions</h2></td></tr>
 <tr class="memitem:aa646d094604ab3ded4eb79d789d8b253" id="r_aa646d094604ab3ded4eb79d789d8b253"><td class="memItemLeft">std::optional&lt; FeatureEvictMetricTensors &gt;&#160;</td><td class="memItemRight"><a class="el" href="#aa646d094604ab3ded4eb79d789d8b253">get_feature_evict_metric</a> () const override</td></tr>
 <tr class="inherit_header pub_methods_classkv__mem_1_1_k_v_inference_embedding_interface"><td colspan="2">Public Member Functions inherited from <a class="el" href="classkv__mem_1_1_k_v_inference_embedding_interface.html">KVInferenceEmbeddingInterface&lt; weight_type &gt;</a></td></tr>
 <tr class="memitem:a0305a2692668e3c8bedec76c503d92cf pub_methods_classkv__mem_1_1_k_v_inference_embedding_interface" id="r_a0305a2692668e3c8bedec76c503d92cf"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="classkv__mem_1_1_k_v_inference_embedding_interface.html#a0305a2692668e3c8bedec76c503d92cf">set_disable_random_init</a> (bool)</td></tr>
+<tr class="memitem:ada249a81cf619055d68c71d46e250760 pub_methods_classkv__mem_1_1_k_v_inference_embedding_interface" id="r_ada249a81cf619055d68c71d46e250760"><td class="memItemLeft">virtual std::optional&lt; at::Tensor &gt;&#160;</td><td class="memItemRight"><a class="el" href="classkv__mem_1_1_k_v_inference_embedding_interface.html#ada249a81cf619055d68c71d46e250760">contains_keys</a> (const at::Tensor &amp;)</td></tr>
 </table>
 <a name="doc-constructors" id="doc-constructors"></a><h2 id="header-doc-constructors" class="groupheader">Constructor &amp; Destructor Documentation</h2>
 <a id="a16a7af5693b7d11e24096d3add8165f4" name="a16a7af5693b7d11e24096d3add8165f4"></a>
@@ -708,6 +710,36 @@ template&lt;typename weight_type&gt; </div>
 <dl class="section return"><dt>Returns</dt><dd>Number of rows that were found and refreshed </dd></dl>
 
 <p>Implements <a class="el" href="classkv__mem_1_1_k_v_inference_embedding_interface.html#a9f516adf28eb5af517e13dda7b217c33">KVInferenceEmbeddingInterface&lt; weight_type &gt;</a>.</p>
+
+</div>
+</div>
+<a id="a8015e5ecd632b71ed68c67a54144a032" name="a8015e5ecd632b71ed68c67a54144a032"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a8015e5ecd632b71ed68c67a54144a032">&#9670;&#160;</a></span>missing_rows_are_zero()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<div class="memtemplate">
+template&lt;typename weight_type&gt; </div>
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">std::optional&lt; bool &gt; missing_rows_are_zero </td>
+          <td>(</td>
+          <td class="paramname"><span class="paramname"><em></em></span></td><td>)</td>
+          <td> const</td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel override">override</span><span class="mlabel virtual">virtual</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>Whether a lookup miss returns an all-zero row. nullopt defers to the wrapper's initializer settings. </p>
+
+<p>Reimplemented from <a class="el" href="classkv__mem_1_1_k_v_inference_embedding_interface.html#a30ed262059ca68480c1bfab4318a7716">KVInferenceEmbeddingInterface&lt; weight_type &gt;</a>.</p>
 
 </div>
 </div>
