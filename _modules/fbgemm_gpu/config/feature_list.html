@@ -547,6 +547,9 @@
     <span class="c1"># Enable the gfx942 INT4 D64 no-bag long-L kernel in TBE inference</span>
     <span class="n">TBE_ROCM_INFERENCE_NOBAG_LONG_L</span> <span class="o">=</span> <span class="n">auto</span><span class="p">()</span>
 
+    <span class="c1"># Enable the gfx942/gfx950 INT8 D128 no-bag long-L kernel in TBE inference</span>
+    <span class="n">TBE_ROCM_INFERENCE_NOBAG_LONG_L_INT8</span> <span class="o">=</span> <span class="n">auto</span><span class="p">()</span>
+
     <span class="k">def</span><span class="w"> </span><span class="nf">is_enabled</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">FeatureGate</span><span class="o">.</span><span class="n">is_enabled</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span></div>
 
