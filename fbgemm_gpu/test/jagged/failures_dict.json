@@ -21,40 +21,7 @@
     "fbgemm::jagged_1d_to_dense": {},
     "fbgemm::jagged_1d_to_truncated_values": {},
     "fbgemm::jagged_2d_to_dense": {},
-    "fbgemm::jagged_acc_weights_and_counts": {
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_acc_weights_and_counts_1d": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_acc_weights_and_counts_different_sizes": {
-        "comment": "Test fails during AOT dispatch dynamic checks. The operator doesn't handle different sized weights and counts correctly, which could lead to silently incorrect behavior.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_acc_weights_and_counts_edge_cases": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_acc_weights_and_counts_large_grid": {
-        "comment": "jagged_acc_weights_and_counts has no FakeTensor/meta abstract impl, so the opcheck aot_dispatch_dynamic variant is xfail'd (same known gap as the sibling _1d/_edge_cases/_different_sizes tests).",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_acc_weights_and_counts_1d": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_acc_weights_and_counts_different_sizes": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_acc_weights_and_counts_edge_cases": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_acc_weights_and_counts_large_grid": {
-        "comment": "jagged_acc_weights_and_counts has no FakeTensor/meta abstract impl, so the opcheck faketensor variant is xfail'd (same known gap as the sibling _1d/_edge_cases/_different_sizes tests).",
-        "status": "xfail"
-      }
-    },
+    "fbgemm::jagged_acc_weights_and_counts": {},
     "fbgemm::jagged_dense_bmm": {},
     "fbgemm::jagged_dense_dense_elementwise_add_jagged_output": {},
     "fbgemm::jagged_dense_elementwise_add": {
@@ -69,16 +36,7 @@
     },
     "fbgemm::jagged_dense_elementwise_add_jagged_output": {},
     "fbgemm::jagged_dense_elementwise_mul": {},
-    "fbgemm::jagged_hash_size_cumsum": {
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_unique_indices": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_unique_indices": {
-        "comment": "",
-        "status": "xfail"
-      }
-    },
+    "fbgemm::jagged_hash_size_cumsum": {},
     "fbgemm::jagged_index_select": {
       "JaggedIndexSelect2DTest.test_aot_dispatch_dynamic__test_jagged_index_select_2d": {
         "comment": "Not an op bug: fails in AOT-autograd setup, where a real empty tensor is detached under FakeTensorMode (aten.detach.default(tensor([]))). The meta/_check_is_size is correct and faketensor passes. Skip (not xfail) so it does not flag the PT2-compliant op. T191384137",
@@ -103,112 +61,7 @@
         "status": "skip"
       }
     },
-    "fbgemm::jagged_unique_indices": {
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_delinearize_unique_index_multiblock": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with dynamic dispatch.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_unique_indices": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_unique_indices_empty": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_unique_indices_merged_intermediate_oob": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with dynamic dispatch.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_unique_indices_multi_keys": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_unique_indices_oob_all_values_last_feature": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with dynamic dispatch.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_unique_indices_oob_attributed_to_last_group": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with dynamic dispatch.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_unique_indices_oob_duplicates": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with dynamic dispatch.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_unique_indices_oob_last_feature": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with dynamic dispatch.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_unique_indices_oob_low_bit_collision_last_feature": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with dynamic dispatch.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_unique_indices_oob_low_bit_collision_overcount": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with dynamic dispatch.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_unique_indices_oob_size_zero_last_feature": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with dynamic dispatch.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_aot_dispatch_dynamic__test_jagged_unique_indices_zch_huge_hash_size": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with dynamic dispatch.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_delinearize_unique_index_multiblock": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with fake tensors.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_unique_indices": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_unique_indices_empty": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_unique_indices_merged_intermediate_oob": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with fake tensors.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_unique_indices_multi_keys": {
-        "comment": "",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_unique_indices_oob_all_values_last_feature": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with fake tensors.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_unique_indices_oob_attributed_to_last_group": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with fake tensors.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_unique_indices_oob_duplicates": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with fake tensors.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_unique_indices_oob_last_feature": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with fake tensors.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_unique_indices_oob_low_bit_collision_last_feature": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with fake tensors.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_unique_indices_oob_low_bit_collision_overcount": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with fake tensors.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_unique_indices_oob_size_zero_last_feature": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with fake tensors.",
-        "status": "xfail"
-      },
-      "UniqueIndicesTest.test_faketensor__test_jagged_unique_indices_zch_huge_hash_size": {
-        "comment": "Test uses .item()/.tolist() for host-side comparison; incompatible with fake tensors.",
-        "status": "xfail"
-      }
-    },
+    "fbgemm::jagged_unique_indices": {},
     "fbgemm::keyed_jagged_index_select_dim1": {},
     "fbgemm::masked_select_jagged_1d": {},
     "fbgemm::offsets_range": {

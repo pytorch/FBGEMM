@@ -211,6 +211,57 @@ def jagged_1d_to_truncated_values_meta(
     return values.new_empty([output_size])
 
 
+def jagged_unique_indices_meta(
+    hash_size_cumsum: Tensor,
+    hash_size_offsets: Tensor,
+    offsets: Tensor,
+    indices: Tensor,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    torch._check(hash_size_cumsum.dim() == 1)
+    torch._check(hash_size_offsets.dim() == 1)
+    torch._check(offsets.dim() == 1)
+    torch._check(indices.dim() == 1)
+    torch._check(hash_size_cumsum.dtype == indices.dtype)
+    torch._check(hash_size_cumsum.numel() >= 2)
+    torch._check(offsets.numel() >= 1)
+    torch._check(indices.device.type == "cuda")
+    unique_size = torch.library.get_ctx().new_dynamic_size()
+    return (
+        offsets.new_empty([offsets.numel() - 1]),
+        offsets.new_empty(offsets.shape),
+        indices.new_empty([unique_size]),
+        indices.new_empty(indices.shape, dtype=torch.int64),
+    )
+
+
+def jagged_acc_weights_and_counts_meta(
+    weights: Tensor,
+    reverse_indices: Tensor,
+    num_unique_indices: int,
+) -> Tensor:
+    torch._check(weights.dim() == 1)
+    torch._check(reverse_indices.dim() == 1)
+    torch._check(weights.numel() == reverse_indices.numel())
+    torch._check(weights.device == reverse_indices.device)
+    return weights.new_empty([num_unique_indices, 2], dtype=torch.float32)
+
+
+def jagged_hash_size_cumsum_meta(
+    offsets: Tensor,
+    indices: Tensor,
+    batch_size: int,
+) -> tuple[Tensor, Tensor]:
+    torch._check(batch_size > 0)
+    torch._check(offsets.dim() == 1)
+    torch._check(indices.dim() == 1)
+    num_tables = (offsets.size(0) - 1) // batch_size
+    torch._check(num_tables > 0)
+    return (
+        offsets.new_empty([num_tables + 1]),
+        offsets.new_empty([num_tables + 1]),
+    )
+
+
 def get_source_mask_meta(
     num_sources: Tensor, num_targets: Tensor, output_size: int | None = None
 ) -> Tensor:
@@ -1637,6 +1688,18 @@ def _setup() -> None:
         impl_abstract(
             "fbgemm::jagged_1d_to_truncated_values",
             jagged_1d_to_truncated_values_meta,
+        )
+        impl_abstract(
+            "fbgemm::jagged_unique_indices",
+            jagged_unique_indices_meta,
+        )
+        impl_abstract(
+            "fbgemm::jagged_acc_weights_and_counts",
+            jagged_acc_weights_and_counts_meta,
+        )
+        impl_abstract(
+            "fbgemm::jagged_hash_size_cumsum",
+            jagged_hash_size_cumsum_meta,
         )
         impl_abstract("fbgemm::get_source_mask", get_source_mask_meta)
         impl_abstract("fbgemm::repeat_arange", repeat_arange_meta)
