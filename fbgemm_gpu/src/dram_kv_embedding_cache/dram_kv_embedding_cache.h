@@ -569,7 +569,7 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
       const at::Tensor& indices,
       const at::Tensor& count) {
     auto numel = indices.size(0);
-    const int64_t metadata_dim =
+    constexpr int64_t metadata_dim =
         static_cast<int64_t>(FixedBlockPool::get_metaheader_dim<weight_type>());
     auto metadata_tensor = at::zeros(
         {numel, metadata_dim},
@@ -578,25 +578,16 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     auto shardid_to_indexes = shard_input(indices, count);
     std::vector<folly::Future<folly::Unit>> futures;
     futures.reserve(shardid_to_indexes.size());
-    const size_t metadata_bytes = metadata_dim * sizeof(weight_type);
+    constexpr size_t metadata_bytes = metadata_dim * sizeof(weight_type);
     for (const auto& [shard_id, indexes] : shardid_to_indexes) {
       futures.emplace_back(
           folly::via(executor_.get())
-              .thenValue([this,
-                          shard_id,
-                          indexes,
-                          &indices,
-                          &metadata_tensor,
-                          metadata_bytes](folly::Unit) {
+              .thenValue([this, shard_id, indexes, &indices, &metadata_tensor](
+                             folly::Unit) {
                 FBGEMM_DISPATCH_INTEGRAL_TYPES(
                     indices.scalar_type(),
                     "dram_kv_metadata_rows",
-                    [this,
-                     shard_id,
-                     indexes,
-                     &indices,
-                     &metadata_tensor,
-                     metadata_bytes] {
+                    [this, shard_id, indexes, &indices, &metadata_tensor] {
                       using index_t = scalar_t;
                       CHECK(indices.is_contiguous());
                       auto* idx_ptr = indices.const_data_ptr<index_t>();
