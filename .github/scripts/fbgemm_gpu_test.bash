@@ -64,8 +64,15 @@ run_python_test () {
   # shellcheck disable=SC2155
   local start=$(date +%s)
 
+  local test_env=()
+  case "${python_test_file%%::*}" in
+    permute_2d_chunked_test.py|sparse/permute_2d_chunked_test.py|*/sparse/permute_2d_chunked_test.py)
+      test_env=(env FBGEMM_FLAT_PERMUTE_2D=1 FBGEMM_TEST_FLAT_PERMUTE_2D_MAX_BLOCKS=2)
+      ;;
+  esac
+
   # shellcheck disable=SC2086
-  if print_exec conda run --no-capture-output ${env_prefix} python -m pytest "${pytest_args[@]}" --cache-clear  "${python_test_file}"; then
+  if print_exec conda run --no-capture-output ${env_prefix} "${test_env[@]}" python -m pytest "${pytest_args[@]}" --cache-clear  "${python_test_file}"; then
     echo "[TEST] Python test suite PASSED: ${python_test_file}"
     local test_time=$(($(date +%s)-start))
     echo "[TEST] Python test time for ${python_test_file}: ${test_time} seconds"
@@ -82,7 +89,7 @@ run_python_test () {
   # A killed pytest process may not write its failure cache.
 
   # shellcheck disable=SC2086
-  if exec_with_retries 2 conda run --no-capture-output ${env_prefix} python -m pytest "${pytest_args[@]}" --lf --last-failed-no-failures all "${python_test_file}"; then
+  if exec_with_retries 2 conda run --no-capture-output ${env_prefix} "${test_env[@]}" python -m pytest "${pytest_args[@]}" --lf --last-failed-no-failures all "${python_test_file}"; then
     echo "[TEST] Python test suite PASSED with retries: ${python_test_file}"
     local test_time=$(($(date +%s)-start))
     echo "[TEST] Python test time with retries for ${python_test_file}: ${test_time} seconds"

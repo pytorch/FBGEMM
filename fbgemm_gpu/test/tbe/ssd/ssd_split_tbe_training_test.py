@@ -2559,6 +2559,460 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
         del emb
         torch.cuda.synchronize()
 
+    def _generate_no_backward_ssd_tbe(
+        self, T: int, B: int, L: int
+    ) -> tuple[SSDTableBatchedEmbeddingBags, torch.Tensor]:
+        # One cache set (32 slots) for T * B * L unique rows per batch, so
+        # most rows conflict-miss into the scratch pad and L1 churns.
+        emb, emb_ref = self.generate_ssd_tbes(
+            T,
+            8,  # D
+            B,
+            3,  # log_E
+            L,
+            False,  # weighted
+            cache_set_scale=1.0 / (T * B * L),
+            pooling_mode=PoolingMode.NONE,
+            stochastic_rounding=False,
+        )
+        self.assertTrue(emb.training)
+        emb._no_backward_lookup = True
+        ref = torch.cat([e.weight.detach().float() for e in emb_ref]).clone()
+        return emb, ref
+
+    def _run_no_backward_rmw_loop(
+        self,
+        emb: SSDTableBatchedEmbeddingBags,
+        ref: torch.Tensor,
+        T: int,
+        B: int,
+        L: int,
+        num_iters: int,
+        skip_iters: set[int],
+        empty_iters: set[int] | None = None,
+    ) -> None:
+        """
+        No-backward iterations: no_grad lookup, then read-modify-write of
+        the looked-up rows via locate/read/write and finish. Skipped
+        iterations leave the scratch pad for the next prefetch to drain.
+        Some iterations write only a column prefix, and some also query
+        rows absent from both L1 and the scratch pad.
+        """
+        empty_iters = empty_iters or set()
+        device = torch.device(torch.accelerator.current_accelerator() or "cuda")
+        E = ref.size(0) // T
+        D = ref.size(1)
+        partial_D = D - 4
+        offsets = torch.arange(0, T * B + 1, dtype=torch.long, device=device) * L
+        empty_offsets = torch.zeros(T * B + 1, dtype=torch.long, device=device)
+        table_offsets = torch.arange(T, device=device).repeat_interleave(B * L) * E
+        expected_drains = emb._no_backward_drain_count
+        l1_hits = 0
+        sp_hits = 0
+        absent_checked = 0
+        for it in range(num_iters):
+            if it in empty_iters:
+                indices = torch.empty(0, dtype=torch.long, device=device)
+                linear_ids = indices
+                it_offsets = empty_offsets
+            else:
+                # Unique ids per table keep the scratch pad size constant.
+                indices = torch.cat(
+                    [torch.randperm(E)[: B * L] for _ in range(T)]
+                ).cuda()
+                linear_ids = indices + table_offsets
+                it_offsets = offsets
+            with torch.no_grad():
+                output = emb(indices, it_offsets)
+            self.assertEqual(emb._no_backward_drain_count, expected_drains)
+            self.assertEqual(len(emb.ssd_scratch_pad_eviction_data), 1)
+            self.assertEqual(len(emb._sp_indices_gpu), 1)
+            torch.testing.assert_close(output.view(-1, D).float(), ref[linear_ids])
+            token = emb.current_no_backward_iter()
+
+            row_ids = torch.unique(linear_ids)
+            num_present = row_ids.numel()
+            if it % 3 == 1 and it not in empty_iters:
+                # Rows in neither L1 nor this batch's scratch pad.
+                cached = emb.lxu_cache_state.view(-1)
+                candidates = torch.arange(ref.size(0), device=device)
+                candidates = candidates[
+                    ~torch.isin(candidates, linear_ids)
+                    & ~torch.isin(candidates, cached)
+                ]
+                row_ids = torch.cat([row_ids, candidates[:16]])
+            l1_locs, sp_locs, hit_mask = emb.locate_current_iter_rows(row_ids, token)
+
+            # Independent check of where each row is expected to be.
+            sp_indices, sp_count, _ = emb._sp_indices_gpu[0]
+            sp_ids = sp_indices[: int(sp_count.item())]
+            sp_ids = sp_ids[(sp_ids >= 0) & (sp_ids < ref.size(0))]
+            in_l1 = torch.isin(row_ids, emb.lxu_cache_state.view(-1))
+            in_sp = torch.isin(row_ids, sp_ids)
+            self.assertTrue(torch.equal(l1_locs != -1, in_l1))
+            self.assertTrue(torch.equal(sp_locs != -1, in_sp & ~in_l1))
+            self.assertTrue(hit_mask[:num_present].all().item())
+            self.assertFalse(hit_mask[num_present:].any().item())
+            absent_checked += row_ids.numel() - num_present
+            l1_hits += int(in_l1.sum().item())
+            sp_hits += int((sp_locs != -1).sum().item())
+
+            rows = emb.read_current_iter_rows(l1_locs, sp_locs)
+            self.assertEqual(rows.shape, (row_ids.numel(), emb.cache_row_dim))
+            torch.testing.assert_close(
+                rows[:num_present, :D].float(), ref[row_ids[:num_present]]
+            )
+            self.assertFalse(rows[num_present:].any().item())
+
+            if it in skip_iters:
+                expected_drains += 1
+                continue
+            write_D = partial_D if it % 5 == 2 else D
+            new_rows = rows[:, :write_D] + 0.01 * torch.randn_like(rows[:, :write_D])
+            # Absent rows must stay untouched whatever is written for them.
+            new_rows[num_present:] = 1e4
+            emb.write_current_iter_rows(l1_locs, sp_locs, new_rows)
+            ref[row_ids[:num_present], :write_D] = new_rows[:num_present].float()
+            emb.finish_no_backward_iter()
+            self.assertEqual(len(emb.ssd_scratch_pad_eviction_data), 0)
+            self.assertEqual(len(emb._sp_indices_gpu), 0)
+
+        self.assertGreater(l1_hits, 0)
+        self.assertGreater(sp_hits, 0)
+        self.assertGreater(absent_checked, 0)
+        if len(emb.ssd_scratch_pad_eviction_data) > 0:
+            emb.finish_no_backward_iter()
+        emb.flush()
+        weights = emb.debug_split_embedding_weights()
+        for t in range(T):
+            torch.testing.assert_close(
+                weights[t].float().cuda(), ref[t * E : (t + 1) * E]
+            )
+
+    def test_no_backward_lookup_rmw_matches_reference(self) -> None:
+        T, B, L = 2, 8, 8
+        with patch.dict(os.environ):
+            os.environ.pop(_INSERTED_ROWS_POOL_DEPTH_ENV_VAR, None)
+            emb, ref = self._generate_no_backward_ssd_tbe(T, B, L)
+        self.assertIsNone(emb._inserted_rows_pool_depth)
+        num_iters = 200
+        skip_iters = {it for it in range(num_iters) if it % 7 == 3}
+        # Empty batch (do_evict=False entry): once finished, once drained.
+        empty_iters = {50, 52}
+        skip_iters.add(52)
+        self._run_no_backward_rmw_loop(
+            emb, ref, T, B, L, num_iters, skip_iters, empty_iters
+        )
+        self.assertEqual(
+            emb._no_backward_drain_count,
+            len([it for it in skip_iters if it < num_iters - 1]),
+        )
+
+        device = torch.device(torch.accelerator.current_accelerator() or "cuda")
+        # Locations are bound to the iteration they were computed in, also
+        # when that iteration is drained by the next prefetch.
+        indices = torch.randperm(ref.size(0) // T)[: B * L].repeat(T).cuda()
+        offsets = torch.arange(0, T * B + 1, dtype=torch.long, device=device) * L
+        row_ids = indices[: B * L]
+        with torch.no_grad():
+            emb(indices, offsets)
+        l1_locs, sp_locs, _ = emb.locate_current_iter_rows(row_ids)
+        emb.finish_no_backward_iter()
+        with self.assertRaisesRegex(AssertionError, "exactly one"):
+            emb.read_current_iter_rows(l1_locs, sp_locs)
+        with self.assertRaisesRegex(AssertionError, "no un-finished iteration"):
+            emb.finish_no_backward_iter()
+        with torch.no_grad():
+            emb(indices, offsets)
+        token = emb.current_no_backward_iter()
+        l1_locs, sp_locs, _ = emb.locate_current_iter_rows(row_ids, token)
+        drains = emb._no_backward_drain_count
+        with torch.no_grad():
+            emb(indices, offsets)
+        self.assertEqual(emb._no_backward_drain_count, drains + 1)
+        with self.assertRaisesRegex(AssertionError, "requires locate"):
+            emb.write_current_iter_rows(
+                l1_locs,
+                sp_locs,
+                torch.zeros(row_ids.numel(), ref.size(1), device=device),
+            )
+        with self.assertRaisesRegex(AssertionError, "already finished or drained"):
+            emb.locate_current_iter_rows(row_ids, token)
+        emb.finish_no_backward_iter()
+
+        # A grad-enabled lookup (e.g. issued by a train pipeline) runs without a
+        # graph, so only finish_no_backward_iter drains its scratch pad.
+        self.assertTrue(torch.is_grad_enabled())
+        output = emb(indices, offsets)
+        self.assertIsNone(output.grad_fn)
+        self.assertFalse(output.requires_grad)
+        self.assertEqual(len(emb.ssd_scratch_pad_eviction_data), 1)
+        self.assertEqual(len(emb._sp_indices_gpu), 1)
+        emb.finish_no_backward_iter()
+        self.assertEqual(len(emb.ssd_scratch_pad_eviction_data), 0)
+        self.assertEqual(len(emb._sp_indices_gpu), 0)
+
+        emb._no_backward_lookup = False
+        with torch.no_grad():
+            emb(indices, offsets)
+        with self.assertRaisesRegex(AssertionError, "requires _no_backward_lookup"):
+            emb.locate_current_iter_rows(row_ids)
+        self.assertEqual(len(emb._sp_indices_gpu), 0)
+
+    def test_no_backward_lookup_with_inserted_rows_pool(self) -> None:
+        T, B, L = 2, 8, 8
+        depth = 4
+        with patch.dict(os.environ, {_INSERTED_ROWS_POOL_DEPTH_ENV_VAR: str(depth)}):
+            emb, ref = self._generate_no_backward_ssd_tbe(T, B, L)
+        self.assertEqual(emb._inserted_rows_pool_depth, depth)
+
+        orig_get_scratch = emb._get_inserted_rows_scratch
+        acquisitions: list[tuple[int, bool]] = []
+
+        def _get_scratch(num_rows: int) -> tuple[torch.Tensor, bool]:
+            pad, reused = orig_get_scratch(num_rows)
+            acquisitions.append((pad.untyped_storage().data_ptr(), reused))
+            return pad, reused
+
+        num_iters = 3 * depth
+        # With depth >= 3 a drained pad is never the slot being handed
+        # out, so this does not pin the drain-before-acquire ordering.
+        with patch.object(emb, "_get_inserted_rows_scratch", _get_scratch):
+            self._run_no_backward_rmw_loop(
+                emb, ref, T, B, L, num_iters, skip_iters={2, depth + 2}
+            )
+
+        self.assertEqual(emb._no_backward_drain_count, 2)
+        self.assertEqual(len(acquisitions), num_iters)
+        # Forwards run under no_grad: pads are still pooled and reused from
+        # the (depth + 1)-th prefetch on, cycling through the same storage.
+        self.assertEqual(
+            [r for (_, r) in acquisitions],
+            [False] * depth + [True] * (num_iters - depth),
+        )
+        for i in range(num_iters - depth):
+            self.assertEqual(acquisitions[i][0], acquisitions[i + depth][0])
+        self.assertEqual(len(emb._inserted_rows_pool), depth)
+
+    def _no_backward_union_lookup(
+        self,
+        emb: SSDTableBatchedEmbeddingBags,
+        local_ids: list[torch.Tensor],
+        peer_ids: list[torch.Tensor],
+        E: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """
+        Union lookup of local and peer ids: one no_grad forward over
+        cat(local, peer) per table (one bag per table) whose peer outputs
+        are discarded. Returns (local outputs, local linear ids, sorted
+        unique union linear ids, iteration token).
+        """
+        segments = [torch.cat([lo, pe]) for lo, pe in zip(local_ids, peer_ids)]
+        lengths = torch.tensor([s.numel() for s in segments], dtype=torch.long)
+        offsets = torch.cat([torch.zeros(1, dtype=torch.long), lengths.cumsum(0)])
+        is_local = torch.cat(
+            [
+                torch.arange(lo.numel() + pe.numel()) < lo.numel()
+                for lo, pe in zip(local_ids, peer_ids)
+            ]
+        ).cuda()
+        indices = torch.cat(segments).long().cuda()
+        linear_ids = (
+            indices
+            + (torch.arange(len(segments)).repeat_interleave(lengths) * E).cuda()
+        )
+        with torch.no_grad():
+            output = emb(indices, offsets.cuda())
+        self.assertEqual(len(emb.ssd_scratch_pad_eviction_data), 1)
+        self.assertEqual(len(emb._sp_indices_gpu), 1)
+        token = emb.current_no_backward_iter()
+        return output[is_local], linear_ids[is_local], torch.unique(linear_ids), token
+
+    def test_no_backward_union_lookup_writes_peer_rows(self) -> None:
+        """
+        Rows looked up only to be written (peer ids whose outputs are
+        discarded) are located in L1 or this iteration's scratch pad, and
+        their writes persist: read back by the next lookup and by
+        debug_split_embedding_weights.
+        """
+        T, n_local, n_peer, n_overlap = 2, 24, 24, 6
+        with patch.dict(os.environ):
+            os.environ.pop(_INSERTED_ROWS_POOL_DEPTH_ENV_VAR, None)
+            # One cache set (32 slots): the ~T * (n_local + n_peer -
+            # n_overlap - 4) unique union rows per batch overflow L1, so
+            # peer-only rows land in both L1 and the SP.
+            emb, ref = self._generate_no_backward_ssd_tbe(T, 1, n_local + n_peer)
+        E = ref.size(0) // T
+        D = ref.size(1)
+        empty = torch.empty(0, dtype=torch.long)
+        num_iters = 24
+        skip_iters = {7, 16}
+        local_empty_iters = {5, 13}
+        both_empty_iters = {9, 10}
+        flush_check_iter = 11
+        device = torch.device(torch.accelerator.current_accelerator() or "cuda")
+        # Peer-only rows written in the previous iteration.
+        written_peer_only = torch.empty(0, dtype=torch.long, device=device)
+        peer_l1_hits = 0
+        peer_sp_hits = 0
+        carried_rows = 0
+        for it in range(num_iters):
+            local_ids: list[torch.Tensor] = []
+            peer_ids: list[torch.Tensor] = []
+            for t in range(T):
+                if it in both_empty_iters:
+                    local_ids.append(empty)
+                    peer_ids.append(empty)
+                    continue
+                # Peer-only rows written last iteration are looked up locally
+                # now; duplicates within and across the two halves.
+                prev = written_peer_only[
+                    (written_peer_only >= t * E) & (written_peer_only < (t + 1) * E)
+                ]
+                lo = torch.cat(
+                    [prev[:8].cpu() - t * E, torch.randint(0, E, (n_local - 8,))]
+                )
+                lo[1] = lo[0]
+                fresh = torch.randint(0, E, (n_peer - n_overlap - 4,))
+                peer_ids.append(torch.cat([lo[:n_overlap], fresh, fresh[:4]]))
+                local_ids.append(
+                    empty if it in local_empty_iters or (it == 20 and t == 0) else lo
+                )
+
+            output, local_lin, union, token = self._no_backward_union_lookup(
+                emb, local_ids, peer_ids, E
+            )
+            torch.testing.assert_close(output.view(-1, D).float(), ref[local_lin])
+            carried_rows += int(torch.isin(local_lin, written_peer_only).sum().item())
+
+            l1_locs, sp_locs, hit_mask = emb.locate_current_iter_rows(union, token)
+            self.assertTrue(hit_mask.all().item())
+            sp_indices, sp_count, _ = emb._sp_indices_gpu[0]
+            sp_ids = sp_indices[: int(sp_count.item())]
+            in_l1 = torch.isin(union, emb.lxu_cache_state.view(-1))
+            in_sp = torch.isin(union, sp_ids)
+            self.assertTrue(torch.equal(l1_locs != -1, in_l1))
+            self.assertTrue(torch.equal(sp_locs != -1, in_sp & ~in_l1))
+            peer_only = ~torch.isin(union, local_lin)
+            peer_l1_hits += int((peer_only & in_l1).sum().item())
+            peer_sp_hits += int((peer_only & (sp_locs != -1)).sum().item())
+
+            rows = emb.read_current_iter_rows(l1_locs, sp_locs)
+            torch.testing.assert_close(rows[:, :D].float(), ref[union])
+            if it in skip_iters:
+                written_peer_only = written_peer_only[:0]
+                continue
+            new_rows = rows[:, :D] + 0.01 * torch.randn_like(rows[:, :D])
+            emb.write_current_iter_rows(l1_locs, sp_locs, new_rows)
+            ref[union] = new_rows.float()
+            emb.finish_no_backward_iter()
+            self.assertEqual(len(emb.ssd_scratch_pad_eviction_data), 0)
+            self.assertEqual(len(emb._sp_indices_gpu), 0)
+            written_peer_only = union[peer_only]
+
+            if it == flush_check_iter:
+                emb.flush()
+                weights = emb.debug_split_embedding_weights()
+                for t in range(T):
+                    torch.testing.assert_close(
+                        weights[t].float().cuda(), ref[t * E : (t + 1) * E]
+                    )
+
+        # peer_l1_hits may include rows already resident in L1 before the
+        # lookup; peer_sp_hits are inserted by this iteration's lookup.
+        self.assertGreater(peer_l1_hits, 0)
+        self.assertGreater(peer_sp_hits, 0)
+        self.assertGreater(carried_rows, 0)
+        self.assertEqual(emb._no_backward_drain_count, len(skip_iters))
+        emb.flush()
+        weights = emb.debug_split_embedding_weights()
+        for t in range(T):
+            torch.testing.assert_close(
+                weights[t].float().cuda(), ref[t * E : (t + 1) * E]
+            )
+
+    def test_no_backward_union_lookup_replicas_match(self) -> None:
+        """
+        Two replicas with constant init look up the same union in swapped
+        local/peer order and write the same function of the rows read: the
+        rows read, and the final tables, are bitwise identical.
+        """
+        T, D, E, n, n_overlap = 2, 32, 1000, 24, 8
+        init_value = 0.05
+        empty = torch.empty(0, dtype=torch.long)
+        device = torch.device(torch.accelerator.current_accelerator() or "cuda")
+        for bulk_init_chunk_size in (0, 1 << 20):
+            with self.subTest(bulk_init_chunk_size=bulk_init_chunk_size), patch.dict(
+                os.environ
+            ):
+                os.environ.pop(_INSERTED_ROWS_POOL_DEPTH_ENV_VAR, None)
+                replicas = [
+                    SSDTableBatchedEmbeddingBags(
+                        embedding_specs=[(E, D)] * T,
+                        feature_table_map=list(range(T)),
+                        ssd_storage_directory=tempfile.mkdtemp(),
+                        cache_sets=1,
+                        ssd_uniform_init_lower=init_value,
+                        ssd_uniform_init_upper=init_value,
+                        pooling_mode=PoolingMode.NONE,
+                        stochastic_rounding=False,
+                        bounds_check_mode=BoundsCheckMode.WARNING,
+                        l2_cache_size=8,
+                        bulk_init_chunk_size=bulk_init_chunk_size,
+                    ).cuda()
+                    for _ in range(2)
+                ]
+                for emb in replicas:
+                    self.assertTrue(emb.training)
+                    self.assertIsNone(emb._inserted_rows_pool_depth)
+                    emb._no_backward_lookup = True
+                ref = torch.full((T * E, D), init_value, device=device)
+                for it in range(8):
+                    ids_a: list[torch.Tensor] = []
+                    ids_b: list[torch.Tensor] = []
+                    for _ in range(T):
+                        a = torch.randint(0, E, (n,))
+                        b = torch.cat([a[:n_overlap], torch.randint(0, E, (n,))])
+                        ids_a.append(empty if it in (2, 5) else a)
+                        ids_b.append(empty if it == 5 else b)
+                    reads: list[torch.Tensor] = []
+                    unions: list[torch.Tensor] = []
+                    writes: list[torch.Tensor] = []
+                    for emb, (lo, pe) in zip(
+                        replicas, [(ids_a, ids_b), (ids_b, ids_a)]
+                    ):
+                        output, local_lin, union, token = (
+                            self._no_backward_union_lookup(emb, lo, pe, E)
+                        )
+                        torch.testing.assert_close(
+                            output.view(-1, D).float(), ref[local_lin]
+                        )
+                        l1_locs, sp_locs, hit_mask = emb.locate_current_iter_rows(
+                            union, token
+                        )
+                        self.assertTrue(hit_mask.all().item())
+                        rows = emb.read_current_iter_rows(l1_locs, sp_locs)[:, :D]
+                        new_rows = 0.5 * rows + 1e-4 * union.unsqueeze(1).float()
+                        emb.write_current_iter_rows(l1_locs, sp_locs, new_rows)
+                        emb.finish_no_backward_iter()
+                        reads.append(rows)
+                        unions.append(union)
+                        writes.append(new_rows)
+                    self.assertTrue(torch.equal(unions[0], unions[1]))
+                    self.assertTrue(torch.equal(reads[0], reads[1]))
+                    self.assertTrue(torch.equal(writes[0], writes[1]))
+                    torch.testing.assert_close(reads[0].float(), ref[unions[0]])
+                    ref[unions[0]] = writes[0].float()
+                weights: list[list[torch.Tensor]] = []
+                for emb in replicas:
+                    emb.flush()
+                    weights.append(emb.debug_split_embedding_weights())
+                for t in range(T):
+                    self.assertTrue(torch.equal(weights[0][t], weights[1][t]))
+                    torch.testing.assert_close(
+                        weights[0][t].float().cuda(), ref[t * E : (t + 1) * E]
+                    )
+
 
 @unittest.skipIf(*running_in_oss)
 @unittest.skipIf(*gpu_unavailable)

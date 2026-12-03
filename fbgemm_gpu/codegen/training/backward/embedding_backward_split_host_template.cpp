@@ -1213,7 +1213,6 @@ Tensor {{ bwd_mdesc }}_embedding_codegen_lookup_{{ optimizer }}_function(
       false,
       "{{ bwd_mdesc }}_embedding_codegen_lookup_{{ optimizer }}_function is deprecated. Please see https://github.com/pytorch/FBGEMM/discussions/1727 for more detail."
   );
-  return Tensor();
   {%- endif %} {#-/* if has_gpu_support */#}
 }
 {%- endif %} {#-/* if args.split_function_args_v1 is not none */#}

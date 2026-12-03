@@ -65,16 +65,13 @@ batch_index_select_dim0_codegen_forward_small_kernel(
     // On ROCm the launch caps the grid to stay within the HIP 2^32
     // threads-per-launch limit, so we grid-stride to cover the full workload.
     // On CUDA the grid is not capped and the loop body runs once per warp.
+    const auto num_b_t = static_cast<uint32_t>(offsets.size(0) - 1);
 #ifdef USE_ROCM
-    const int64_t num_b_t = static_cast<int64_t>(offsets.size(0)) - 1;
-    for (int64_t b_t =
-             static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+    for (auto b_t = blockIdx.x * blockDim.y + threadIdx.y;
          b_t < num_b_t;
-         b_t += static_cast<int64_t>(blockDim.y) * gridDim.x) {
+         b_t += blockDim.y * gridDim.x) {
 #else
-    const int64_t num_b_t = static_cast<int64_t>(offsets.size(0)) - 1;
-    const int64_t b_t =
-        static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+    const auto b_t = blockIdx.x * blockDim.y + threadIdx.y;
     if (b_t >= num_b_t) {
         return;
     }

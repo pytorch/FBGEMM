@@ -227,6 +227,19 @@ class SSDSplitTBERowwiseAdagradTest(SSDSplitTableBatchedEmbeddingsTestCommon):
                 rtol=tolerance,
             )
 
+    def test_bulk_init_disables_random_init_pool(self) -> None:
+        for bulk_init_chunk_size, expected in ((0, False), (204800, True)):
+            emb, _ = self.generate_ssd_tbes(
+                1,  # T
+                8,  # D
+                4,  # B
+                2,  # log_E
+                2,  # L
+                False,  # weighted
+                bulk_init_chunk_size=bulk_init_chunk_size,
+            )
+            self.assertEqual(emb._ssd_disable_random_init, expected)
+
     @given(
         bulk_init_chunk_size=st.sampled_from([0, 204800]),
         lazy_bulk_init_enabled=st.booleans(),

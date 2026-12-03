@@ -2508,6 +2508,11 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         )
         self.eviction_free_mem_floor_bytes: int = 0
         self.eviction_ttl_sweep_interval_s: float | None = None
+        # Bulk init writes every row up front, so the per-shard random-init row
+        # pools (num_shards x 32K x max_D) would never be read.
+        self._ssd_disable_random_init: bool = (
+            self._embedding_cache_mode or self.bulk_init_chunk_size > 0
+        )
         stats_dump_options = (
             {"stats_dump_period_sec": ssd_rocksdb_stats_dump_period_sec}
             if ssd_rocksdb_stats_dump_period_sec is not None
@@ -2569,7 +2574,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                     else None
                 ),
                 flushing_block_size,
-                self._embedding_cache_mode,  # disable_random_init
+                self._ssd_disable_random_init,  # disable_random_init
                 **stats_dump_options,
             )
             if self.bulk_init_chunk_size > 0:
@@ -3009,6 +3014,30 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         # ring; see _retained_slot_fallback_pad.
         self._inserted_rows_pool_fallback_count: int = 0
         self._inserted_rows_pool_fallback_warned: bool = False
+        # Set by callers whose lookups run without autograd and drain the
+        # scratch-pad FIFO manually instead of through the bwd hook.
+        # Pending-iteration ordering policy: STRICT. At most one no-backward
+        # iteration is pending (looked up, finish_no_backward_iter not yet
+        # called); _prefetch drains it before the next lookup and
+        # locate/read/write_current_iter_rows assert it.
+        # ssd_scratch_pad_eviction_data and _sp_indices_gpu are not limited
+        # to one entry; overlapping pending iterations would
+        # additionally need their L1 rows locked, since a later prefetch can
+        # evict them and reuse the located slots.
+        self._no_backward_lookup: bool = False
+        # GPU (post_bwd_evicted_indices, actions_count, timestep) per entry
+        # of ssd_scratch_pad_eviction_data, kept only when
+        # _no_backward_lookup and popped in lockstep with it by
+        # _evict_from_scratch_pad. The *_cpu copies in the eviction FIFO are
+        # D2H'd asynchronously and cannot be read on the GPU without a host
+        # sync.
+        self._sp_indices_gpu: list[tuple[Tensor, Tensor, int]] = []
+        # SP pad captured by locate_current_iter_rows; read/write check
+        # identity against the FIFO head so stale locations never touch a
+        # pooled pad that has since been rehanded out.
+        self._located_sp_pad: Tensor | None = None
+        # Prefetches that found an un-finished no-backward iteration.
+        self._no_backward_drain_count: int = 0
 
         if self.prefetch_pipeline:
             # Scratch pad value queue
@@ -3838,6 +3867,8 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 actions_count_cpu,
                 do_evict,
             ) = self.ssd_scratch_pad_eviction_data.pop(0)
+            if self._sp_indices_gpu:
+                self._sp_indices_gpu.pop(0)
 
             if not do_evict:
                 return
@@ -4480,11 +4511,16 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         if (
             depth is None
             or not self.training
-            or not torch.is_grad_enabled()
+            or (not torch.is_grad_enabled() and not self._no_backward_lookup)
             or self.backend_type != BackendType.SSD
             or self.kv_zch_params is not None
             or self._embedding_cache_mode
         ):
+            # Pooling needs env opt-in (depth); eval, no_grad (no bwd-hook
+            # drain for the retention FIFOs) unless _no_backward_lookup drains
+            # them via finish_no_backward_iter, and cache mode (sp_evict is
+            # never recorded there, so reuse would be unfenced) fall back to a
+            # fresh pad (pre-pool behavior).
             return self._new_inserted_rows_pad(num_rows), False
         pool = self._inserted_rows_pool
         idx = self._inserted_rows_pool_idx
@@ -4598,6 +4634,21 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         vbe_metadata: invokers.lookup_args.VBEMetadata | None = None,
         forward_stream: torch.cuda.Stream | None = None,
     ) -> None:
+        if (
+            self._no_backward_lookup
+            and self.training
+            and len(self.ssd_scratch_pad_eviction_data) > 0
+        ):
+            # STRICT pending-iteration policy (see _no_backward_lookup): the
+            # previous iteration was never finished (e.g. its update was
+            # skipped). Evicting its untouched SP rewrites the values it
+            # fetched, so draining here is safe and keeps the FIFO at one
+            # entry.
+            if forward_stream is not None:
+                torch.cuda.current_stream().wait_stream(forward_stream)
+            self.finish_no_backward_iter()
+            self._no_backward_drain_count += 1
+
         # Wait for any ongoing direct_write_embedding operations to complete
         # Moving this from forward() to _prefetch() is more logical as direct_write
         # operations affect the same cache structures that prefetch interacts with
@@ -5137,6 +5188,12 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                         linear_cache_indices.numel() > 0,
                     )
                 )
+                if self._no_backward_lookup:
+                    if forward_stream is not None:
+                        post_bwd_evicted_indices.record_stream(forward_stream)
+                    self._sp_indices_gpu.append(
+                        (post_bwd_evicted_indices, actions_count_gpu, self.timestep)
+                    )
 
             # Store data for forward
             self.ssd_prefetch_data.append(prefetch_data)
@@ -5207,6 +5264,21 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         vbe_output_offsets: Tensor | None = None,
         # pyre-fixme[7]: Expected `Tensor` but got implicit return value of `None`.
     ) -> Tensor:
+        if self._no_backward_lookup and self.training and torch.is_grad_enabled():
+            # Train pipelines may run the lookup outside the caller's no_grad.
+            # Without a graph the bwd-hook eviction is never scheduled, so the
+            # scratch pad stays owned by finish_no_backward_iter.
+            with torch.no_grad():
+                return self.forward(
+                    indices,
+                    offsets,
+                    weights,
+                    per_sample_weights,
+                    feature_requires_grad,
+                    batch_size_per_feature_per_rank,
+                    vbe_output,
+                    vbe_output_offsets,
+                )
         # Training changes the rows, so the next split scans the backend again.
         self.drop_last_split_ids()
         if self._direct_backend_gather:
@@ -8545,6 +8617,224 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                     )
 
             return split_results_by_opt_states(updated_weights, cache_location_mask)
+
+    def _check_no_backward_iter(self, op: str) -> None:
+        assert (
+            self._no_backward_lookup
+        ), f"{op} requires _no_backward_lookup=True on the SSD TBE"
+        assert self.training, f"{op} requires the SSD TBE in training mode"
+        assert (
+            not self.prefetch_pipeline
+        ), f"{op} does not support prefetch_pipeline=True"
+        assert (
+            len(self.ssd_scratch_pad_eviction_data) == 1
+            and len(self._sp_indices_gpu) == 1
+        ), (
+            f"{op} expects exactly one un-finished iteration (forward done, "
+            "finish_no_backward_iter not yet called); got "
+            f"{len(self.ssd_scratch_pad_eviction_data)} scratch pads and "
+            f"{len(self._sp_indices_gpu)} SP index entries (a mismatch means "
+            "_no_backward_lookup was toggled while a scratch pad was pending)"
+        )
+
+    def current_no_backward_iter(self) -> int:
+        """
+        Token (prefetch timestep) of the current un-finished no-backward
+        iteration. Capture it right after the lookup and pass it to
+        locate_current_iter_rows to make sure the locations belong to that
+        lookup and not to a later prefetch.
+        """
+        self._check_no_backward_iter("current_no_backward_iter")
+        return self._sp_indices_gpu[0][2]
+
+    def _located_sp_pad_or_raise(self, op: str) -> Tensor:
+        self._check_no_backward_iter(op)
+        sp_pad = self._located_sp_pad
+        assert (
+            sp_pad is not None
+        ), f"{op} requires locate_current_iter_rows in the same iteration"
+        assert sp_pad is self.ssd_scratch_pad_eviction_data[0][0], (
+            f"{op}: the scratch pad changed since locate_current_iter_rows; "
+            "locations from a previous iteration cannot be reused"
+        )
+        return sp_pad
+
+    def locate_current_iter_rows(
+        self, row_ids: Tensor, iter_token: int | None = None
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """
+        Locate rows looked up in the current (not yet finished)
+        no-backward iteration. The forward places every row of its input in
+        L1 or the current scratch pad, so row_ids may be any subset of this
+        iteration's forward input regardless of which outputs the caller
+        uses (e.g. rows looked up only to be written). Rows outside the
+        input hit only if resident in L1. GPU-only, no host sync.
+
+        Args:
+            row_ids (Tensor): Unique linearized row ids (including
+                hash_size_cumsum offsets), int64, on the TBE device.
+            iter_token (Optional[int]): If given, the value returned by
+                current_no_backward_iter after the lookup; asserts the
+                current scratch pad still belongs to that lookup.
+
+        Returns:
+            (l1_locs, sp_locs, hit_mask): L1 slot (int32) and scratch pad
+            row (int64) of each row, -1 where absent; hit_mask is True
+            where the row is found in either.
+        """
+        self._check_no_backward_iter("locate_current_iter_rows")
+        assert (
+            row_ids.dim() == 1
+            and row_ids.dtype == torch.int64
+            and row_ids.device == self.lxu_cache_state.device
+        ), (
+            "locate_current_iter_rows expects 1D int64 row_ids on "
+            f"{self.lxu_cache_state.device}, got {row_ids.dim()}D "
+            f"{row_ids.dtype} on {row_ids.device}"
+        )
+        sp_indices, sp_count, timestep = self._sp_indices_gpu[0]
+        assert iter_token is None or iter_token == timestep, (
+            f"locate_current_iter_rows: iteration {iter_token} was already "
+            f"finished or drained; the current iteration is {timestep}"
+        )
+        # The indices were allocated on the prefetch stream; keep them alive
+        # until this stream's kernels finish even after finish pops them.
+        current_stream = torch.cuda.current_stream()
+        sp_indices.record_stream(current_stream)
+        sp_count.record_stream(current_stream)
+        with torch.no_grad():
+            l1_locs = torch.ops.fbgemm.lxu_cache_lookup(
+                row_ids,
+                self.lxu_cache_state,
+                self.total_hash_size,
+            )
+            if sp_indices.numel() == 0:
+                sp_locs = torch.full_like(row_ids, -1)
+                sp_hit = torch.zeros_like(row_ids, dtype=torch.bool)
+            else:
+                # Only positions < actions_count are conflict-miss candidates;
+                # later positions hold -1 (hits), total_hash_size (invalid
+                # ids) or uninitialized memory.
+                positions = torch.arange(sp_indices.numel(), device=sp_indices.device)
+                sp_indices = sp_indices.masked_fill(positions >= sp_count, -1)
+                query = row_ids.masked_fill(l1_locs != -1, -2)
+                sorted_sp_indices, sp_order = torch.sort(sp_indices)
+                pos = torch.searchsorted(sorted_sp_indices, query).clamp_(
+                    max=sorted_sp_indices.numel() - 1
+                )
+                # searchsorted is not an exact match; masked (-1) and invalid
+                # (total_hash_size) entries must never match an invalid query.
+                sp_hit = (
+                    (sorted_sp_indices[pos] == query)
+                    & (query >= 0)
+                    & (query < self.total_hash_size)
+                )
+                sp_locs = torch.where(sp_hit, sp_order[pos], -1)
+            hit_mask = (l1_locs != -1) | sp_hit
+        self._located_sp_pad = self.ssd_scratch_pad_eviction_data[0][0]
+        return l1_locs, sp_locs, hit_mask
+
+    def read_current_iter_rows(self, l1_locs: Tensor, sp_locs: Tensor) -> Tensor:
+        """
+        Read rows located by locate_current_iter_rows on the current
+        stream. Returns [n, cache_row_dim]; rows not found are zeros.
+        """
+        sp_pad = self._located_sp_pad_or_raise("read_current_iter_rows")
+        n = l1_locs.numel()
+        assert (
+            sp_locs.numel() == n
+        ), f"l1_locs ({n}) and sp_locs ({sp_locs.numel()}) size mismatch"
+        with torch.no_grad():
+            rows = torch.zeros(
+                n,
+                self.cache_row_dim,
+                dtype=self.lxu_cache_weights.dtype,
+                device=self.lxu_cache_weights.device,
+            )
+            count = torch.full(
+                (1,), n, dtype=torch.int32, device=self.lxu_cache_weights.device
+            )
+            torch.ops.fbgemm.masked_index_select(
+                rows, l1_locs.contiguous(), self.lxu_cache_weights, count
+            )
+            torch.ops.fbgemm.masked_index_select(
+                rows, sp_locs.contiguous(), sp_pad, count
+            )
+        return rows
+
+    def write_current_iter_rows(
+        self, l1_locs: Tensor, sp_locs: Tensor, weights: Tensor
+    ) -> None:
+        """
+        Write rows located by locate_current_iter_rows on the current
+        stream: L1 hits into lxu_cache_weights, scratch pad hits into the
+        current scratch pad (evicted to the backend by
+        finish_no_backward_iter). Rows not found are left untouched.
+
+        Args:
+            weights (Tensor): [n, D] with D <= cache_row_dim; columns
+                beyond D keep their current values. Locations must be
+                unique (as row_ids passed to locate); with duplicates the
+                winning row is unspecified.
+        """
+        sp_pad = self._located_sp_pad_or_raise("write_current_iter_rows")
+        n = l1_locs.numel()
+        assert (
+            sp_locs.numel() == n
+            and weights.dim() == 2
+            and weights.size(0) == n
+            and weights.size(1) <= self.cache_row_dim
+        ), (
+            f"write_current_iter_rows expects weights [{n}, <= "
+            f"{self.cache_row_dim}] and {n} sp_locs, got weights "
+            f"{list(weights.shape)} and {sp_locs.numel()} sp_locs"
+        )
+        with torch.no_grad():
+            weights = weights.to(self.lxu_cache_weights.dtype)
+            if weights.size(1) < self.cache_row_dim:
+                # Keep the row tail (padding / offloaded optimizer states).
+                rows = self.read_current_iter_rows(l1_locs, sp_locs)
+                rows[:, : weights.size(1)] = weights
+                weights = rows
+            weights = weights.contiguous()
+            count = torch.full(
+                (1,), n, dtype=torch.int32, device=self.lxu_cache_weights.device
+            )
+            torch.ops.fbgemm.masked_index_put(
+                self.lxu_cache_weights, l1_locs.contiguous(), weights, count
+            )
+            torch.ops.fbgemm.masked_index_put(
+                sp_pad, sp_locs.contiguous(), weights, count
+            )
+
+    def finish_no_backward_iter(self) -> None:
+        """
+        Finish a no-backward iteration in place of the TBE backward hook:
+        pop the current scratch pad and evict it on ssd_eviction_stream,
+        ordered after all work already enqueued on the current stream
+        (including write_current_iter_rows). Hooks registered through
+        register_backward_hook_before_eviction are not supported.
+        """
+        assert (
+            self._no_backward_lookup
+        ), "finish_no_backward_iter requires _no_backward_lookup=True"
+        hooks = self.placeholder_autograd_tensor._backward_hooks
+        assert hooks is None or len(hooks) <= 1, (
+            "finish_no_backward_iter only runs the scratch pad eviction hook; "
+            "register_backward_hook_before_eviction is not supported with "
+            "_no_backward_lookup=True"
+        )
+        assert len(self._sp_indices_gpu) == len(self.ssd_scratch_pad_eviction_data), (
+            "finish_no_backward_iter: SP index entries "
+            f"({len(self._sp_indices_gpu)}) out of sync with scratch pads "
+            f"({len(self.ssd_scratch_pad_eviction_data)}); was "
+            "_no_backward_lookup toggled while a scratch pad was pending?"
+        )
+        assert self._enrichment_enabled or (
+            len(self.ssd_scratch_pad_eviction_data) > 0
+        ), "finish_no_backward_iter called with no un-finished iteration"
+        self._located_sp_pad = None
+        self._evict_from_scratch_pad(self.placeholder_autograd_tensor.detach())
 
     def register_backward_hook_before_eviction(
         self, backward_hook: Callable[[torch.Tensor], None]

@@ -70,7 +70,8 @@ namespace fbgemm_gpu::config {
   X(TBE_GWD_PREV_ITER_INT64)                \
   X(TBE_NOBAG_ROW_PARALLELISM)              \
   X(BOUNDS_CHECK_THREAD_PER_BAG)            \
-  X(TBE_ROCM_INFERENCE_NOBAG_LONG_L)
+  X(TBE_ROCM_INFERENCE_NOBAG_LONG_L)        \
+  X(TBE_ROCM_INFERENCE_NOBAG_LONG_L_INT8)
 // X(EXAMPLE_FEATURE_FLAG)
 
 /// @ingroup fbgemm-gpu-config

@@ -665,15 +665,13 @@ const int32_t threadIdxX = static_cast<int32_t>(threadIdx.x);
 
     // Determine the linearized warp ID, and exit early if needed
     {%- if is_index_select %}
-    int64_t b_t =
-        static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+    const auto b_t = blockIdx.x * blockDim.y + threadIdx.y;
     {%- else %}
     const auto total_B = offsets.size(0) - 1;
     // Since we place a limit on the grid size, we need to perform grid-striding
-    for (int64_t b_t =
-             static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
-         b_t < total_B;
-         b_t += static_cast<int64_t>(blockDim.y) * gridDim.x) {
+    for (auto b_t = blockIdx.x * blockDim.y + threadIdx.y;
+         b_t < static_cast<uint32_t>(total_B);
+         b_t += blockDim.y * gridDim.x) {
     {%- endif %}
 
     // Determine the Table and Training Example IDs
@@ -684,7 +682,7 @@ const int32_t threadIdxX = static_cast<int32_t>(threadIdx.x);
     reinterpret_cast<uint32_t*>(&t)[0] = info >> info_B_num_bits;
     reinterpret_cast<uint32_t*>(&b)[0] = info & info_B_mask;
     {%- else %}
-    fd_B.DivMod(b_t, &t, &b);
+    fd_B.DivMod(static_cast<int32_t>(b_t), &t, &b);
     {%- endif %}
 
     {%- if is_index_select %}
