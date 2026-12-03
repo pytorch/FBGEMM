@@ -456,13 +456,25 @@ class NBitSplitEmbeddingsTest(unittest.TestCase):
         offsets = torch.tensor([0, 2, 7, 11, 15, 20, 24], dtype=torch.int32)
         return indices, offsets
 
-    def test_host_only_tbe_has_no_lxu_cache_weights(self) -> None:
+    def test_host_only_tbe_has_no_cache_or_uvm_weights(self) -> None:
         cc = self._host_only_tbe(torch.device("cpu"))
         cc.fill_random_weights()
         self.assertIsNone(cc.lxu_cache_weights)
+        self.assertIsNone(cc.weights_uvm)
         self.assertNotIn("lxu_cache_weights", cc.state_dict())
         indices, offsets = self._host_only_requests()
         self.assertEqual(cc(indices, offsets).size(), (3, 16 + 32))
+
+    def test_device_tbe_keeps_empty_uvm_weights(self) -> None:
+        """A non-CPU TBE without UVM tables keeps an empty `weights_uvm`."""
+        cc = IntNBitTableBatchedEmbeddingBagsCodegen(
+            [("", 100, 16, SparseType.INT8, EmbeddingLocation.DEVICE)],
+            device=torch.device("meta"),
+        )
+        self.assertFalse(cc.use_cpu)
+        weights_uvm = cc.weights_uvm
+        assert weights_uvm is not None
+        self.assertEqual(weights_uvm.numel(), 0)
 
     def test_host_only_tbe_prefetch_and_reset_cache_states_are_no_ops(self) -> None:
         cc = self._host_only_tbe(torch.device("cpu"))
@@ -588,10 +600,49 @@ class NBitSplitEmbeddingsTest(unittest.TestCase):
         cc.move_to_device_with_cache(torch.device("cpu"), cache_load_factor=0.0)
         self.assertTrue(cc.use_cpu)
         self.assertIsNone(cc.lxu_cache_weights)
+        self.assertIsNone(cc.weights_uvm)
         self.assertNotIn("lxu_cache_weights", cc.state_dict())
         cc.fill_random_weights()
         indices, offsets = self._host_only_requests()
         self.assertEqual(cc(indices, offsets).size(), (3, 16 + 32))
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_managed_tbe_moved_from_gpu_to_cpu_keeps_its_weights(self) -> None:
+        """A GPU TBE moved to CPU drops `weights_uvm` and keeps its weights."""
+        cc = IntNBitTableBatchedEmbeddingBagsCodegen(
+            [
+                ("", 100, 16, SparseType.INT8, EmbeddingLocation.MANAGED),
+                ("", 50, 32, SparseType.FP16, EmbeddingLocation.DEVICE),
+            ],
+            device=torch.cuda.current_device(),
+        )
+        cc.fill_random_weights()
+        expected = [weight.cpu() for weight, _ in cc.split_embedding_weights()]
+        cc.move_to_device_with_cache(torch.device("cpu"), cache_load_factor=0.0)
+        self.assertTrue(cc.use_cpu)
+        self.assertIsNone(cc.weights_uvm)
+        for (weight, _), expected_weight in zip(cc.split_embedding_weights(), expected):
+            torch.testing.assert_close(weight, expected_weight)
+        indices, offsets = self._host_only_requests()
+        self.assertEqual(cc(indices, offsets).size(), (3, 16 + 32))
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_host_only_tbe_moved_to_gpu_managed_gets_uvm_weights(self) -> None:
+        """A CPU TBE moved to GPU as MANAGED gets `weights_uvm` back."""
+        cc = self._host_only_tbe(torch.device("cpu"))
+        cc.fill_random_weights()
+        expected = [weight.clone() for weight, _ in cc.split_embedding_weights()]
+        device = torch.device(torch.cuda.current_device())
+        cc.move_to_device_with_cache(device, cache_load_factor=0.0)
+        self.assertFalse(cc.use_cpu)
+        weights_uvm = cc.weights_uvm
+        assert weights_uvm is not None
+        self.assertGreater(weights_uvm.numel(), 0)
+        for (weight, _), expected_weight in zip(cc.split_embedding_weights(), expected):
+            torch.testing.assert_close(weight.cpu(), expected_weight)
+        indices, offsets = self._host_only_requests()
+        output = cc(indices.to(device), offsets.to(device))
+        self.assertEqual(output.size(), (3, 16 + 32))
 
 
 if __name__ == "__main__":
