@@ -317,7 +317,7 @@ class KVZCHGPUBucketWiseEmbeddingInference(KVEmbeddingInference):
 
         return torch.ops.fbgemm.int_nbit_split_embedding_codegen_lookup_function(
             dev_weights=weights,
-            uvm_weights=self.weights_uvm,
+            uvm_weights=self._uvm_weights_or_placeholder(),
             weights_placements=self.weights_placements,
             weights_offsets=weights_offsets,
             weights_tys=weights_tys,
