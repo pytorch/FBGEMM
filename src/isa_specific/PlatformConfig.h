@@ -20,6 +20,27 @@
 #define FBGEMM_SIMD_DISABLED sve128
 #endif
 
+#if defined(FBGEMM_DISABLE_EVE) ||                                 \
+    (defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 13) || \
+    (defined(__clang__) && !defined(__apple_build_version__) &&    \
+     __clang_major__ < 16)
+#define FBGEMM_EVE_ENABLED 0
+#else
+#define FBGEMM_EVE_ENABLED 1
+#endif
+
+#undef EVE_USE_BMI_ON_AVX2
+#ifdef FBGEMM_USE_BMI_ON_AVX2
+#define EVE_USE_BMI_ON_AVX2
+#endif
+
+#ifndef FBGEMM_PREFERRED_VECTOR_WIDTH
+#define EVE_AVX512_DEFAULT_64_BYTES
+#elif FBGEMM_PREFERRED_VECTOR_WIDTH != 256
+#error \
+    "Update eve's register width (EVE_AVX512_DEFAULT_64_BYTES) for this FBGEMM_PREFERRED_VECTOR_WIDTH"
+#endif
+
 #ifndef FBGEMM_SIMD_DISABLED
 #include "./PlatformConfigValidation.h"
 #endif

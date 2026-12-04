@@ -17,9 +17,13 @@
 
 namespace fbgemm {
 
-#if defined(FBGEMM_PLATFORM_KERNELS_AVX512_256) && \
+#if defined(FBGEMM_PLATFORM_KERNELS_AVX2_BMI) && \
     !defined(FBGEMM_PLATFORM_KERNELS_AVX2)
-#error "avx512_256 derives from avx2, which isn't built"
+#error "avx2_bmi derives from avx2, which isn't built"
+#endif
+#if defined(FBGEMM_PLATFORM_KERNELS_AVX512_256) && \
+    !defined(FBGEMM_PLATFORM_KERNELS_AVX2_BMI)
+#error "avx512_256 derives from avx2_bmi, which isn't built"
 #endif
 #if defined(FBGEMM_PLATFORM_KERNELS_AVX512_256_BF16) && \
     !defined(FBGEMM_PLATFORM_KERNELS_AVX512_256)
@@ -56,6 +60,11 @@ std::vector<const PlatformSpecificKernels*> supportedPlatformKernels() {
 #ifdef FBGEMM_PLATFORM_KERNELS_AVX2
   if (allow_avx2 && fbgemmHasAvx2Support()) {
     res.push_back(&avx2::kernels());
+  }
+#endif
+#ifdef FBGEMM_PLATFORM_KERNELS_AVX2_BMI
+  if (allow_avx2 && fbgemmHasAvx2Support() && fbgemmHasFastBmi2()) {
+    res.push_back(&avx2_bmi::kernels());
   }
 #endif
 #ifdef FBGEMM_PLATFORM_KERNELS_AVX512_256
@@ -142,6 +151,12 @@ struct SelectingKernels final : PlatformSpecificKernels {
       const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const override {
     initializePlatformDispatch();
     return platformKernels().SegmentedCopyByMask(args);
+  }
+
+  size_t RemoveZeroesTestKernel(int32_t* data, size_t size)
+      const noexcept override {
+    initializePlatformDispatch();
+    return platformKernels().RemoveZeroesTestKernel(data, size);
   }
 };
 

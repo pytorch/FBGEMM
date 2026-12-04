@@ -58,7 +58,9 @@ fbgemm_add_platform_kernels_libraries(fbgemm_platform_kernels_targets
   PREPROCESSOR_MACROS_VAR
     fbgemm_platform_kernels_preprocessor_macros
   INCLUDE_DIRS
-    ${fbgemm_sources_include_directories})
+    ${fbgemm_sources_include_directories}
+  DEPS
+    eve)
 
 
 ################################################################################

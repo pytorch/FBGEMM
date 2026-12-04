@@ -78,6 +78,9 @@
 #elif defined(FBGEMM_SIMD_AVX512_256_BF16)
 #define FBGEMM_SIMD_NAMESPACE avx512_256_bf16
 #define FBGEMM_ABI_NAMESPACE abi_avx512_256_bf16
+#elif defined(FBGEMM_SIMD_AVX2_BMI)
+#define FBGEMM_SIMD_NAMESPACE avx2_bmi
+#define FBGEMM_ABI_NAMESPACE abi_avx2_bmi
 #elif defined(FBGEMM_SIMD_AVX2)
 #define FBGEMM_SIMD_NAMESPACE avx2
 #define FBGEMM_ABI_NAMESPACE abi_avx2

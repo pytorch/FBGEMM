@@ -279,13 +279,14 @@ def get_fbgemm_platform_kernels_srcs():
         "src/isa_specific/FbgemmCountTrueKernelsAutovectorized.cc",
         "src/isa_specific/FbgemmFloat16ConvertKernelsAutovectorized.cc",
         "src/isa_specific/FbgemmFloat16ConvertKernelsIntrinsics.cc",
+        "src/isa_specific/FbgemmRemoveZeroesTestKernel.cc",
         "src/isa_specific/FbgemmSegmentedCopyByMaskKernelsScalar.cc",
         "src/isa_specific/PlatformSpecificKernelsIsa.cc",
     ]
 
 _PLATFORM_KERNELS_ISAS = {
     "aarch64": ["neon", "sve128"],
-    "x86_64": ["avx2", "avx512_256", "avx512_256_bf16", "avx512", "avx512_bf16"],
+    "x86_64": ["avx2", "avx2_bmi", "avx512_256", "avx512_256_bf16", "avx512", "avx512_bf16"],
 }
 
 def _check_fbgemm_platform_kernels_isas(isas):
@@ -301,8 +302,10 @@ def get_fbgemm_platform_kernels_isas(arch, disabled = []):
     isas = ["ref"] + _PLATFORM_KERNELS_ISAS.get(arch, [])
     avx512_derived = ["avx512_bf16"]
     avx512_256_derived = ["avx512_256_bf16", "avx512"] + avx512_derived
+    avx2_bmi_derived = ["avx512_256"] + avx512_256_derived
     derived = {
-        "avx2": ["avx512_256"] + avx512_256_derived,
+        "avx2": ["avx2_bmi"] + avx2_bmi_derived,
+        "avx2_bmi": avx2_bmi_derived,
         "avx512": avx512_derived,
         "avx512_256": avx512_256_derived,
         "neon": ["sve128"],
@@ -319,6 +322,8 @@ def get_fbgemm_avx2_flags():
         "-mavx2",
         "-mfma",
         "-mf16c",
+        "-mbmi",
+        "-mbmi2",
     ]
 
 def get_fbgemm_avx512_flags():
@@ -328,8 +333,11 @@ def get_fbgemm_avx512_flags():
         "-mfma",
         "-mavx512f",
         "-mavx512bw",
+        "-mavx512cd",
         "-mavx512dq",
         "-mavx512vl",
+        "-mbmi",
+        "-mbmi2",
     ]
 
 def get_fbgemm_avx512_bf16_flags():
@@ -342,6 +350,7 @@ def get_fbgemm_platform_kernels_flags(isa, compiler, disable_march_overrides = F
     if compiler in ["msvc", "clang-cl"]:
         flags = {
             "avx2": ["/arch:AVX2"],
+            "avx2_bmi": ["/arch:AVX2", "/DFBGEMM_USE_BMI_ON_AVX2"],
             "avx512": ["/arch:AVX512"],
             "avx512_256": ["/arch:AVX512", "/DFBGEMM_PREFERRED_VECTOR_WIDTH=256"],
             "avx512_256_bf16": ["/arch:AVX512", "/DFBGEMM_PREFERRED_VECTOR_WIDTH=256"],
@@ -352,6 +361,7 @@ def get_fbgemm_platform_kernels_flags(isa, compiler, disable_march_overrides = F
         # Set disable_march_overrides = True to control -march yourself.
         flags = {
             "avx2": get_fbgemm_avx2_flags(),
+            "avx2_bmi": get_fbgemm_avx2_flags() + ["-DFBGEMM_USE_BMI_ON_AVX2"],
             "avx512": get_fbgemm_avx512_flags(),
             "avx512_256": get_fbgemm_avx512_flags() + ["-mprefer-vector-width=256", "-DFBGEMM_PREFERRED_VECTOR_WIDTH=256"],
             "avx512_256_bf16": get_fbgemm_avx512_bf16_flags() + ["-mprefer-vector-width=256", "-DFBGEMM_PREFERRED_VECTOR_WIDTH=256"],
