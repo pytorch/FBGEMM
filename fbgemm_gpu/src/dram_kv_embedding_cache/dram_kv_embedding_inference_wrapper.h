@@ -11,6 +11,7 @@
 #include <gflags/gflags_declare.h>
 #include <torch/custom_class.h>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -51,6 +52,10 @@ void set_kv_hbm_cache_recover_interval_ms_for_testing(int64_t interval_ms);
 // Defaults to true; false bypasses the HBM caches while a served snapshot
 // publishes.
 void set_kv_hbm_cache_serve_during_publish(bool enabled);
+
+// Tests only: runs in each post-snapshot sweep of an HBM cache after the sweep
+// copied the cache tags and released the cache lock; empty clears it.
+void set_kv_hbm_cache_sweep_hook_for_testing(std::function<void()> hook);
 
 // Tests only: CUDA lookups compute the device counts (zero rows, backend keys)
 // on one call in this many per thread and report them scaled by it (16 by
