@@ -231,6 +231,7 @@ def get_fbgemm_generic_srcs(with_base = False):
 
 def get_fbgemm_public_headers():
     return [
+        "include/fbgemm/Abi.h",
         "include/fbgemm/Assert.h",
         "include/fbgemm/ConvUtils.h",
         "include/fbgemm/Fbgemm.h",
