@@ -137,6 +137,12 @@ struct SelectingKernels final : PlatformSpecificKernels {
     initializePlatformDispatch();
     return platformKernels().CountTrue(mask, size);
   }
+
+  SegmentedCopyByMaskOutputSizes SegmentedCopyByMask(
+      const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const override {
+    initializePlatformDispatch();
+    return platformKernels().SegmentedCopyByMask(args);
+  }
 };
 
 constinit SelectingKernels defaultKernels;

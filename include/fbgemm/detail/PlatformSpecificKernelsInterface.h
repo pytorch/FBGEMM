@@ -10,12 +10,19 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
+#include "fbgemm/Abi.h"
 #include "fbgemm/FbgemmBuild.h"
 #include "fbgemm/Types.h"
 
 namespace fbgemm {
+
+struct SegmentedCopyByMaskOutputSizes {
+  size_t elements;
+  size_t segmentLengths;
+};
 
 struct PlatformSpecificKernels {
   PlatformSpecificKernels(const PlatformSpecificKernels&) = delete;
@@ -43,6 +50,22 @@ struct PlatformSpecificKernels {
       size_t size) const noexcept = 0;
 
   virtual size_t CountTrue(const bool* mask, size_t size) const noexcept = 0;
+
+  template <typename T, typename Index>
+  struct SegmentedCopyByMaskArgs {
+    size_t numElements; // same for elements and mask
+    const T* elements;
+    const bool* mask;
+    size_t numSegments;
+    const Index* segmentLengths;
+    // Both callbacks might overallocate by a small amount if it's reasonable
+    // for the algorithm. The algorithm returns the sizes it actually used.
+    const AbiCallbackBase<T*(size_t)>& allocateElements;
+    const AbiCallbackBase<Index*(size_t)>& allocateSegmentLengths;
+  };
+
+  virtual SegmentedCopyByMaskOutputSizes SegmentedCopyByMask(
+      const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const = 0;
 
  protected:
   constexpr PlatformSpecificKernels() = default;

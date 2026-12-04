@@ -215,6 +215,7 @@ cc_library(
         "test/PlatformSpecificKernelsTests/Bfloat16ConvertTestUtils.cc",
         "test/PlatformSpecificKernelsTests/CountTrueTestUtils.cc",
         "test/PlatformSpecificKernelsTests/Float16ConvertTestUtils.cc",
+        "test/PlatformSpecificKernelsTests/SegmentedCopyByMaskTestUtils.cc",
         "test/QuantizationHelpers.cc",
         "test/TestUtils.cc",
     ],
