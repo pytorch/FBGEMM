@@ -104,6 +104,7 @@ function(fbgemm_get_warning_flags)
     # use `[=, this]` or a full capture list. Do not add a suppression.
     -Wdeprecated-this-capture
     -Wdeprecated-copy-with-user-provided-copy
+    -Wdeprecated-copy-with-dtor
     -Wundefined-var-template
     # This flag finds code that only clang accepts. It protects the gcc
     # builds.
@@ -148,6 +149,7 @@ function(fbgemm_get_warning_flags)
     -Wunreachable-code-fallthrough
     -Wunreachable-code-loop-increment
     -Wunreachable-code-return
+    -Wunused-lambda-capture
     # This is the singular name. This list keeps it, so that the set of
     # flags stays complete. The plural name in `_cc_common` already applies to
     # both compilers.
