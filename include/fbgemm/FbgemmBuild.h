@@ -113,6 +113,15 @@
 #define ALWAYS_INLINE inline
 #endif
 
+// Use this to indicate that the result refers to a parameter
+#if __has_cpp_attribute(clang::lifetimebound)
+#define FBGEMM_LIFETIMEBOUND [[clang::lifetimebound]]
+#elif __has_cpp_attribute(msvc::lifetimebound)
+#define FBGEMM_LIFETIMEBOUND [[msvc::lifetimebound]]
+#else
+#define FBGEMM_LIFETIMEBOUND
+#endif
+
 // alignas is standard since C++11
 #define ALIGNAS(byte_alignment) alignas(byte_alignment)
 
