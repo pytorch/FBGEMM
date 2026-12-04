@@ -23,13 +23,14 @@ from .common import extend_test_class, open_source
 
 if open_source:
     # pyre-ignore[21]
-    from test_utils import gpu_available, gpu_memory_lt_gb, gpu_unavailable
+    from test_utils import gpu_available, gpu_memory_lt_gb, gpu_unavailable, optests
 else:
     import fbgemm_gpu.sparse_ops  # noqa: F401, E402
     from fbgemm_gpu.test.test_utils import (
         gpu_available,
         gpu_memory_lt_gb,
         gpu_unavailable,
+        optests,
     )
 
 
@@ -358,6 +359,43 @@ class MiscOpsTest(unittest.TestCase):
             all_indices[index_tuple][:L] = sorted(r)
         all_indices_deduped_ref = torch.as_tensor(all_indices[:, :, :L])
         torch.testing.assert_close(all_indices_deduped, all_indices_deduped_ref)
+
+    @optests.dontGenerateOpCheckTests("Exercises FakeTensor error handling directly")
+    def test_bottom_k_per_row_fake_invalid_fixed_k_shapes(self) -> None:
+        with torch._subclasses.fake_tensor.FakeTensorMode(
+            shape_env=ShapeEnv(allow_dynamic_output_shape_ops=True)
+        ):
+            offsets = torch.empty(2, dtype=torch.int64)
+            for shape, error in (
+                ((10,), "rank at least 2"),
+                ((0, 10), "nonempty batches"),
+                ((2, 0), "nonempty rows"),
+            ):
+                with self.subTest(shape=shape), self.assertRaisesRegex(
+                    RuntimeError, error
+                ):
+                    torch.ops.fbgemm.bottom_k_per_row(
+                        torch.empty(shape, dtype=torch.int64), offsets, False
+                    )
+
+    def test_bottom_k_per_row_variable_offsets(self) -> None:
+        values = torch.tensor([[7, 2, 7], [9, 4, 9], [6, 1, 6]], dtype=torch.int64)
+        offsets = torch.tensor([0, 1, 3, 4], dtype=torch.int64)
+        for requires_unique in (False, True):
+            for empty_output in (False, True):
+                case_offsets = torch.zeros_like(offsets) if empty_output else offsets
+                expected = (
+                    torch.empty(0, dtype=torch.int64)
+                    if empty_output
+                    else torch.tensor(
+                        [7, 4, 9, 6] if requires_unique else [7, 9, 4, 6],
+                        dtype=torch.int64,
+                    )
+                )
+                actual = torch.ops.fbgemm.bottom_k_per_row(
+                    values, case_offsets, requires_unique
+                )
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_lengths_range(self) -> None:
         # When 'output_shape' is None, the function will return a tensor with dynamic shape.

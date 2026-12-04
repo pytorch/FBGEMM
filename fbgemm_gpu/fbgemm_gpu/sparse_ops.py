@@ -211,6 +211,57 @@ def jagged_1d_to_truncated_values_meta(
     return values.new_empty([output_size])
 
 
+def jagged_unique_indices_meta(
+    hash_size_cumsum: Tensor,
+    hash_size_offsets: Tensor,
+    offsets: Tensor,
+    indices: Tensor,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    torch._check(hash_size_cumsum.dim() == 1)
+    torch._check(hash_size_offsets.dim() == 1)
+    torch._check(offsets.dim() == 1)
+    torch._check(indices.dim() == 1)
+    torch._check(hash_size_cumsum.dtype == indices.dtype)
+    torch._check(hash_size_cumsum.numel() >= 2)
+    torch._check(offsets.numel() >= 1)
+    torch._check(indices.device.type == "cuda")
+    unique_size = torch.library.get_ctx().new_dynamic_size()
+    return (
+        offsets.new_empty([offsets.numel() - 1]),
+        offsets.new_empty(offsets.shape),
+        indices.new_empty([unique_size]),
+        indices.new_empty(indices.shape, dtype=torch.int64),
+    )
+
+
+def jagged_acc_weights_and_counts_meta(
+    weights: Tensor,
+    reverse_indices: Tensor,
+    num_unique_indices: int,
+) -> Tensor:
+    torch._check(weights.dim() == 1)
+    torch._check(reverse_indices.dim() == 1)
+    torch._check(weights.numel() == reverse_indices.numel())
+    torch._check(weights.device == reverse_indices.device)
+    return weights.new_empty([num_unique_indices, 2], dtype=torch.float32)
+
+
+def jagged_hash_size_cumsum_meta(
+    offsets: Tensor,
+    indices: Tensor,
+    batch_size: int,
+) -> tuple[Tensor, Tensor]:
+    torch._check(batch_size > 0)
+    torch._check(offsets.dim() == 1)
+    torch._check(indices.dim() == 1)
+    num_tables = (offsets.size(0) - 1) // batch_size
+    torch._check(num_tables > 0)
+    return (
+        offsets.new_empty([num_tables + 1]),
+        offsets.new_empty([num_tables + 1]),
+    )
+
+
 def get_source_mask_meta(
     num_sources: Tensor, num_targets: Tensor, output_size: int | None = None
 ) -> Tensor:
@@ -628,6 +679,74 @@ def permute_sequence_embeddings_abstract(
         permute, lengths, embeddings
     )
     return permuted_lengths, permuted_embeddings
+
+
+def bucketize_sparse_features_abstract(
+    lengths: Tensor,
+    indices: Tensor,
+    bucketize_pos: bool,
+    my_size: int,
+    weights: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
+    torch._check(lengths.dtype == indices.dtype)
+    torch._check(indices.dtype in (torch.int32, torch.int64))
+    torch._check(lengths.device == indices.device)
+    if lengths.device.type == "cuda":
+        torch._check(
+            lengths.numel() <= torch.iinfo(torch.int32).max,
+            lambda: "lengths.numel() exceeds the supported range",
+        )
+    if weights is not None:
+        if lengths.device.type == "cpu":
+            torch._check(weights.device == lengths.device)
+        torch._check(
+            weights.dtype == torch.float32,
+            lambda: "bucketize_sparse_features only supports float32 weights",
+        )
+    return (
+        lengths.new_empty([lengths.numel() * my_size]),
+        torch.empty_like(indices),
+        torch.empty_like(weights) if weights is not None else None,
+        torch.empty_like(indices) if bucketize_pos else None,
+    )
+
+
+def permute102_baddbmm_permute102_abstract(
+    bias: Tensor, A: Tensor, B: Tensor
+) -> Tensor:
+    torch._check(A.dim() == 3)
+    torch._check(B.dim() == 3)
+    torch._check(A.size(1) == B.size(0))
+    torch._check(A.size(2) == B.size(1))
+    torch._check(bias.size(0) == B.size(0))
+    torch._check(bias.size(1) == B.size(2))
+    if A.device.type == "cpu":
+        # The CPU implementation permutes a contiguous baddbmm result.
+        return A.new_empty([B.size(0), A.size(0), B.size(2)]).permute(1, 0, 2)
+    return A.new_empty([A.size(0), B.size(0), B.size(2)])
+
+
+def bottom_k_per_row_abstract(
+    input: Tensor, k_offsets: Tensor, requires_unique: bool
+) -> Tensor:
+    torch._check(input.dtype == torch.int64)
+    torch._check(k_offsets.dtype == torch.int64)
+    torch._check(k_offsets.dim() == 1)
+    # The offsets' values determine k or the flattened total output size.
+    output_size = torch.library.get_ctx().new_dynamic_size()
+    if k_offsets.numel() == 2:
+        torch._check(
+            input.dim() >= 2, lambda: "fixed-k input must have rank at least 2"
+        )
+        torch._check(
+            input.size(0) > 0, lambda: "fixed-k input must have nonempty batches"
+        )
+        torch._check(
+            input.size(-1) > 0, lambda: "fixed-k input must have nonempty rows"
+        )
+        rows_per_batch = input.numel() // input.size(-1) // input.size(0)
+        return input.new_empty([input.size(0), rows_per_batch, output_size])
+    return input.new_empty([output_size])
 
 
 def block_bucketize_sparse_features_meta(
@@ -1638,6 +1757,18 @@ def _setup() -> None:
             "fbgemm::jagged_1d_to_truncated_values",
             jagged_1d_to_truncated_values_meta,
         )
+        impl_abstract(
+            "fbgemm::jagged_unique_indices",
+            jagged_unique_indices_meta,
+        )
+        impl_abstract(
+            "fbgemm::jagged_acc_weights_and_counts",
+            jagged_acc_weights_and_counts_meta,
+        )
+        impl_abstract(
+            "fbgemm::jagged_hash_size_cumsum",
+            jagged_hash_size_cumsum_meta,
+        )
         impl_abstract("fbgemm::get_source_mask", get_source_mask_meta)
         impl_abstract("fbgemm::repeat_arange", repeat_arange_meta)
         impl_abstract(
@@ -1685,6 +1816,18 @@ def _setup() -> None:
         impl_abstract(
             "fbgemm::permute_sequence_embeddings",
             permute_sequence_embeddings_abstract,
+        )
+        impl_abstract(
+            "fbgemm::bucketize_sparse_features",
+            bucketize_sparse_features_abstract,
+        )
+        impl_abstract(
+            "fbgemm::permute102_baddbmm_permute102",
+            permute102_baddbmm_permute102_abstract,
+        )
+        impl_abstract(
+            "fbgemm::bottom_k_per_row",
+            bottom_k_per_row_abstract,
         )
         impl_abstract(
             "fbgemm::block_bucketize_sparse_features",

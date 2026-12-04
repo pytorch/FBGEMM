@@ -2560,7 +2560,7 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
         torch.cuda.synchronize()
 
     def _generate_no_backward_ssd_tbe(
-        self, T: int, B: int, L: int
+        self, T: int, B: int, L: int, prefetch_pipeline: bool = False
     ) -> tuple[SSDTableBatchedEmbeddingBags, torch.Tensor]:
         # One cache set (32 slots) for T * B * L unique rows per batch, so
         # most rows conflict-miss into the scratch pad and L1 churns.
@@ -2574,6 +2574,7 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
             cache_set_scale=1.0 / (T * B * L),
             pooling_mode=PoolingMode.NONE,
             stochastic_rounding=False,
+            prefetch_pipeline=prefetch_pipeline,
         )
         self.assertTrue(emb.training)
         emb._no_backward_lookup = True
@@ -2758,6 +2759,221 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
         with self.assertRaisesRegex(AssertionError, "requires _no_backward_lookup"):
             emb.locate_current_iter_rows(row_ids)
         self.assertEqual(len(emb._sp_indices_gpu), 0)
+
+    @staticmethod
+    def _half_overlapping_batches(
+        E: int, T: int, rows_per_table: int, num_batches: int
+    ) -> list[torch.Tensor]:
+        """Batches of unique ids per table, each sharing half its ids with
+        the previous batch."""
+        batches: list[torch.Tensor] = []
+        prev: list[torch.Tensor] | None = None
+        for _ in range(num_batches):
+            per_table = []
+            for t in range(T):
+                ids = torch.randperm(E)[:rows_per_table]
+                if prev is not None:
+                    keep = prev[t][
+                        torch.randperm(rows_per_table)[: rows_per_table // 2]
+                    ]
+                    rest = ids[~torch.isin(ids, keep)][: rows_per_table - keep.numel()]
+                    if rest.numel() < rows_per_table - keep.numel():
+                        rest = torch.randperm(E)
+                        rest = rest[~torch.isin(rest, keep)][
+                            : rows_per_table - keep.numel()
+                        ]
+                    ids = torch.cat([keep, rest])[torch.randperm(rows_per_table)]
+                per_table.append(ids)
+            prev = per_table
+            batches.append(torch.cat(per_table).cuda())
+        return batches
+
+    def _run_no_backward_pipelined_rmw_loop(
+        self,
+        emb: SSDTableBatchedEmbeddingBags,
+        ref: torch.Tensor,
+        T: int,
+        B: int,
+        L: int,
+        num_iters: int,
+        skip_iters: set[int],
+    ) -> int:
+        """
+        No-backward iterations under a prefetch pipeline, in torchrec's
+        order: the next batch is prefetched on its own stream after this
+        batch's lookup and before its read-modify-write. Consecutive batches
+        share half their rows, so that prefetch moves rows out of the
+        pending scratch pad. Every lookup must see all earlier writes.
+        Skipped iterations are drained by the prefetch after the next one.
+        Returns how many rows were written through the next iteration's
+        scratch pad.
+        """
+        E = ref.size(0) // T
+        D = ref.size(1)
+        offsets = torch.arange(0, T * B + 1, dtype=torch.long, device="cuda") * L
+        table_offsets = torch.arange(T, device="cuda").repeat_interleave(B * L) * E
+        batches = self._half_overlapping_batches(E, T, B * L, num_iters)
+        prefetch_stream = torch.cuda.Stream()
+        forward_stream = torch.cuda.current_stream()
+
+        def prefetch(it: int) -> None:
+            with torch.cuda.stream(prefetch_stream):
+                emb.prefetch(batches[it], offsets, forward_stream=forward_stream)
+
+        expected_drains = emb._no_backward_drain_count
+        redirected = 0
+        prefetch(0)
+        for it in range(num_iters):
+            forward_stream.wait_stream(prefetch_stream)
+            linear_ids = batches[it] + table_offsets
+            with torch.no_grad():
+                output = emb(batches[it], offsets)
+            torch.testing.assert_close(output.view(-1, D).float(), ref[linear_ids])
+            token = emb.current_no_backward_iter()
+            if it + 1 < num_iters:
+                prefetch(it + 1)
+                if it - 1 in skip_iters:
+                    expected_drains += 1
+            self.assertEqual(emb._no_backward_drain_count, expected_drains)
+            if it in skip_iters:
+                continue
+            row_ids = torch.unique(linear_ids)
+            l1_locs, sp_locs, hit_mask = emb.locate_current_iter_rows(row_ids, token)
+            if it - 1 in skip_iters and it + 1 >= num_iters:
+                # No later prefetch drained the skipped iteration: this
+                # update's locate did.
+                expected_drains += 1
+            self.assertEqual(emb._no_backward_drain_count, expected_drains)
+            self.assertTrue(hit_mask.all().item())
+            if emb._located_next_pad is not None:
+                redirected += int((sp_locs >= emb._located_split).sum().item())
+            rows = emb.read_current_iter_rows(l1_locs, sp_locs)
+            torch.testing.assert_close(rows[:, :D].float(), ref[row_ids])
+            new_rows = rows[:, :D] + 0.01 * torch.randn_like(rows[:, :D])
+            emb.write_current_iter_rows(l1_locs, sp_locs, new_rows)
+            ref[row_ids] = new_rows.float()
+            emb.finish_no_backward_iter(token)
+
+        while len(emb.ssd_scratch_pad_eviction_data) > 0:
+            emb.finish_no_backward_iter()
+        # Every L1 line a prefetch locked was unlocked by its finish.
+        self.assertEqual(int(emb.lxu_cache_locking_counter.sum().item()), 0)
+        self.assertEqual(len(emb.ssd_location_update_data), 0)
+        emb.flush()
+        weights = emb.debug_split_embedding_weights()
+        for t in range(T):
+            torch.testing.assert_close(
+                weights[t].float().cuda(), ref[t * E : (t + 1) * E]
+            )
+        return redirected
+
+    def test_no_backward_lookup_prefetch_pipeline(self) -> None:
+        T, B, L = 2, 4, 4
+        with patch.dict(os.environ):
+            os.environ.pop(_INSERTED_ROWS_POOL_DEPTH_ENV_VAR, None)
+            emb, ref = self._generate_no_backward_ssd_tbe(
+                T, B, L, prefetch_pipeline=True
+            )
+        self.assertTrue(emb.prefetch_pipeline)
+        num_iters = 60
+        skip_iters = {it for it in range(num_iters) if it % 9 == 4}
+        redirected = self._run_no_backward_pipelined_rmw_loop(
+            emb, ref, T, B, L, num_iters, skip_iters
+        )
+        self.assertGreater(redirected, 0)
+        # No two skipped iterations in a row: each is drained by the prefetch
+        # after the next one or, for the last batches, by the next update.
+        self.assertEqual(
+            emb._no_backward_drain_count,
+            len([it for it in skip_iters if it + 1 < num_iters]),
+        )
+
+        # Locations taken before the next prefetch are refused after it,
+        # since that prefetch may have moved the rows.
+        E = ref.size(0) // T
+        offsets = torch.arange(0, T * B + 1, dtype=torch.long, device="cuda") * L
+        ids = torch.cat([torch.randperm(E)[: B * L] for _ in range(T)]).cuda()
+        row_ids = torch.unique(
+            ids + torch.arange(T, device="cuda").repeat_interleave(B * L) * E
+        )
+        with torch.no_grad():
+            emb(ids, offsets)
+        l1_locs, sp_locs, _ = emb.locate_current_iter_rows(row_ids)
+        emb.prefetch(ids, offsets)
+        with self.assertRaisesRegex(AssertionError, "locate again"):
+            emb.read_current_iter_rows(l1_locs, sp_locs)
+        l1_locs, sp_locs, _ = emb.locate_current_iter_rows(row_ids)
+        rows = emb.read_current_iter_rows(l1_locs, sp_locs)
+        torch.testing.assert_close(rows[:, : ref.size(1)].float(), ref[row_ids])
+        emb.finish_no_backward_iter()
+        with torch.no_grad():
+            emb(ids, offsets)
+        emb.finish_no_backward_iter()
+        self.assertEqual(int(emb.lxu_cache_locking_counter.sum().item()), 0)
+
+        # A later iteration's update finishes that iteration, draining an
+        # older one whose update was skipped (here without a locate).
+        drains = emb._no_backward_drain_count
+        with torch.no_grad():
+            emb(ids, offsets)
+        emb.prefetch(ids, offsets)
+        with torch.no_grad():
+            emb(ids, offsets)
+        token = emb.current_no_backward_iter()
+        self.assertEqual(len(emb.ssd_scratch_pad_eviction_data), 2)
+        emb.finish_no_backward_iter(token)
+        self.assertEqual(emb._no_backward_drain_count, drains + 1)
+        self.assertEqual(len(emb.ssd_scratch_pad_eviction_data), 0)
+        self.assertEqual(int(emb.lxu_cache_locking_counter.sum().item()), 0)
+        with self.assertRaisesRegex(AssertionError, "no un-finished iteration"):
+            emb.finish_no_backward_iter()
+
+    def test_no_backward_lookup_prefetch_pipeline_with_inserted_rows_pool(
+        self,
+    ) -> None:
+        # Pooled pads rotate while two iterations are pending: a reused slot
+        # must never alias the pending pad or the next one.
+        T, B, L = 2, 4, 4
+        with patch.dict(os.environ, {_INSERTED_ROWS_POOL_DEPTH_ENV_VAR: "4"}):
+            emb, ref = self._generate_no_backward_ssd_tbe(
+                T, B, L, prefetch_pipeline=True
+            )
+        self.assertEqual(emb._inserted_rows_pool_depth, 4)
+        num_iters = 40
+        skip_iters = {it for it in range(num_iters) if it % 7 == 3}
+        redirected = self._run_no_backward_pipelined_rmw_loop(
+            emb, ref, T, B, L, num_iters, skip_iters
+        )
+        self.assertGreater(redirected, 0)
+        self.assertEqual(len(emb._inserted_rows_pool), 4)
+
+    def test_start_no_backward_lookup_prefetch_pipeline(self) -> None:
+        # A train pipeline fills before the no-backward user's first forward:
+        # one plain prefetch and lookup run before no-backward lookups start.
+        T, B, L = 2, 4, 4
+        with patch.dict(os.environ):
+            os.environ.pop(_INSERTED_ROWS_POOL_DEPTH_ENV_VAR, None)
+            emb, ref = self._generate_no_backward_ssd_tbe(
+                T, B, L, prefetch_pipeline=True
+            )
+        emb._no_backward_lookup = False
+        E = ref.size(0) // T
+        offsets = torch.arange(0, T * B + 1, dtype=torch.long, device="cuda") * L
+        ids = torch.cat([torch.randperm(E)[: B * L] for _ in range(T)]).cuda()
+        emb.prefetch(ids, offsets)
+        with torch.no_grad():
+            emb(ids, offsets)
+        self.assertGreater(int(emb.lxu_cache_locking_counter.sum().item()), 0)
+        self.assertEqual(emb.start_no_backward_lookup(), 1)
+        self.assertEqual(emb.start_no_backward_lookup(), 0)
+        self.assertTrue(emb._no_backward_lookup)
+        self.assertEqual(int(emb.lxu_cache_locking_counter.sum().item()), 0)
+        self.assertEqual(len(emb.ssd_scratch_pad_eviction_data), 0)
+        self.assertEqual(len(emb.ssd_scratch_pads), 0)
+        redirected = self._run_no_backward_pipelined_rmw_loop(
+            emb, ref, T, B, L, 20, set()
+        )
+        self.assertGreater(redirected, 0)
 
     def test_no_backward_lookup_with_inserted_rows_pool(self) -> None:
         T, B, L = 2, 8, 8
