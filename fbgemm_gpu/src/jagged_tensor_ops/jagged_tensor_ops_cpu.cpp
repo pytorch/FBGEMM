@@ -15,10 +15,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <functional>
+#include <span>
 #include "ATen/Parallel.h"
 
 #include "common.h"
-#include "fbgemm/FbgemmCountTrue.h"
+#include "fbgemm/FbgemmSegmentedCopyByMask.h"
 #include "fbgemm_gpu/sparse_ops.h"
 #include "fbgemm_gpu/utils/binary_search_range.h"
 #include "fbgemm_gpu/utils/dispatch_macros.h"
@@ -1035,42 +1036,45 @@ std::tuple<Tensor, Tensor> masked_select_jagged_1d(
 
   const auto B = lengths.numel();
   Tensor masked_values;
-  Tensor masked_lengths = at::empty_like(lengths);
+  Tensor masked_lengths;
 
   AT_DISPATCH_INDEX_TYPES(
       lengths.scalar_type(), "mask_select_jagged_1d_kernel1", [&] {
         FBGEMM_DISPATCH_ALL_TYPES(
             values.scalar_type(), "mask_select_jagged_1d_kernel2", [&] {
-              const auto mask_ptr = mask_contiguous->const_data_ptr<bool>();
-              const auto num_outputs = static_cast<int64_t>(fbgemm::countTrue(
-                  {mask_ptr, static_cast<size_t>(mask.numel())}));
-              masked_values = at::empty({num_outputs}, values.options());
+              // values.numel() and mask.numel() have to match: check_length
+              // above checks it and should be enabled in the future. When this
+              // was introduced we didn't want to add extra input validation,
+              // so we take the min.
+              const auto size =
+                  static_cast<size_t>(std::min(values.numel(), mask.numel()));
+              const auto num_segments = static_cast<size_t>(B);
 
-              const auto values_ptr =
-                  values_contiguous->const_data_ptr<scalar_t>();
-              const auto lengths_ptr =
-                  lengths_contiguous->const_data_ptr<index_t>();
+              const std::span elements(
+                  values_contiguous->const_data_ptr<scalar_t>(), size);
+              const std::span mask_span(
+                  mask_contiguous->const_data_ptr<bool>(), size);
+              const std::span segment_lengths(
+                  lengths_contiguous->const_data_ptr<index_t>(), num_segments);
+              const auto output_sizes = fbgemm::segmentedCopyByMask(
+                  elements,
+                  mask_span,
+                  segment_lengths,
+                  [&](size_t out_size) {
+                    masked_values = at::empty(
+                        {static_cast<int64_t>(out_size)}, values.options());
+                    return masked_values.mutable_data_ptr<scalar_t>();
+                  },
+                  [&](size_t out_size) {
+                    masked_lengths = at::empty(
+                        {static_cast<int64_t>(out_size)}, lengths.options());
+                    return masked_lengths.mutable_data_ptr<index_t>();
+                  });
 
-              auto masked_values_ptr =
-                  masked_values.mutable_data_ptr<scalar_t>();
-              auto masked_lengths_ptr =
-                  masked_lengths.mutable_data_ptr<index_t>();
-
-              int64_t input_offset = 0;
-              int64_t output_offset = 0;
-              for (const auto b : c10::irange(B)) {
-                const index_t input_len = lengths_ptr[b];
-                index_t output_len = 0;
-                for (int i = input_offset; i < input_offset + input_len; ++i) {
-                  if (mask_ptr[i]) {
-                    masked_values_ptr[output_offset] = values_ptr[i];
-                    ++output_offset;
-                    ++output_len;
-                  }
-                }
-                input_offset += input_len;
-                masked_lengths_ptr[b] = output_len;
-              }
+              masked_values.unsafeGetTensorImpl()->set_sizes_contiguous(
+                  {static_cast<int64_t>(output_sizes.elements)});
+              masked_lengths.unsafeGetTensorImpl()->set_sizes_contiguous(
+                  {static_cast<int64_t>(output_sizes.segmentLengths)});
             });
       });
 
