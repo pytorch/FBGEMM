@@ -45,6 +45,7 @@ function(add_gtest TESTNAME)
     PlatformSpecificKernelsTests/Bfloat16ConvertTestUtils.cc
     PlatformSpecificKernelsTests/CountTrueTestUtils.cc
     PlatformSpecificKernelsTests/Float16ConvertTestUtils.cc
+    PlatformSpecificKernelsTests/SegmentedCopyByMaskTestUtils.cc
     QuantizationHelpers.cc
     TestUtils.cc)
 

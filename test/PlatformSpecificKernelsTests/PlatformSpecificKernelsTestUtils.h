@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <ios>
 #include <random>
+#include <ranges>
 #include <source_location>
 #include <span>
 #include <sstream>
@@ -83,6 +84,34 @@ void expectEqual(
   }
   throw Error(
       str(what, ": got ", +got, ", expected ", +expected),
+      loc.file_name(),
+      static_cast<int>(loc.line()),
+      loc.function_name());
+}
+
+void expectRangesEqual(
+    const auto& got,
+    const auto& expected,
+    std::string_view what,
+    std::source_location loc) {
+  const auto mismatch = std::ranges::mismatch(got, expected);
+  const bool gotEnd = mismatch.in1 == std::ranges::end(got);
+  const bool expectedEnd = mismatch.in2 == std::ranges::end(expected);
+  if (gotEnd && expectedEnd) {
+    return;
+  }
+  throw Error(
+      str(what,
+          ": mismatch at index ",
+          mismatch.in1 - std::ranges::begin(got),
+          " (sizes ",
+          std::ranges::size(got),
+          " and ",
+          std::ranges::size(expected),
+          "): got ",
+          gotEnd ? std::string("end") : str(+*mismatch.in1),
+          ", expected ",
+          expectedEnd ? std::string("end") : str(+*mismatch.in2)),
       loc.file_name(),
       static_cast<int>(loc.line()),
       loc.function_name());

@@ -249,6 +249,7 @@ def get_fbgemm_public_headers():
         "include/fbgemm/FbgemmI8DirectconvAvx2.h",
         "include/fbgemm/FbgemmI8Spmdm.h",
         "include/fbgemm/FbgemmPackMatrixB.h",
+        "include/fbgemm/FbgemmSegmentedCopyByMask.h",
         "include/fbgemm/FbgemmSparse.h",
         "include/fbgemm/FloatConversion.h",
         "include/fbgemm/OutputProcessing-inl.h",
@@ -278,6 +279,7 @@ def get_fbgemm_platform_kernels_srcs():
         "src/isa_specific/FbgemmCountTrueKernelsAutovectorized.cc",
         "src/isa_specific/FbgemmFloat16ConvertKernelsAutovectorized.cc",
         "src/isa_specific/FbgemmFloat16ConvertKernelsIntrinsics.cc",
+        "src/isa_specific/FbgemmSegmentedCopyByMaskKernelsScalar.cc",
         "src/isa_specific/PlatformSpecificKernelsIsa.cc",
     ]
 
