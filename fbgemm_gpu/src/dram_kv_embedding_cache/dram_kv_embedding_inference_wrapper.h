@@ -163,6 +163,16 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   // [rows written, rows dropped] by fill_new_embeddings so far.
   std::vector<int64_t> get_fill_stats() const;
 
+  // Writes the rows of every CPU index, present or not, never touching an HBM
+  // cache, and stamps them with `inplace_update_ts_opt` when set. For fill-only
+  // deltas, which carry the same row an id already has, while a snapshot
+  // transition makes the backend's answer to which ids are absent unusable.
+  // Exports the rows as the fb303 sum fbgemm.kv_fill.spooled_rows.
+  int64_t spool_fill_embeddings(
+      const at::Tensor& indices,
+      const at::Tensor& weights,
+      std::optional<int64_t> inplace_update_ts_opt);
+
   at::Tensor get_embeddings(const at::Tensor& indices);
 
   int64_t get_cuda_row_bytes() const;
