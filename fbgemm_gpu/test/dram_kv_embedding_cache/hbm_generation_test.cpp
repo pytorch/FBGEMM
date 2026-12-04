@@ -7,6 +7,7 @@
  */
 
 #include <ATen/ATen.h>
+#include <ATen/detail/CUDAHooksInterface.h>
 #include <c10/core/DeviceGuard.h>
 #include <fb303/ServiceData.h>
 #include <gtest/gtest.h>
@@ -254,6 +255,11 @@ class HbmGenerationTest : public ::testing::TestWithParam<bool> {
     if (at::getNumGPUs() < 2) {
       GTEST_SKIP() << "Needs 2 GPUs";
     }
+    // The direct lookup kernel needs 32-thread warps (ROCm has 64-wide
+    // wavefronts) and serving never enables direct output there.
+    if (GetParam() && at::detail::getCUDAHooks().hasROCM()) {
+      GTEST_SKIP() << "KV HBM direct output is CUDA-only";
+    }
     // Disabled caches stay disabled unless a test opts into recovery.
     set_kv_hbm_cache_recover_interval_ms_for_testing(0);
     backend_ = std::make_shared<ControlledBackend>();
@@ -345,7 +351,11 @@ TEST_P(HbmGenerationTest, RejectsAdmissionAfterCompletedUpdate) {
   EXPECT_EQ(full_->get_hbm_cache_generation_stats()[3], 40);
   EXPECT_EQ(full_->get_hbm_cache_fused_admission_stats()[0], 0);
   expect_rows(read_keys(full_, keys, 0), 20);
-  EXPECT_EQ(full_->get_hbm_cache_fused_admission_stats()[1], 1);
+  // ROCm admits through the host path: the fused kernel is CUDA-only.
+  EXPECT_EQ(
+      full_->get_hbm_cache_fused_admission_stats()[1],
+      at::detail::getCUDAHooks().hasROCM() ? 0 : 1);
+  EXPECT_GT(full_->get_hbm_cache_stats()[2], 0);
   const auto admitted = full_->get_hbm_cache_stats()[2];
   expect_rows(read_keys(full_, keys, 0), 20);
   EXPECT_EQ(full_->get_hbm_cache_stats()[2], admitted);
@@ -1191,6 +1201,9 @@ class ServedSnapshotTest : public HbmGenerationTest {
  protected:
   void SetUp() override {
     HbmGenerationTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
     staged_ = std::make_shared<StagedBackend>();
     full_ = make_wrapper(staged_);
     early_ = make_wrapper(staged_);
