@@ -146,7 +146,7 @@ cc_library(
         name = "fbgemm_platform_kernels_" + isa,
         srcs = get_fbgemm_platform_kernels_srcs(),
         hdrs = glob(["src/*.h", "src/isa_specific/*.h"]),
-        copts = get_fbgemm_platform_kernels_flags(isa),
+        copts = get_fbgemm_platform_kernels_flags(isa, compiler = "gcc"),
         local_defines = ["FBGEMM_SIMD_" + isa.upper()],
         deps = [
             ":fbgemm_base",

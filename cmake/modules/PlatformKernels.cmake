@@ -38,9 +38,14 @@ function(fbgemm_add_platform_kernels_libraries outputvar)
   fbgemm_platform_kernels_isas(isas)
   read_from_defs_bzl(
     "get_fbgemm_platform_kernels_defines('${isas}'.split(';'))" preprocessor_macros)
-  set(msvc False)
-  if(MSVC)
-    set(msvc True)
+  if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(compiler clang-cl)
+  elseif(MSVC)
+    set(compiler msvc)
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(compiler clang)
+  else()
+    set(compiler gcc)
   endif()
   set(disable_march_overrides False)
   if(FBGEMM_DISABLE_MARCH_OVERRIDES)
@@ -48,7 +53,7 @@ function(fbgemm_add_platform_kernels_libraries outputvar)
   endif()
   foreach(isa ${isas})
     read_from_defs_bzl(
-      "get_fbgemm_platform_kernels_flags('${isa}', msvc = ${msvc}, disable_march_overrides = ${disable_march_overrides})"
+      "get_fbgemm_platform_kernels_flags('${isa}', compiler = '${compiler}', disable_march_overrides = ${disable_march_overrides})"
       flags)
     string(TOUPPER "${isa}" isa_upper)
     cpp_library(
