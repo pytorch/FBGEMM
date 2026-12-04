@@ -1139,6 +1139,13 @@ class StagedBackend : public ControlledBackend {
     return present;
   }
 
+  // Writes a live row without staging it or touching any HBM cache.
+  void write_live_row(int64_t key, uint8_t value) {
+    std::scoped_lock lock(mutex_);
+    write_live(key, at::full({72}, value, at::kByte));
+    live_.insert(key);
+  }
+
  private:
   void write_live(int64_t key, const at::Tensor& row) {
     // Skips ControlledBackend's override so staged rows reach live storage.
@@ -1155,6 +1162,19 @@ class StagedBackend : public ControlledBackend {
   bool staging_ = false;
   std::set<int64_t> live_;
   std::map<int64_t, at::Tensor> staged_;
+};
+
+// Pauses post-snapshot sweeps at their hook until released, and clears the
+// hook when it goes out of scope.
+struct PausedSweep {
+  PausedSweep() {
+    set_kv_hbm_cache_sweep_hook_for_testing([gate = gate] { gate->pause(); });
+  }
+  ~PausedSweep() {
+    gate->release();
+    set_kv_hbm_cache_sweep_hook_for_testing({});
+  }
+  std::shared_ptr<Gate> gate = std::make_shared<Gate>();
 };
 
 // Restores the default, serving cached rows while a snapshot publishes.
@@ -1244,6 +1264,63 @@ TEST_P(ServedSnapshotTest, PublicationInvalidatesKeysTheSnapshotDropped) {
   const auto sweep = full_->get_hbm_cache_snapshot_sweep_stats();
   EXPECT_EQ(
       std::vector<int64_t>(sweep.begin(), sweep.begin() + 3), expected_sweep);
+}
+
+// Lookups proceed while a sweep sorts and checks the cached keys, which it does
+// after it releases the cache lock.
+TEST_P(ServedSnapshotTest, LookupsDoNotWaitForASweepToSortAndCheckKeys) {
+  expect_rows(read(full_, 1, 0), 10);
+  expect_rows(read(full_, 2, 0), 11);
+  auto snapshot = begin_staged_snapshot();
+  write(early_, 1, 10);
+  const PausedSweep paused;
+  auto publication =
+      std::async(std::launch::async, [&] { publish(std::move(snapshot)); });
+  ASSERT_TRUE(paused.gate->wait_entered());
+
+  auto lookup = std::async(std::launch::async, [&] {
+    const auto hits_before = hits();
+    expect_rows(read(full_, 1, 0), 10);
+    return hits() - hits_before;
+  });
+  ASSERT_EQ(
+      lookup.wait_for(std::chrono::seconds(30)), std::future_status::ready)
+      << "a lookup waited for the paused sweep";
+  EXPECT_EQ(lookup.get(), 1);
+
+  paused.gate->release();
+  publication.get();
+  expect_rows(read(full_, 2, 0), 0);
+  const auto sweep = full_->get_hbm_cache_snapshot_sweep_stats();
+  EXPECT_EQ(sweep[0], 1);
+  EXPECT_EQ(sweep[2], 1);
+}
+
+// A key the snapshot dropped but the backend has again by the time the sweep
+// checks it keeps its cached row; a key read while the sweep runs is served
+// from the backend and not admitted before the guard ends.
+TEST_P(ServedSnapshotTest, KeyBackInTheBackendDuringASweepKeepsItsCachedRow) {
+  expect_rows(read(full_, 1, 0), 10);
+  expect_rows(read(full_, 2, 0), 11);
+  auto snapshot = begin_staged_snapshot();
+  write(early_, 1, 10);
+  const PausedSweep paused;
+  auto publication =
+      std::async(std::launch::async, [&] { publish(std::move(snapshot)); });
+  ASSERT_TRUE(paused.gate->wait_entered());
+  staged_->write_live_row(2, 11);
+  staged_->write_live_row(3, 12);
+  const auto rejected_before = full_->get_hbm_cache_generation_stats()[3];
+  expect_rows(read(full_, 3, 0), 12);
+  EXPECT_GT(full_->get_hbm_cache_generation_stats()[3], rejected_before);
+
+  paused.gate->release();
+  publication.get();
+  EXPECT_EQ(full_->get_hbm_cache_snapshot_sweep_stats()[2], 0);
+  const auto hits_before = hits();
+  expect_rows(read(full_, 2, 0), 11);
+  EXPECT_EQ(hits(), hits_before + 1);
+  expect_rows(read(full_, 3, 0), 12);
 }
 
 TEST_P(ServedSnapshotTest, RollbackBypassesCachesUntilGuardRefreshes) {
