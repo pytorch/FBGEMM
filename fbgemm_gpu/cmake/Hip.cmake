@@ -143,6 +143,10 @@ if(HIP_FOUND)
   endforeach()
 
   set(FBGEMM_HIP_INCLUDE ${ROCM_PATH}/include ${FBGEMM_HIP_INCLUDE})
+  # hipCCL 3.x installs libhipcxx (cuda/, nv/, hip/) only under include/hipccl.
+  if(EXISTS ${ROCM_PATH}/include/hipccl/cuda/std/version)
+    list(APPEND FBGEMM_HIP_INCLUDE ${ROCM_PATH}/include/hipccl)
+  endif()
   set(FBGEMM_HIP_INCLUDE ${hip_INCLUDE_DIRS} $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}> $<INSTALL_INTERFACE:include> ${FBGEMM_HIP_INCLUDE})
 
   hip_include_directories(${FBGEMM_HIP_INCLUDE})
