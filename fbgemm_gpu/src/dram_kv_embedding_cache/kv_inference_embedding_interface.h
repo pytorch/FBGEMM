@@ -127,6 +127,25 @@ class KVInferenceEmbeddingInterface {
     return std::nullopt;
   }
 
+  /// Asks the backend to record which keys the next snapshot to start drops
+  /// from the rows the store has, and returns the token
+  /// take_published_snapshot_dropped_keys hands them over for. nullopt when
+  /// the backend cannot, for example while another snapshot stages. A
+  /// snapshot that drops more than `max_keys` keys hands over none.
+  virtual std::optional<int64_t> request_dropped_keys(int64_t /* max_keys */) {
+    return std::nullopt;
+  }
+
+  /// The keys the requested snapshot dropped, as a 1D int64 CPU tensor,
+  /// handed over once. nullopt when the backend cannot tell, for example when
+  /// that snapshot failed, has not published, was already taken, or a later
+  /// snapshot published since. May also name keys that writes made while the
+  /// snapshot staged added back.
+  virtual std::optional<at::Tensor> take_published_snapshot_dropped_keys(
+      int64_t /* token */) {
+    return std::nullopt;
+  }
+
   /// Compact the KV store (placeholder for future implementations)
   virtual void compact() = 0;
 
