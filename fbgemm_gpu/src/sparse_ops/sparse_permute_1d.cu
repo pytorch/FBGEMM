@@ -246,7 +246,7 @@ template <
     typename weights_t,
     typename permute_t = int32_t>
 __global__ __launch_bounds__(kMaxThreads) void permute_1D_data_kernel_vec(
-    int32_t permuted_indices_size,
+    int64_t permuted_indices_size,
     int32_t permuted_lengths_size,
     const indices_t* __restrict__ indices,
     const weights_t* __restrict__ weights,
@@ -377,6 +377,52 @@ __global__ __launch_bounds__(kMaxThreads) void permute_1D_data_kernel_vec(
   }
 }
 
+// Launch shape of permute_1D_data_kernel_flat.
+constexpr int32_t kFlatElemsPerThread = 4;
+constexpr int32_t kFlatSmemRows = 1024;
+constexpr int32_t kFlatThreads = 256;
+constexpr int64_t kFlatElemsPerBlock =
+    static_cast<int64_t>(kFlatThreads) * kFlatElemsPerThread;
+
+#ifdef USE_ROCM
+constexpr int64_t kFlatMaxThreadsPerLaunch = utils::cuda::kMaxThreadsPerLaunch;
+#else
+constexpr int64_t kFlatMaxThreadsPerLaunch =
+    std::numeric_limits<int64_t>::max();
+#endif
+
+// permute_1D_data_kernel_flat does not grid-stride: one launch takes a block
+// per kFlatElemsPerBlock outputs.
+constexpr int64_t flat_permute_1d_num_blocks(int64_t permuted_indices_size) {
+  return (permuted_indices_size + kFlatElemsPerBlock - 1) / kFlatElemsPerBlock;
+}
+
+// The flat grid must fit grid.x and, on ROCm, stay under 2^32 threads
+// (KernelLauncher::checkThreadCountNotExceeded). When it does not, the caller
+// takes the vectorized kernel, which grid-strides under a capped grid.
+constexpr bool flat_permute_1d_grid_fits(
+    int64_t permuted_indices_size,
+    int64_t max_threads_per_launch) {
+  const int64_t num_blocks = flat_permute_1d_num_blocks(permuted_indices_size);
+  return num_blocks <= utils::cuda::kMaxGridDimX &&
+      num_blocks <= max_threads_per_launch / kFlatThreads;
+}
+
+// The ROCm boundary is 2^24 - 1 blocks, i.e. 2^34 - 1024 outputs. CUDA reaches
+// the grid.x limit only past 2^41 outputs.
+static_assert(flat_permute_1d_grid_fits(
+    (int64_t{1} << 34) - 1024,
+    utils::cuda::kMaxThreadsPerLaunch));
+static_assert(!flat_permute_1d_grid_fits(
+    (int64_t{1} << 34) - 1023,
+    utils::cuda::kMaxThreadsPerLaunch));
+static_assert(flat_permute_1d_grid_fits(
+    int64_t{1} << 34,
+    std::numeric_limits<int64_t>::max()));
+static_assert(!flat_permute_1d_grid_fits(
+    utils::cuda::kMaxGridDimX * kFlatElemsPerBlock + 1,
+    std::numeric_limits<int64_t>::max()));
+
 DLL_PUBLIC std::tuple<Tensor, Tensor, std::optional<Tensor>>
 permute_1D_sparse_data_cuda(
     const Tensor& permute,
@@ -481,12 +527,26 @@ permute_1D_sparse_data_cuda(
   } else {
     permuted_indices_size = output_offsets[-1].item<int64_t>();
   }
+  // The launched data kernels (_vec, _flat) take the total as int64 and index
+  // through offsets_t, so only int32 offsets cap the total. Segments are
+  // checked below.
   TORCH_CHECK(
       permuted_indices_size >= 0 &&
-          permuted_indices_size <= std::numeric_limits<int32_t>::max(),
-      "permuted_indices_size must be >= 0 and within int32. "
-      "permuted_indices_size = ",
+          (output_offsets.scalar_type() != at::kInt ||
+           permuted_indices_size <= std::numeric_limits<int32_t>::max()),
+      "permuted_indices_size must be >= 0, and within int32 when offsets are "
+      "int32. permuted_indices_size = ",
       permuted_indices_size);
+  if (permuted_indices_size > std::numeric_limits<int32_t>::max()) {
+    // permute_1D_data_kernel_vec indexes within a segment in int32.
+    const auto max_segment = permuted_lengths.max().item<int64_t>();
+    TORCH_CHECK(
+        max_segment <= std::numeric_limits<int32_t>::max(),
+        "permute_1D_sparse_data: with more than 2^31 - 1 elements in total, "
+        "each segment must still have at most 2^31 - 1 elements. "
+        "Largest segment = ",
+        max_segment);
+  }
 
   constexpr int32_t BT_blocks = 16;
   dim3 threads_2(64, BT_blocks);
@@ -507,10 +567,8 @@ permute_1D_sparse_data_cuda(
       at::cuda::getCurrentCUDAStream(),
       utils::cuda::BlockCapPolicy::OverflowOnly);
   // Short rows waste 64 lanes each in the vec kernel; route them to the flat
-  // kernel. FBGEMM_FLAT_PERMUTE_1D overrides the heuristic in either direction.
-  constexpr int32_t kFlatElemsPerThread = 4;
-  constexpr int32_t kFlatSmemRows = 1024;
-  constexpr int32_t kFlatThreads = 256;
+  // kernel. FBGEMM_FLAT_PERMUTE_1D overrides the heuristic in either direction,
+  // but cannot force a flat grid that does not fit one launch.
   constexpr int64_t kFlatMaxAvgSegment = 24;
   const int64_t avg_segment_length = (permuted_lengths_size > 0)
       ? (permuted_indices_size / permuted_lengths_size)
@@ -520,15 +578,15 @@ permute_1D_sparse_data_cuda(
       indices.scalar_type() == at::kInt || indices.scalar_type() == at::kLong;
   const bool use_flat_kernel = !weights.has_value() && integral_indices &&
       permuted_indices_size > 0 &&
+      flat_permute_1d_grid_fits(
+          permuted_indices_size, kFlatMaxThreadsPerLaunch) &&
       is_flat_permute_1d_enabled(avg_segment_length <= kFlatMaxAvgSegment);
 
   permuted_indices = at::empty(permuted_indices_size, indices.options());
 
   if (use_flat_kernel) {
-    const int64_t elems_per_block =
-        static_cast<int64_t>(kFlatThreads) * kFlatElemsPerThread;
-    const int32_t num_blocks = static_cast<int32_t>(
-        (permuted_indices_size + elems_per_block - 1) / elems_per_block);
+    const auto num_blocks =
+        static_cast<int32_t>(flat_permute_1d_num_blocks(permuted_indices_size));
     dispatch_index_types(
         output_offsets.scalar_type(),
         "permute_1D_block_first_row",
