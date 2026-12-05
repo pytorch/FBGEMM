@@ -11,13 +11,16 @@
 #include <gflags/gflags_declare.h>
 #include <torch/custom_class.h>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 #include "deeplearning/fbgemm/fbgemm_gpu/src/dram_kv_embedding_cache/kv_inference_embedding_interface.h"
 
 DECLARE_int64(dram_kv_embedding_num_shards);
 DECLARE_bool(kv_embedding_async_get_set);
+DECLARE_bool(kv_hbm_cache_invalidate_dropped_keys_only);
 
 namespace fbgemm_gpu {
 
@@ -51,6 +54,15 @@ void set_kv_hbm_cache_recover_interval_ms_for_testing(int64_t interval_ms);
 // Defaults to true; false bypasses the HBM caches while a served snapshot
 // publishes.
 void set_kv_hbm_cache_serve_during_publish(bool enabled);
+
+// Tests only: runs in each post-snapshot sweep of an HBM cache after the sweep
+// copied the cache tags and released the cache lock, and between the chunks of
+// a dropped-key invalidation; empty clears it.
+void set_kv_hbm_cache_sweep_hook_for_testing(std::function<void()> hook);
+
+// Tests only: keys a dropped-key invalidation probes per cache lock (64Ki by
+// default).
+void set_kv_hbm_cache_dropped_chunk_keys_for_testing(int64_t keys);
 
 // Tests only: CUDA lookups compute the device counts (zero rows, backend keys)
 // on one call in this many per thread and report them scaled by it (16 by
@@ -87,6 +99,9 @@ class KVBackendSnapshotGuard {
   // values were immutable per id when the snapshot began.
   const bool served_;
   const int64_t begin_generation_;
+  // The backend's token for the keys this guard's snapshot drops, under
+  // --kv_hbm_cache_invalidate_dropped_keys_only.
+  std::optional<int64_t> dropped_keys_token_;
   bool completed_ = false;
   bool rolled_back_ = false;
 };
@@ -148,6 +163,16 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   // [rows written, rows dropped] by fill_new_embeddings so far.
   std::vector<int64_t> get_fill_stats() const;
 
+  // Writes the rows of every CPU index, present or not, never touching an HBM
+  // cache, and stamps them with `inplace_update_ts_opt` when set. For fill-only
+  // deltas, which carry the same row an id already has, while a snapshot
+  // transition makes the backend's answer to which ids are absent unusable.
+  // Exports the rows as the fb303 sum fbgemm.kv_fill.spooled_rows.
+  int64_t spool_fill_embeddings(
+      const at::Tensor& indices,
+      const at::Tensor& weights,
+      std::optional<int64_t> inplace_update_ts_opt);
+
   at::Tensor get_embeddings(const at::Tensor& indices);
 
   int64_t get_cuda_row_bytes() const;
@@ -197,7 +222,8 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   std::vector<int64_t> get_hbm_cache_admission_policy_stats();
 
   // [post-snapshot sweeps, keys checked, keys invalidated as absent, last
-  // sweep ms] of this wrapper's HBM cache.
+  // refresh ms, refreshes that invalidated only the keys the snapshot dropped]
+  // of this wrapper's HBM cache.
   std::vector<int64_t> get_hbm_cache_snapshot_sweep_stats();
 
   // [backend generation, in-flight writers, bypassed lookups, rejected

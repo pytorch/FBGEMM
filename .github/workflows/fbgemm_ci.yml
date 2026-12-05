@@ -40,12 +40,13 @@ jobs:
       PRELUDE: .github/scripts/setup_env.bash
       BUILD_ENV: build_${{ matrix.library-type }}
       BUILD_DIR: build_${{ matrix.library-type }}
+      BUILD_PARALLELISM: ${{ matrix.host-machine.build-parallelism }}
     strategy:
       fail-fast: false
       matrix:
         host-machine: [
-          { arch: x86, instance: "mt-l-x86iavx512-48-384" },
-          { arch: arm, instance: "mt-l-arm64g3-16-62" },
+          { arch: x86, instance: "mt-l-x86iavx512-48-384", build-parallelism: 48 },
+          { arch: arm, instance: "mt-l-arm64g3-16-62", build-parallelism: 8 },
         ]
         library-type: [ static, shared ]
         compiler: [

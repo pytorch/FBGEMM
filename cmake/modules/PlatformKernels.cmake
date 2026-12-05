@@ -11,6 +11,13 @@ endif()
 set(FBGEMM_DISABLE_PLATFORM_KERNELS
   "${fbgemm_platform_kernels_disabled_by_default}" CACHE STRING
   "Platform kernel ISAs not to build, e.g. \"sve128;avx512\"; the platforms built on them are skipped too")
+set(fbgemm_eve_disabled_by_default OFF)
+if(WIN32)
+  set(fbgemm_eve_disabled_by_default ON)
+endif()
+option(FBGEMM_DISABLE_EVE
+  "Disable the use of the eve SIMD library"
+  ${fbgemm_eve_disabled_by_default})
 option(FBGEMM_DISABLE_MARCH_OVERRIDES
   "Don't add -march to the platform kernels' flags (set -march yourself)" OFF)
 
@@ -74,6 +81,10 @@ function(fbgemm_add_platform_kernels_libraries outputvar)
     )
     target_compile_definitions(fbgemm_platform_kernels_${isa}
       PRIVATE FBGEMM_SIMD_${isa_upper})
+    if(FBGEMM_DISABLE_EVE)
+      target_compile_definitions(fbgemm_platform_kernels_${isa}
+        PRIVATE FBGEMM_DISABLE_EVE)
+    endif()
     list(APPEND targets fbgemm_platform_kernels_${isa})
   endforeach()
   set(${outputvar} ${targets} PARENT_SCOPE)

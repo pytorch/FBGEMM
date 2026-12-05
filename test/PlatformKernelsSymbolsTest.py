@@ -13,6 +13,9 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 
 ALLOWED: set[str] = {
+    # exception handling code. We believe this to be safe to compile with the
+    # wrong flags.
+    "DW.ref.__gxx_personality_v0",
     "_ZTIN6fbgemm23PlatformSpecificKernelsE",
     "_ZTSN6fbgemm23PlatformSpecificKernelsE",
 }
@@ -41,12 +44,26 @@ def in_isa_namespace(symbol: str, isa: str) -> bool:
     return re.match(rf"_Z(T[VISHW]|GV)?Z?N[rVKO]*{namespace}", mangled) is not None
 
 
+def in_eve_abi_namespace(symbol: str) -> bool:
+    mangled = symbol[symbol.find("_Z") :]
+    eve = re.match(r"_Z(T[VISHW]|GV)?Z?N[rVKO]*3eve", mangled)
+    if eve is None:
+        return False
+    names = mangled[eve.end() :]
+    while (length := re.match(r"\d+", names)) is not None:
+        name = names[length.end() : length.end() + int(length.group())]
+        if name.startswith("abi_"):
+            return True
+        names = names[length.end() + len(name) :]
+    return False
+
+
 def is_violation(symbol: str, isa: str) -> bool:
     if symbol in ALLOWED:
         return False
     if "_Z" not in symbol:
         return not symbol.startswith("__")
-    return not in_isa_namespace(symbol, isa)
+    return not in_isa_namespace(symbol, isa) and not in_eve_abi_namespace(symbol)
 
 
 class PlatformKernelsSymbolsTest(unittest.TestCase):

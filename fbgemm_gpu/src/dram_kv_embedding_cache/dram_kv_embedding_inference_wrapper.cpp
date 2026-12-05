@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -42,6 +43,12 @@ DEFINE_int32(
     kv_embedding_table_log_lookup_stats_interval_secs,
     0,
     "Periodic per-backend KV lookup statistics in INFO logs. Zero disables logging.");
+DEFINE_bool(
+    kv_hbm_cache_invalidate_dropped_keys_only,
+    false,
+    "After a served snapshot publishes, invalidate only the keys the backend "
+    "reports the snapshot dropped, instead of checking every cached key. "
+    "Backends that cannot tell are swept as before.");
 
 namespace fbgemm_gpu {
 namespace {
@@ -250,6 +257,20 @@ std::atomic<int64_t>& hbm_cache_recover_interval_ms() {
 std::atomic<bool>& hbm_cache_serve_during_publish() {
   static std::atomic<bool> enabled{true};
   return enabled;
+}
+
+// Tests only: runs in a post-snapshot sweep after it copies the cache tags
+// and releases the cache lock, and between the chunks of a dropped-key
+// invalidation, outside the cache lock.
+std::function<void()>& hbm_cache_sweep_hook() {
+  static std::function<void()> hook;
+  return hook;
+}
+
+// Keys a dropped-key invalidation probes per cache lock.
+std::atomic<int64_t>& hbm_cache_dropped_chunk_keys() {
+  static std::atomic<int64_t> keys{kHbmCacheProbeChunkKeys};
+  return keys;
 }
 
 int64_t round_up(int64_t value, int64_t alignment) {
@@ -900,19 +921,33 @@ class KVHbmRowCache {
     invalidated_ += tags_.numel();
   }
 
-  // Sorted CPU keys of the cached rows, selected and sorted on the host.
-  at::Tensor resident_keys() {
-    std::scoped_lock lock(mutex_);
-    const auto tags = tags_.to(at::kCPU);
-    return std::get<0>(tags.masked_select(tags.ne(kEmptyTag)).sort());
-  }
-
   // Invalidates the cached keys `contains_keys` reports absent from the
   // backend's published snapshot. Without that answer, clears every row.
+  // Lookups wait for the cache lock only while the tags are copied and while
+  // absent keys are invalidated, not while the keys are sorted and checked.
+  // A row admitted after the copy was read from the published snapshot (the
+  // generation rejects earlier reads), so it needs no check.
   void sweep_absent(kv_mem::KVInferenceEmbeddingInterface<uint8_t>& backend) {
-    const auto start = std::chrono::steady_clock::now();
-    const auto keys = resident_keys();
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::time_point from, Clock::time_point to) {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(to - from)
+          .count();
+    };
+    const auto start = Clock::now();
+    at::Tensor tags;
+    {
+      std::scoped_lock lock(mutex_);
+      tags = tags_.to(at::kCPU);
+    }
+    const auto copied = Clock::now();
+    if (const auto& hook = hbm_cache_sweep_hook()) {
+      hook();
+    }
+    const auto keys =
+        std::get<0>(tags.masked_select(tags.ne(kEmptyTag)).sort());
+    const auto sorted = Clock::now();
     const auto present = backend.contains_keys(keys);
+    const auto checked = Clock::now();
     int64_t absent = 0;
     if (present) {
       const auto absent_keys = keys.masked_select(present->logical_not());
@@ -924,27 +959,84 @@ class KVHbmRowCache {
       absent = keys.numel();
       clear();
     }
-    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - start)
-                            .count();
+    const auto end = Clock::now();
     ++sweeps_;
     swept_keys_ += keys.numel();
     swept_absent_ += absent;
-    last_sweep_ms_ = millis;
+    last_sweep_ms_ = ms(start, end);
     LOG(INFO) << "KV HBM row cache on " << device_
               << " swept after a snapshot: " << keys.numel() << " keys, "
               << absent << " invalidated as absent"
               << (present ? "" : " (backend cannot check keys)") << ", "
-              << millis << " ms";
+              << ms(start, end) << " ms (locked copy " << ms(start, copied)
+              << " ms, sort " << ms(copied, sorted) << " ms, check "
+              << ms(sorted, checked) << " ms, invalidate " << ms(checked, end)
+              << " ms)";
   }
 
-  // [sweeps, keys checked, keys invalidated, last sweep ms].
+  // In place of sweep_absent when the backend names the keys the published
+  // snapshot dropped: invalidates those that are cached, taking the cache lock
+  // for one chunk of keys at a time.
+  void invalidate_dropped(const at::Tensor& dropped) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const auto keys = dropped.reshape({-1});
+    const auto num_keys = keys.numel();
+    const auto chunk_keys =
+        std::max<int64_t>(hbm_cache_dropped_chunk_keys().load(), 1);
+    int64_t invalidated = 0;
+    int64_t chunks = 0;
+    int64_t max_lock_us = 0;
+    for (int64_t begin = 0; begin < num_keys; begin += chunk_keys) {
+      if (begin > 0) {
+        if (const auto& hook = hbm_cache_sweep_hook()) {
+          hook();
+        }
+      }
+      const auto device_keys =
+          keys.narrow(0, begin, std::min(chunk_keys, num_keys - begin))
+              .to(tags_.device(), at::kLong)
+              .contiguous();
+      const auto locked = Clock::now();
+      {
+        std::scoped_lock lock(mutex_);
+        const auto probe = probe_locked(device_keys);
+        const auto slots = probe.slots.masked_select(probe.hit);
+        tags_.view(-1).index_fill_(0, slots, kEmptyTag);
+        lru_.view(-1).index_fill_(0, slots, 0);
+        const auto hits = slots.numel();
+        invalidated_ += hits;
+        invalidated += hits;
+        sync();
+      }
+      max_lock_us = std::max<int64_t>(
+          max_lock_us,
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              Clock::now() - locked)
+              .count());
+      ++chunks;
+    }
+    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            Clock::now() - start)
+                            .count();
+    ++dropped_refreshes_;
+    swept_absent_ += invalidated;
+    last_sweep_ms_ = millis;
+    LOG(INFO) << "KV HBM row cache on " << device_ << " invalidated "
+              << invalidated << " of " << num_keys
+              << " keys the snapshot dropped, " << millis << " ms in " << chunks
+              << " chunks (longest lock " << max_lock_us << " us)";
+  }
+
+  // [sweeps, keys checked, keys invalidated, last refresh ms, dropped-key
+  // refreshes].
   std::vector<int64_t> sweep_stats() const {
     return {
         sweeps_.load(),
         swept_keys_.load(),
         swept_absent_.load(),
-        last_sweep_ms_.load()};
+        last_sweep_ms_.load(),
+        dropped_refreshes_.load()};
   }
 
   int64_t slots() const {
@@ -1340,6 +1432,7 @@ class KVHbmRowCache {
   std::atomic<int64_t> swept_keys_{0};
   std::atomic<int64_t> swept_absent_{0};
   std::atomic<int64_t> last_sweep_ms_{0};
+  std::atomic<int64_t> dropped_refreshes_{0};
   std::chrono::steady_clock::time_point last_log_time_{
       std::chrono::steady_clock::now()};
   std::vector<int64_t> last_logged_ = std::vector<int64_t>(5, 0);
@@ -1589,7 +1682,20 @@ KVBackendSnapshotGuard::KVBackendSnapshotGuard(
     : backend_{std::move(backend)},
       mutation_{std::move(mutation)},
       served_{served},
-      begin_generation_{mutation_->begin_snapshot(served_)} {}
+      begin_generation_{mutation_->begin_snapshot(served_)} {
+  if (!served_ || !FLAGS_kv_hbm_cache_invalidate_dropped_keys_only) {
+    return;
+  }
+  // Past the slots of the largest cache, checking every cached key is cheaper
+  // than invalidating the dropped ones.
+  int64_t slots = 0;
+  for (const auto& cache : hbm_caches_for_backend(backend_.get())) {
+    slots = std::max(slots, cache->rows().size(0));
+  }
+  if (slots > 0) {
+    dropped_keys_token_ = backend_->request_dropped_keys(slots);
+  }
+}
 
 KVBackendSnapshotGuard::~KVBackendSnapshotGuard() {
   if (served_ && completed_) {
@@ -1630,12 +1736,23 @@ void KVBackendSnapshotGuard::end_served() {
   mutation_->end_snapshot(begin_generation_, /*completed=*/true, served_);
   try {
     const auto staged_writes = mutation_->take_staged_writes();
-    for (const auto& cache : hbm_caches_for_backend(backend_.get())) {
+    const auto caches = hbm_caches_for_backend(backend_.get());
+    // Only keys this guard's snapshot dropped can be absent from the backend.
+    std::optional<at::Tensor> dropped;
+    if (!rolled_back_ && dropped_keys_token_ && !caches.empty()) {
+      dropped =
+          backend_->take_published_snapshot_dropped_keys(*dropped_keys_token_);
+    }
+    for (const auto& cache : caches) {
       if (staged_writes) {
         cache->invalidate(*staged_writes);
       }
       if (!rolled_back_) {
-        cache->sweep_absent(*backend_);
+        if (dropped) {
+          cache->invalidate_dropped(*dropped);
+        } else {
+          cache->sweep_absent(*backend_);
+        }
       }
     }
   } catch (const std::exception& e) {
@@ -2054,6 +2171,43 @@ std::vector<int64_t> DramKVEmbeddingInferenceWrapper::get_fill_stats() const {
   return {fill_written_rows_.load(), fill_existing_rows_.load()};
 }
 
+int64_t DramKVEmbeddingInferenceWrapper::spool_fill_embeddings(
+    const at::Tensor& indices,
+    const at::Tensor& weights,
+    std::optional<int64_t> inplace_update_ts_opt) {
+  TORCH_CHECK(
+      indices.device().is_cpu() && weights.device().is_cpu(),
+      "Fill-only KV writes take CPU indices and rows");
+  TORCH_CHECK(
+      weights.dim() == 2 && weights.size(0) == indices.numel(),
+      "Fill-only KV writes need one row per index");
+  const auto count = indices.numel();
+  if (count == 0) {
+    return 0;
+  }
+  const auto binding = backend_binding();
+  const auto backend_row_bytes =
+      binding.storage_row_bytes.value_or(storage_max_row_bytes_);
+  auto rows = stored_rows(weights, backend_row_bytes);
+  if (!binding.uses_dram && rows.size(1) < backend_row_bytes) {
+    auto padded = at::zeros({rows.size(0), backend_row_bytes}, rows.options());
+    padded.slice(1, 0, rows.size(1)).copy_(rows);
+    rows = padded;
+  }
+  std::optional<uint32_t> ts;
+  if (inplace_update_ts_opt.has_value()) {
+    ts = static_cast<uint32_t>(*inplace_update_ts_opt);
+  }
+  folly::coro::blockingWait(binding.backend->inference_set_kv_db_async(
+      indices.reshape({-1}),
+      rows,
+      at::tensor({count}, at::ScalarType::Long),
+      ts));
+  facebook::fb303::fbData->addStatValue(
+      "fbgemm.kv_fill.spooled_rows", count, facebook::fb303::SUM);
+  return count;
+}
+
 void DramKVEmbeddingInferenceWrapper::set_embeddings_impl(
     const at::Tensor& indices,
     const at::Tensor& weights,
@@ -2178,6 +2332,15 @@ void set_kv_hbm_cache_recover_interval_ms_for_testing(int64_t interval_ms) {
 
 void set_kv_hbm_cache_serve_during_publish(bool enabled) {
   hbm_cache_serve_during_publish().store(enabled, std::memory_order_relaxed);
+}
+
+void set_kv_hbm_cache_sweep_hook_for_testing(std::function<void()> hook) {
+  hbm_cache_sweep_hook() = std::move(hook);
+}
+
+void set_kv_hbm_cache_dropped_chunk_keys_for_testing(int64_t keys) {
+  TORCH_CHECK(keys > 0, "dropped-key chunk size must be positive");
+  hbm_cache_dropped_chunk_keys().store(keys, std::memory_order_relaxed);
 }
 
 void set_kv_lookup_coverage_sample_every_for_testing(int64_t every) {
@@ -2598,7 +2761,7 @@ DramKVEmbeddingInferenceWrapper::get_hbm_cache_admission_policy_stats() {
 std::vector<int64_t>
 DramKVEmbeddingInferenceWrapper::get_hbm_cache_snapshot_sweep_stats() {
   std::scoped_lock lock(hbm_cache_mutex_);
-  return hbm_cache_ ? hbm_cache_->sweep_stats() : std::vector<int64_t>(4, 0);
+  return hbm_cache_ ? hbm_cache_->sweep_stats() : std::vector<int64_t>(5, 0);
 }
 
 std::vector<int64_t>

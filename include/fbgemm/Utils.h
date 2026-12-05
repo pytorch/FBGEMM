@@ -227,6 +227,11 @@ FBGEMM_API bool fbgemmHasAvx512Support();
 FBGEMM_API bool fbgemmHasAvx2Support();
 
 /**
+ * @brief Are we running on a cpu with fast BMI2 (not AMD Zen 1 or 2)?
+ */
+FBGEMM_API bool fbgemmHasFastBmi2();
+
+/**
  * @brief Are we running on a AVX512_VNNI supported cpu?
  */
 FBGEMM_API bool fbgemmHasAvx512VnniSupport();

@@ -38,10 +38,14 @@ TEST(PlatformSpecificKernelsMacrosTest, UnlistedPlatform) {
 
 TEST(PlatformSpecificKernelsMacrosTest, EverySlot) {
 #define FBGEMM_SIMD_NAMESPACE sve128
-  EXPECT_TRUE(FBGEMM_SIMD_IN(sve128, avx2, avx2, avx2, avx2, avx2, avx2, avx2));
-  EXPECT_TRUE(FBGEMM_SIMD_IN(avx2, avx2, avx2, sve128, avx2, avx2, avx2, avx2));
-  EXPECT_TRUE(FBGEMM_SIMD_IN(avx2, avx2, avx2, avx2, avx2, avx2, avx2, sve128));
-  EXPECT_FALSE(FBGEMM_SIMD_IN(avx2, avx2, avx2, avx2, avx2, avx2, avx2, avx2));
+  EXPECT_TRUE(
+      FBGEMM_SIMD_IN(sve128, avx2, avx2, avx2, avx2, avx2, avx2, avx2, avx2));
+  EXPECT_TRUE(
+      FBGEMM_SIMD_IN(avx2, avx2, avx2, sve128, avx2, avx2, avx2, avx2, avx2));
+  EXPECT_TRUE(
+      FBGEMM_SIMD_IN(avx2, avx2, avx2, avx2, avx2, avx2, avx2, avx2, sve128));
+  EXPECT_FALSE(
+      FBGEMM_SIMD_IN(avx2, avx2, avx2, avx2, avx2, avx2, avx2, avx2, avx2));
 #undef FBGEMM_SIMD_NAMESPACE
 }
 
@@ -81,13 +85,18 @@ TEST(PlatformSpecificKernelsMacrosTest, EveryPlatformCanBeDisabled) {
 #pragma push_macro("FBGEMM_SIMD_DISABLED_MASK")
 #undef FBGEMM_SIMD_DISABLED_MASK
 #define FBGEMM_SIMD_DISABLED_MASK FBGEMM_SIMD_BIT(FBGEMM_SIMD_NAMESPACE)
-#define FBGEMM_SIMD_ALL \
-  ref, avx2, avx512_256, avx512_256_bf16, avx512, avx512_bf16, neon, sve128
+#define FBGEMM_SIMD_ALL                                                        \
+  ref, avx2, avx2_bmi, avx512_256, avx512_256_bf16, avx512, avx512_bf16, neon, \
+      sve128
 #define FBGEMM_SIMD_NAMESPACE ref
   EXPECT_FALSE(FBGEMM_SIMD_IN(FBGEMM_SIMD_ALL));
   EXPECT_FALSE(FBGEMM_OVERRIDE_IN(FBGEMM_SIMD_ALL));
 #undef FBGEMM_SIMD_NAMESPACE
 #define FBGEMM_SIMD_NAMESPACE avx2
+  EXPECT_FALSE(FBGEMM_SIMD_IN(FBGEMM_SIMD_ALL));
+  EXPECT_FALSE(FBGEMM_OVERRIDE_IN(FBGEMM_SIMD_ALL));
+#undef FBGEMM_SIMD_NAMESPACE
+#define FBGEMM_SIMD_NAMESPACE avx2_bmi
   EXPECT_FALSE(FBGEMM_SIMD_IN(FBGEMM_SIMD_ALL));
   EXPECT_FALSE(FBGEMM_OVERRIDE_IN(FBGEMM_SIMD_ALL));
 #undef FBGEMM_SIMD_NAMESPACE
@@ -119,13 +128,13 @@ TEST(PlatformSpecificKernelsMacrosTest, EveryPlatformCanBeDisabled) {
 #pragma pop_macro("FBGEMM_SIMD_DISABLED_MASK")
 }
 
-TEST(PlatformSpecificKernelsMacrosTest, NinthPlatformHitsTooManyCheck) {
+TEST(PlatformSpecificKernelsMacrosTest, TenthPlatformHitsTooManyCheck) {
 #define FBGEMM_SIMD_NAMESPACE sve128
 #define FBGEMM_SIMD_TOO_MANY_PLATFORMS_neon() 1 ||
-  EXPECT_TRUE(
-      FBGEMM_SIMD_IN(avx2, avx2, avx2, avx2, avx2, avx2, avx2, avx2, neon));
-  EXPECT_TRUE(
-      FBGEMM_OVERRIDE_IN(avx2, avx2, avx2, avx2, avx2, avx2, avx2, avx2, neon));
+  EXPECT_TRUE(FBGEMM_SIMD_IN(
+      avx2, avx2, avx2, avx2, avx2, avx2, avx2, avx2, avx2, neon));
+  EXPECT_TRUE(FBGEMM_OVERRIDE_IN(
+      avx2, avx2, avx2, avx2, avx2, avx2, avx2, avx2, avx2, neon));
 #undef FBGEMM_SIMD_TOO_MANY_PLATFORMS_neon
 #undef FBGEMM_SIMD_NAMESPACE
 }
@@ -170,4 +179,27 @@ TEST(PlatformSpecificKernelsMacrosTest, Avx512AndAvx512_256Bf16NeedAvx512Bf16) {
       avx512, avx2, avx512_256, avx512_256_bf16, neon, sve128, avx512_bf16));
 #undef FBGEMM_SIMD_NAMESPACE
 #pragma pop_macro("FBGEMM_SIMD_avx512_AND_avx512_256_bf16_REQUIRE_avx512_bf16")
+}
+
+TEST(PlatformSpecificKernelsMacrosTest, EveOverrideWithEve) {
+#define FBGEMM_EVE_ENABLED 1
+#define FBGEMM_SIMD_NAMESPACE ref
+  EXPECT_TRUE(FBGEMM_EVE_OVERRIDE_IN(avx2));
+#undef FBGEMM_SIMD_NAMESPACE
+#define FBGEMM_SIMD_NAMESPACE avx2
+  EXPECT_TRUE(FBGEMM_EVE_OVERRIDE_IN(avx2, neon));
+  EXPECT_FALSE(FBGEMM_EVE_OVERRIDE_IN(avx512));
+#undef FBGEMM_SIMD_NAMESPACE
+#undef FBGEMM_EVE_ENABLED
+}
+
+TEST(PlatformSpecificKernelsMacrosTest, EveOverrideWithoutEveIsRefOnly) {
+#define FBGEMM_EVE_ENABLED 0
+#define FBGEMM_SIMD_NAMESPACE ref
+  EXPECT_TRUE(FBGEMM_EVE_OVERRIDE_IN(avx2));
+#undef FBGEMM_SIMD_NAMESPACE
+#define FBGEMM_SIMD_NAMESPACE avx2
+  EXPECT_FALSE(FBGEMM_EVE_OVERRIDE_IN(avx2, neon));
+#undef FBGEMM_SIMD_NAMESPACE
+#undef FBGEMM_EVE_ENABLED
 }

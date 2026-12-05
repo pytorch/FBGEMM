@@ -138,6 +138,12 @@ bool fbgemmHasAvx2Support() {
   return cpuinfo_has_x86_avx2();
 }
 
+bool fbgemmHasFastBmi2() {
+  const cpuinfo_uarch uarch = cpuinfo_get_uarch(0)->uarch;
+  return cpuinfo_has_x86_bmi2() && uarch != cpuinfo_uarch_zen &&
+      uarch != cpuinfo_uarch_zen2 && uarch != cpuinfo_uarch_dhyana;
+}
+
 bool fbgemmHasAvx512VnniSupport() {
   return cpuinfo_has_x86_avx512vnni();
 }

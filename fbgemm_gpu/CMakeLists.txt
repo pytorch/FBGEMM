@@ -264,6 +264,10 @@ if(FBGEMM_BUILD_TARGET STREQUAL BUILD_TARGET_DEFAULT)
   # Target: `asmjit`
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Asmjit.cmake)
 
+  # Target: `eve`
+  add_library(eve INTERFACE IMPORTED)
+  target_include_directories(eve SYSTEM INTERFACE ${THIRDPARTY}/eve/include)
+
   # Target: `fbgemm`
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Fbgemm.cmake)
 endif()

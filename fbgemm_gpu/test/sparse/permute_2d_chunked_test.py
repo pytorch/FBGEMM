@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import os
+import subprocess
+import sys
 import unittest
 
 import fbgemm_gpu  # noqa: F401
@@ -48,8 +50,7 @@ class Permute2DChunkedTest(unittest.TestCase):
             torch.testing.assert_close(output.cpu(), expected_values)
             self.assertIsNone(out_weights)
 
-    @unittest.skipIf(torch.version.hip is None, "ROCm launch chunking only")
-    def test_flat_permute_covers_chunk_boundaries(self) -> None:
+    def _check_chunk_boundaries(self) -> None:
         self.assertTrue(torch.cuda.is_available())
         self.assertEqual(os.environ.get("FBGEMM_FLAT_PERMUTE_2D"), "1")
         self.assertEqual(os.environ.get("FBGEMM_TEST_FLAT_PERMUTE_2D_MAX_BLOCKS"), "2")
@@ -78,3 +79,27 @@ class Permute2DChunkedTest(unittest.TestCase):
                         self._check_permutation(
                             sizes, order, offsets_dtype, indices_dtype
                         )
+
+    @unittest.skipIf(torch.version.hip is None, "ROCm launch chunking only")
+    def test_flat_permute_covers_chunk_boundaries(self) -> None:
+        # C++ caches these flags; isolate the test from earlier kernel calls.
+        env = os.environ.copy()
+        env["FBGEMM_FLAT_PERMUTE_2D"] = "1"
+        env["FBGEMM_TEST_FLAT_PERMUTE_2D_MAX_BLOCKS"] = "2"
+        env["PYTHONPATH"] = os.pathsep.join(sys.path)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import runpy, sys; "
+                "runpy.run_path(sys.argv[1])['Permute2DChunkedTest']()"
+                "._check_chunk_boundaries()",
+                os.path.abspath(__file__),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, f"{result.stdout}\n{result.stderr}")

@@ -7,9 +7,11 @@
  */
 
 #include <ATen/ATen.h>
+#include <ATen/detail/CUDAHooksInterface.h>
 #include <c10/core/DeviceGuard.h>
 #include <fb303/ServiceData.h>
 #include <gtest/gtest.h>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -254,6 +256,11 @@ class HbmGenerationTest : public ::testing::TestWithParam<bool> {
     if (at::getNumGPUs() < 2) {
       GTEST_SKIP() << "Needs 2 GPUs";
     }
+    // The direct lookup kernel needs 32-thread warps (ROCm has 64-wide
+    // wavefronts) and serving never enables direct output there.
+    if (GetParam() && at::detail::getCUDAHooks().hasROCM()) {
+      GTEST_SKIP() << "KV HBM direct output is CUDA-only";
+    }
     // Disabled caches stay disabled unless a test opts into recovery.
     set_kv_hbm_cache_recover_interval_ms_for_testing(0);
     backend_ = std::make_shared<ControlledBackend>();
@@ -345,7 +352,11 @@ TEST_P(HbmGenerationTest, RejectsAdmissionAfterCompletedUpdate) {
   EXPECT_EQ(full_->get_hbm_cache_generation_stats()[3], 40);
   EXPECT_EQ(full_->get_hbm_cache_fused_admission_stats()[0], 0);
   expect_rows(read_keys(full_, keys, 0), 20);
-  EXPECT_EQ(full_->get_hbm_cache_fused_admission_stats()[1], 1);
+  // ROCm admits through the host path: the fused kernel is CUDA-only.
+  EXPECT_EQ(
+      full_->get_hbm_cache_fused_admission_stats()[1],
+      at::detail::getCUDAHooks().hasROCM() ? 0 : 1);
+  EXPECT_GT(full_->get_hbm_cache_stats()[2], 0);
   const auto admitted = full_->get_hbm_cache_stats()[2];
   expect_rows(read_keys(full_, keys, 0), 20);
   EXPECT_EQ(full_->get_hbm_cache_stats()[2], admitted);
@@ -1070,10 +1081,17 @@ class StagedBackend : public ControlledBackend {
   // Pauses the next key check, e.g. a snapshot guard's sweep.
   std::shared_ptr<Gate> contains_gate;
 
+  // Whether the backend names the keys its publishes drop.
+  std::atomic<bool> reports_dropped_keys{true};
+  std::atomic<int> dropped_key_requests{0};
+  std::atomic<int64_t> last_dropped_key_limit{0};
+
   void begin_staging() {
     std::scoped_lock lock(mutex_);
     staging_ = true;
     staged_.clear();
+    ++started_;
+    collecting_ = std::exchange(requested_, false);
   }
 
   void abort_staging() {
@@ -1112,10 +1130,15 @@ class StagedBackend : public ControlledBackend {
   void trigger_feature_evict(std::optional<uint32_t> /*timestamp*/) override {
     std::scoped_lock lock(mutex_);
     staging_ = false;
+    std::vector<int64_t> dropped;
     for (const auto key : live_) {
       if (!staged_.contains(key)) {
         write_live(key, at::zeros({72}, at::kByte));
+        dropped.push_back(key);
       }
+    }
+    if (collecting_) {
+      published_[started_] = std::move(dropped);
     }
     live_.clear();
     for (const auto& [key, row] : staged_) {
@@ -1139,6 +1162,36 @@ class StagedBackend : public ControlledBackend {
     return present;
   }
 
+  std::optional<int64_t> request_dropped_keys(int64_t max_keys) override {
+    std::scoped_lock lock(mutex_);
+    ++dropped_key_requests;
+    last_dropped_key_limit = max_keys;
+    if (!reports_dropped_keys || staging_) {
+      return std::nullopt;
+    }
+    requested_ = true;
+    return started_ + 1;
+  }
+
+  std::optional<at::Tensor> take_published_snapshot_dropped_keys(
+      int64_t token) override {
+    std::scoped_lock lock(mutex_);
+    const auto it = published_.find(token);
+    if (it == published_.end()) {
+      return std::nullopt;
+    }
+    auto keys = at::tensor(it->second, at::kLong);
+    published_.erase(it);
+    return keys;
+  }
+
+  // Writes a live row without staging it or touching any HBM cache.
+  void write_live_row(int64_t key, uint8_t value) {
+    std::scoped_lock lock(mutex_);
+    write_live(key, at::full({72}, value, at::kByte));
+    live_.insert(key);
+  }
+
  private:
   void write_live(int64_t key, const at::Tensor& row) {
     // Skips ControlledBackend's override so staged rows reach live storage.
@@ -1151,10 +1204,40 @@ class StagedBackend : public ControlledBackend {
             1000));
   }
 
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   bool staging_ = false;
   std::set<int64_t> live_;
   std::map<int64_t, at::Tensor> staged_;
+  int64_t started_ = 0;
+  bool requested_ = false;
+  bool collecting_ = false;
+  std::map<int64_t, std::vector<int64_t>> published_;
+};
+
+// Sets --kv_hbm_cache_invalidate_dropped_keys_only and restores it.
+struct InvalidateDroppedKeysOnly {
+  explicit InvalidateDroppedKeysOnly(bool enabled)
+      : saved_{FLAGS_kv_hbm_cache_invalidate_dropped_keys_only} {
+    FLAGS_kv_hbm_cache_invalidate_dropped_keys_only = enabled;
+  }
+  ~InvalidateDroppedKeysOnly() {
+    FLAGS_kv_hbm_cache_invalidate_dropped_keys_only = saved_;
+    set_kv_hbm_cache_dropped_chunk_keys_for_testing(1 << 16);
+  }
+  bool saved_;
+};
+
+// Pauses post-snapshot sweeps at their hook until released, and clears the
+// hook when it goes out of scope.
+struct PausedSweep {
+  PausedSweep() {
+    set_kv_hbm_cache_sweep_hook_for_testing([gate = gate] { gate->pause(); });
+  }
+  ~PausedSweep() {
+    gate->release();
+    set_kv_hbm_cache_sweep_hook_for_testing({});
+  }
+  std::shared_ptr<Gate> gate = std::make_shared<Gate>();
 };
 
 // Restores the default, serving cached rows while a snapshot publishes.
@@ -1171,6 +1254,9 @@ class ServedSnapshotTest : public HbmGenerationTest {
  protected:
   void SetUp() override {
     HbmGenerationTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
     staged_ = std::make_shared<StagedBackend>();
     full_ = make_wrapper(staged_);
     early_ = make_wrapper(staged_);
@@ -1244,6 +1330,247 @@ TEST_P(ServedSnapshotTest, PublicationInvalidatesKeysTheSnapshotDropped) {
   const auto sweep = full_->get_hbm_cache_snapshot_sweep_stats();
   EXPECT_EQ(
       std::vector<int64_t>(sweep.begin(), sweep.begin() + 3), expected_sweep);
+}
+
+// Lookups proceed while a sweep sorts and checks the cached keys, which it does
+// after it releases the cache lock.
+TEST_P(ServedSnapshotTest, LookupsDoNotWaitForASweepToSortAndCheckKeys) {
+  expect_rows(read(full_, 1, 0), 10);
+  expect_rows(read(full_, 2, 0), 11);
+  auto snapshot = begin_staged_snapshot();
+  write(early_, 1, 10);
+  const PausedSweep paused;
+  auto publication =
+      std::async(std::launch::async, [&] { publish(std::move(snapshot)); });
+  ASSERT_TRUE(paused.gate->wait_entered());
+
+  auto lookup = std::async(std::launch::async, [&] {
+    const auto hits_before = hits();
+    expect_rows(read(full_, 1, 0), 10);
+    return hits() - hits_before;
+  });
+  ASSERT_EQ(
+      lookup.wait_for(std::chrono::seconds(30)), std::future_status::ready)
+      << "a lookup waited for the paused sweep";
+  EXPECT_EQ(lookup.get(), 1);
+
+  paused.gate->release();
+  publication.get();
+  expect_rows(read(full_, 2, 0), 0);
+  const auto sweep = full_->get_hbm_cache_snapshot_sweep_stats();
+  EXPECT_EQ(sweep[0], 1);
+  EXPECT_EQ(sweep[2], 1);
+}
+
+// A key the snapshot dropped but the backend has again by the time the sweep
+// checks it keeps its cached row; a key read while the sweep runs is served
+// from the backend and not admitted before the guard ends.
+TEST_P(ServedSnapshotTest, KeyBackInTheBackendDuringASweepKeepsItsCachedRow) {
+  expect_rows(read(full_, 1, 0), 10);
+  expect_rows(read(full_, 2, 0), 11);
+  auto snapshot = begin_staged_snapshot();
+  write(early_, 1, 10);
+  const PausedSweep paused;
+  auto publication =
+      std::async(std::launch::async, [&] { publish(std::move(snapshot)); });
+  ASSERT_TRUE(paused.gate->wait_entered());
+  staged_->write_live_row(2, 11);
+  staged_->write_live_row(3, 12);
+  const auto rejected_before = full_->get_hbm_cache_generation_stats()[3];
+  expect_rows(read(full_, 3, 0), 12);
+  EXPECT_GT(full_->get_hbm_cache_generation_stats()[3], rejected_before);
+
+  paused.gate->release();
+  publication.get();
+  EXPECT_EQ(full_->get_hbm_cache_snapshot_sweep_stats()[2], 0);
+  const auto hits_before = hits();
+  expect_rows(read(full_, 2, 0), 11);
+  EXPECT_EQ(hits(), hits_before + 1);
+  expect_rows(read(full_, 3, 0), 12);
+}
+
+TEST_P(ServedSnapshotTest, CachedKeysTheSnapshotDroppedAreInvalidated) {
+  const InvalidateDroppedKeysOnly dropped_only(true);
+  expect_rows(read(full_, 1, 0), 10);
+  expect_rows(read(full_, 2, 0), 11);
+  auto snapshot = begin_staged_snapshot();
+  EXPECT_EQ(staged_->dropped_key_requests, 1);
+  write(early_, 1, 10);
+
+  publish(std::move(snapshot));
+
+  const auto sweep = full_->get_hbm_cache_snapshot_sweep_stats();
+  EXPECT_EQ(sweep[0], 0);
+  EXPECT_EQ(sweep[2], 1);
+  EXPECT_EQ(sweep[4], 1);
+  expect_rows(read(full_, 2, 0), 0);
+  const auto hits_before = hits();
+  expect_rows(read(full_, 1, 0), 10);
+  EXPECT_EQ(hits(), hits_before + 1);
+}
+
+TEST_P(ServedSnapshotTest, CachedKeysTheSnapshotKeptStayCached) {
+  const InvalidateDroppedKeysOnly dropped_only(true);
+  expect_rows(read(full_, 1, 0), 10);
+  expect_rows(read(full_, 2, 0), 11);
+  auto snapshot = begin_staged_snapshot();
+  write(early_, 1, 10);
+  write(early_, 2, 11);
+  write(early_, 3, 12);
+
+  publish(std::move(snapshot));
+
+  const auto sweep = full_->get_hbm_cache_snapshot_sweep_stats();
+  EXPECT_EQ(sweep[0], 0);
+  EXPECT_EQ(sweep[2], 0);
+  EXPECT_EQ(sweep[4], 1);
+  const auto hits_before = hits();
+  expect_rows(read(full_, 1, 0), 10);
+  expect_rows(read(full_, 2, 0), 11);
+  EXPECT_EQ(hits(), hits_before + 2);
+  expect_rows(read(full_, 3, 0), 12);
+}
+
+// The request is capped at the cache's slots: past them a sweep is cheaper.
+TEST_P(ServedSnapshotTest, DroppedKeyRequestIsCappedAtTheCacheSlots) {
+  const InvalidateDroppedKeysOnly dropped_only(true);
+  expect_rows(read(full_, 1, 0), 10);
+  auto snapshot = begin_staged_snapshot();
+  EXPECT_EQ(staged_->dropped_key_requests, 1);
+  // make_wrapper's 1024 cache rows.
+  EXPECT_EQ(staged_->last_dropped_key_limit, 1024);
+  publish(std::move(snapshot));
+}
+
+// A backend with no HBM cache has nothing to invalidate, so its guard asks
+// for no dropped keys.
+TEST_P(ServedSnapshotTest, BackendWithoutACacheRequestsNoDroppedKeys) {
+  const InvalidateDroppedKeysOnly dropped_only(true);
+  auto bare = std::make_shared<StagedBackend>();
+  auto wrapper = make_unplanned_wrapper(bare);
+  wrapper->set_values_immutable(true);
+
+  const auto snapshot = wrapper->begin_snapshot_update();
+
+  EXPECT_EQ(bare->dropped_key_requests, 0);
+}
+
+TEST_P(ServedSnapshotTest, BackendThatCannotNameDroppedKeysIsSwept) {
+  const InvalidateDroppedKeysOnly dropped_only(true);
+  staged_->reports_dropped_keys = false;
+  expect_rows(read(full_, 1, 0), 10);
+  expect_rows(read(full_, 2, 0), 11);
+  auto snapshot = begin_staged_snapshot();
+  write(early_, 1, 10);
+
+  publish(std::move(snapshot));
+
+  const auto sweep = full_->get_hbm_cache_snapshot_sweep_stats();
+  EXPECT_EQ(sweep[0], 1);
+  EXPECT_EQ(sweep[2], 1);
+  EXPECT_EQ(sweep[4], 0);
+  expect_rows(read(full_, 2, 0), 0);
+}
+
+// Lookups proceed between the chunks of a dropped-key invalidation.
+TEST_P(ServedSnapshotTest, DroppedKeyInvalidationLocksOneChunkAtATime) {
+  const InvalidateDroppedKeysOnly dropped_only(true);
+  set_kv_hbm_cache_dropped_chunk_keys_for_testing(1);
+  write(full_, 3, 12);
+  expect_rows(read(full_, 1, 0), 10);
+  expect_rows(read(full_, 2, 0), 11);
+  expect_rows(read(full_, 3, 0), 12);
+  auto snapshot = begin_staged_snapshot();
+  write(early_, 1, 10);
+  const PausedSweep paused;
+  auto publication =
+      std::async(std::launch::async, [&] { publish(std::move(snapshot)); });
+  ASSERT_TRUE(paused.gate->wait_entered());
+
+  auto lookup = std::async(std::launch::async, [&] {
+    const auto hits_before = hits();
+    expect_rows(read(full_, 1, 0), 10);
+    // The first chunk, key 2, is already invalidated: it misses and the
+    // backend serves its dropped row.
+    expect_rows(read(full_, 2, 0), 0);
+    return hits() - hits_before;
+  });
+  ASSERT_EQ(
+      lookup.wait_for(std::chrono::seconds(30)), std::future_status::ready)
+      << "a lookup waited for a paused dropped-key invalidation";
+  EXPECT_EQ(lookup.get(), 1);
+
+  paused.gate->release();
+  publication.get();
+  const auto sweep = full_->get_hbm_cache_snapshot_sweep_stats();
+  EXPECT_EQ(sweep[2], 2);
+  EXPECT_EQ(sweep[4], 1);
+  expect_rows(read(full_, 2, 0), 0);
+  expect_rows(read(full_, 3, 0), 0);
+}
+
+// A guard that ends after a later snapshot published still invalidates the
+// keys its own snapshot dropped.
+TEST_P(ServedSnapshotTest, OverlappingGuardsInvalidateTheirOwnDroppedKeys) {
+  const InvalidateDroppedKeysOnly dropped_only(true);
+  write(full_, 3, 12);
+  expect_rows(read(full_, 1, 0), 10);
+  expect_rows(read(full_, 2, 0), 11);
+  expect_rows(read(full_, 3, 0), 12);
+  auto first = begin_staged_snapshot();
+  write(early_, 1, 10);
+  write(early_, 3, 12);
+  publish_without_ending(*first);
+  auto second = begin_staged_snapshot();
+  write(early_, 1, 10);
+  publish_without_ending(*second);
+
+  first.reset();
+  second.reset();
+
+  const auto sweep = full_->get_hbm_cache_snapshot_sweep_stats();
+  EXPECT_EQ(sweep[0], 0);
+  EXPECT_EQ(sweep[2], 2);
+  EXPECT_EQ(sweep[4], 2);
+  expect_rows(read(full_, 2, 0), 0);
+  expect_rows(read(full_, 3, 0), 0);
+  const auto hits_before = hits();
+  expect_rows(read(full_, 1, 0), 10);
+  EXPECT_EQ(hits(), hits_before + 1);
+}
+
+// A rolled-back snapshot takes no dropped keys and keeps the cached rows.
+TEST_P(ServedSnapshotTest, RolledBackSnapshotTakesNoDroppedKeys) {
+  const InvalidateDroppedKeysOnly dropped_only(true);
+  expect_rows(read(full_, 1, 0), 10);
+  expect_rows(read(full_, 2, 0), 11);
+  auto snapshot = begin_staged_snapshot();
+  write(early_, 1, 10);
+  staged_->abort_staging();
+  snapshot->rolled_back();
+  snapshot.reset();
+
+  const auto sweep = full_->get_hbm_cache_snapshot_sweep_stats();
+  EXPECT_EQ(sweep[0], 0);
+  EXPECT_EQ(sweep[4], 0);
+  const auto hits_before = hits();
+  expect_rows(read(full_, 2, 0), 11);
+  EXPECT_EQ(hits(), hits_before + 1);
+}
+
+TEST_P(ServedSnapshotTest, WithoutTheFlagEveryCachedKeyIsChecked) {
+  expect_rows(read(full_, 1, 0), 10);
+  auto snapshot = begin_staged_snapshot();
+  EXPECT_EQ(staged_->dropped_key_requests, 0);
+  write(early_, 1, 10);
+  write(early_, 2, 11);
+
+  publish(std::move(snapshot));
+
+  const auto sweep = full_->get_hbm_cache_snapshot_sweep_stats();
+  EXPECT_EQ(sweep[0], 1);
+  EXPECT_EQ(sweep[2], 0);
+  EXPECT_EQ(sweep[4], 0);
 }
 
 TEST_P(ServedSnapshotTest, RollbackBypassesCachesUntilGuardRefreshes) {
