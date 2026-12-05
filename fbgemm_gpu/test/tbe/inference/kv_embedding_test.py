@@ -34,6 +34,12 @@ from fbgemm_gpu.tbe.config.embedding_config import EmbeddingLocation, PoolingMod
 from fbgemm_gpu.tbe.utils import generate_requests
 from fbgemm_gpu.utils.torchscript import has_torchscript
 
+# The KV HBM fused admission and direct lookup kernels are CUDA-only: on ROCm
+# fused admission reports an unsupported fallback (rows are admitted by the
+# host path instead) and the direct lookup needs 32-thread warps.
+_ROCM = torch.version.hip is not None
+_CUDA_ONLY_KERNEL = "KV HBM fused admission and direct lookup are CUDA-only"
+
 # pyre-fixme[16]: Module `fbgemm_gpu` has no attribute `open_source`.
 open_source: bool = getattr(fbgemm_gpu, "open_source", False)
 
@@ -963,6 +969,7 @@ class KVEmbeddingCudaTest(TestCase):
         self.assertTrue(torch.equal(hits, expected_hits))
         self.assertTrue(torch.equal(rows[hits], expected[1][slots[expected_hits]]))
 
+    @skipIf(_ROCM, _CUDA_ONLY_KERNEL)
     def test_fused_admission_matches_aten_eviction_and_full_rows(self) -> None:
         device = torch.accelerator.current_accelerator()
         for num_keys in (33, 64, 128, 257, 1024, 4096, 4097):
@@ -1120,6 +1127,7 @@ class KVEmbeddingCudaTest(TestCase):
         cache_rows.fill_(255)
         self.assertTrue(torch.equal(output, expected_output))
 
+    @skipIf(_ROCM, _CUDA_ONLY_KERNEL)
     def test_direct_output_matches_fused_cache_and_signed_miss_order(self) -> None:
         device = torch.accelerator.current_accelerator()
         for num_keys in (0, 1, 32, 33, 129, 257, 4097):
@@ -1156,6 +1164,7 @@ class KVEmbeddingCudaTest(TestCase):
                             keys, tags, rows, lru, storage_offset=num_keys % 2
                         )
 
+    @skipIf(_ROCM, _CUDA_ONLY_KERNEL)
     def test_direct_output_fallback_and_interleaved_admission(self) -> None:
         device = torch.accelerator.current_accelerator()
         cases = (
@@ -1190,6 +1199,7 @@ class KVEmbeddingCudaTest(TestCase):
                     fallback=fallback,
                 )
 
+    @skipIf(_ROCM, _CUDA_ONLY_KERNEL)
     def test_direct_output_large_all_hit_and_preflight(self) -> None:
         device = torch.accelerator.current_accelerator()
         for num_keys in (7522, 175808, 304306, 512 * 1024):
@@ -1229,6 +1239,7 @@ class KVEmbeddingCudaTest(TestCase):
         self.assertFalse(rows.any())
         self.assertFalse(lru.any())
 
+    @skipIf(_ROCM, _CUDA_ONLY_KERNEL)
     def test_fused_admission_fallbacks_leave_cache_unchanged(self) -> None:
         device = torch.accelerator.current_accelerator()
         cases = (
@@ -1274,6 +1285,7 @@ class KVEmbeddingCudaTest(TestCase):
                     keys, input_rows, tags, cache_rows, lru, generation, fallback
                 )
 
+    @skipIf(_ROCM, _CUDA_ONLY_KERNEL)
     def test_fused_admission_reuses_scratch_across_generations(self) -> None:
         device = torch.accelerator.current_accelerator()
         tags = torch.full((3, 32), -1, dtype=torch.int64, device=device)
@@ -1340,7 +1352,11 @@ class KVEmbeddingCudaTest(TestCase):
                 attempts, fused, admitted, small, overflow, generation, unsupported = (
                     cache.get_hbm_cache_fused_admission_stats()
                 )
-                if fused_admission:
+                if fused_admission and _ROCM:
+                    # The kernel is CUDA-only: every attempt falls back.
+                    self.assertEqual(fused, 0)
+                    self.assertGreater(unsupported, 0)
+                elif fused_admission:
                     self.assertGreater(attempts, 0)
                     self.assertGreater(fused, 0)
                     self.assertGreater(admitted, 0)
@@ -1371,11 +1387,12 @@ class KVEmbeddingCudaTest(TestCase):
                         self._assert_encoded_rows_match_cpu(kv, keys, rows)
                 hits, misses, admitted, rejected, _ = cache.get_hbm_cache_stats()
                 self.assertEqual((hits, misses, admitted, rejected), (192, 64, 64, 0))
-                if enabled:
+                if enabled and not _ROCM:
                     self.assertEqual(
                         cache.get_hbm_cache_fused_admission_stats()[:3], [1, 1, 64]
                     )
 
+    @skipIf(_ROCM, _CUDA_ONLY_KERNEL)
     def test_direct_output_wrapper_flags_match_fused_rows_and_stats(self) -> None:
         reference, _ = _cuda_kv_with_reference(1, 400, 128, SparseType.INT4)
         requests = (
@@ -1437,6 +1454,7 @@ class KVEmbeddingCudaTest(TestCase):
                     self.assertEqual(capacity, 0)
 
     @skipIf(torch.cuda.device_count() < 2, "Requires two CUDA devices")
+    @skipIf(_ROCM, _CUDA_ONLY_KERNEL)
     def test_direct_output_shared_backend_streams_and_invalidation(self) -> None:
         print(
             "KV HBM direct-output CUDA devices:",
@@ -2119,7 +2137,7 @@ class KVEmbeddingCudaTest(TestCase):
                         self.assertEqual(hits, keys.numel())
                         self.assertEqual(misses, keys.numel())
                         self.assertEqual(rejected, 0)
-                        if fused_lookup:
+                        if fused_lookup and not _ROCM:
                             self.assertEqual(
                                 replica.kv_embedding_cache.get_hbm_cache_fused_admission_stats()[
                                     :3
