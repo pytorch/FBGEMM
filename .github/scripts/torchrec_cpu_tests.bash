@@ -101,6 +101,7 @@ conda install -n "$env_name" -y pytest
 
 conda run -n "$env_name" \
   python -m pytest torchrec -v -s -W ignore::pytest.PytestCollectionWarning --continue-on-collection-errors \
+  --import-mode=importlib \
   --ignore-glob=**/test_utils/ \
   --ignore-glob='**/test_*_gpu.py' \
   -k "not _disabled_in_oss_compatibility"
