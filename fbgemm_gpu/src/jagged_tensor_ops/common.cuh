@@ -783,6 +783,14 @@ inline bool jagged_dense_dense_elementwise_jagged_output_matches_opt(
   return matches;
 }
 
+inline void
+cap_jagged_output_grid(dim3& blocks, const dim3& threads, int64_t rows) {
+  blocks.x = utils::cuda::cap_grid_dim_x(
+      div_round_up(rows, threads.y),
+      static_cast<int64_t>(threads.x) * threads.y * threads.z,
+      at::cuda::getCurrentCUDAStream());
+}
+
 #ifdef USE_ROCM
 // HIP enforces a hard limit of 2^32 total threads per launch (unlike CUDA,
 // which silently wraps; see https://github.com/ROCm/hip/issues/2253). Cap
@@ -797,11 +805,7 @@ inline bool jagged_dense_dense_elementwise_jagged_output_matches_opt(
     StackArray<int64_t> jagged_dims_tensor;                             \
     std::tie(threads, blocks, jagged_dims_tensor) =                     \
         check_shape_and_partition_(x_values, x_offsets, y);             \
-    blocks.x = div_round_up(x_values.size(0), threads.y);               \
-    blocks.x = utils::cuda::cap_grid_dim_x(                             \
-        blocks.x,                                                       \
-        static_cast<int64_t>(threads.x) * threads.y * threads.z,        \
-        at::cuda::getCurrentCUDAStream());                              \
+    cap_jagged_output_grid(blocks, threads, x_values.size(0));          \
     std::vector<Tensor> x_offsets_contig;                               \
     x_offsets_contig.resize(num_jagged_dim);                            \
     StackArray<index_t*> x_offset_ptrs;                                 \
