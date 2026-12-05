@@ -318,6 +318,7 @@ fbgemm_add_platform_kernels_libraries(fbgemm_platform_kernels_targets
     fbgemm_platform_kernels_preprocessor_macros
   DEPS
     $<BUILD_INTERFACE:cpuinfo>
+    $<BUILD_INTERFACE:eve>
     fbgemm_generic)
 list(APPEND fbgemm_targets ${fbgemm_platform_kernels_targets})
 target_compile_definitions(fbgemm_generic
@@ -536,6 +537,16 @@ endif()
 # cpuinfo is third-party code we do not modify; treat its headers as system
 # headers so its diagnostics do not surface in FBGEMM targets.
 fbgemm_mark_target_includes_system(cpuinfo)
+
+################################################################################
+# eve Target
+################################################################################
+
+if(NOT TARGET eve)
+  add_library(eve INTERFACE IMPORTED)
+  target_include_directories(eve SYSTEM INTERFACE
+    "${FBGEMM_SOURCE_DIR}/external/eve/include")
+endif()
 
 ################################################################################
 # Optional Targets

@@ -31,7 +31,8 @@ TEST_F(PlatformSpecificKernelsDispatchTest, ForcedAvx2) {
     GTEST_SKIP() << "No AVX2";
   }
   fbgemmForceIsa(inst_set_t::avx2);
-  EXPECT_EQ(platformKernels().name(), "avx2");
+  EXPECT_EQ(
+      platformKernels().name(), fbgemmHasFastBmi2() ? "avx2_bmi" : "avx2");
 }
 
 TEST_F(PlatformSpecificKernelsDispatchTest, ForcedAvx512Ymm) {

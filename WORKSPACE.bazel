@@ -39,5 +39,11 @@ new_local_repository(
     path = "external/asmjit",
 )
 
+new_local_repository(
+    name = "eve",
+    build_file = "@//external:eve.BUILD",
+    path = "external/eve",
+)
+
 load("@bazel_skylib//:workspace.bzl", "bazel_skylib_workspace")
 bazel_skylib_workspace()

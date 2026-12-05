@@ -21,6 +21,9 @@ const PlatformSpecificKernels& kernels() noexcept;
 namespace avx2 {
 const PlatformSpecificKernels& kernels() noexcept;
 } // namespace avx2
+namespace avx2_bmi {
+const PlatformSpecificKernels& kernels() noexcept;
+} // namespace avx2_bmi
 namespace avx512_256 {
 const PlatformSpecificKernels& kernels() noexcept;
 } // namespace avx512_256

@@ -8,9 +8,16 @@
 
 #pragma once
 
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && \
-    defined(__AVX512VL__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512CD__) && \
+    defined(__AVX512DQ__) && defined(__AVX512VL__)
 #define FBGEMM_SIMD_HAS_AVX512
+#endif
+
+// MSVC (not clang-cl) has no BMI flags and never defines __BMI__ or __BMI2__,
+// so we skip this check there.
+#if (defined(__BMI__) && defined(__BMI2__)) || \
+    (defined(_MSC_VER) && !defined(__clang__))
+#define FBGEMM_SIMD_HAS_BMI
 #endif
 
 // MSVC (not clang-cl) has no AVX-512 BF16 flag and never defines
@@ -21,7 +28,7 @@
 
 #if defined(FBGEMM_SIMD_AVX512_BF16) || defined(FBGEMM_SIMD_AVX512) || \
     defined(FBGEMM_SIMD_AVX512_256) || defined(FBGEMM_SIMD_AVX512_256_BF16)
-#ifndef FBGEMM_SIMD_HAS_AVX512
+#if !defined(FBGEMM_SIMD_HAS_AVX512) || !defined(FBGEMM_SIMD_HAS_BMI)
 #error "Compile with AVX-512 flags"
 #endif
 #endif
@@ -40,8 +47,13 @@
 #endif
 #endif
 
-#if defined(FBGEMM_SIMD_AVX2) && !defined(__AVX2__)
+#if (defined(FBGEMM_SIMD_AVX2) || defined(FBGEMM_SIMD_AVX2_BMI)) && \
+    (!defined(__AVX2__) || !defined(FBGEMM_SIMD_HAS_BMI))
 #error "Compile with AVX2 flags"
+#endif
+
+#if defined(FBGEMM_SIMD_AVX2_BMI) && !defined(FBGEMM_USE_BMI_ON_AVX2)
+#error "Compile with -DFBGEMM_USE_BMI_ON_AVX2"
 #endif
 
 #if defined(FBGEMM_SIMD_SVE128) &&                                       \

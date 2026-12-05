@@ -27,8 +27,14 @@
 #undef FBGEMM_SIMD_BASE
 #undef FBGEMM_SIMD_NAMESPACE
 
-#define FBGEMM_SIMD_NAMESPACE avx512_256
+#define FBGEMM_SIMD_NAMESPACE avx2_bmi
 #define FBGEMM_SIMD_BASE ::fbgemm::avx2::Kernels
+#include "./PlatformSpecificKernelsClass.h"
+#undef FBGEMM_SIMD_BASE
+#undef FBGEMM_SIMD_NAMESPACE
+
+#define FBGEMM_SIMD_NAMESPACE avx512_256
+#define FBGEMM_SIMD_BASE ::fbgemm::avx2_bmi::Kernels
 #include "./PlatformSpecificKernelsClass.h"
 #undef FBGEMM_SIMD_BASE
 #undef FBGEMM_SIMD_NAMESPACE
