@@ -70,10 +70,17 @@ __build_fbgemm_library_cmake () {
   (print_exec conda run --no-capture-output ${env_prefix} \
     cmake "${build_args[@]}" ..) || return 1
 
-  echo "[BUILD] Running the build ..."
+  local build_parallelism
+  build_parallelism="${BUILD_PARALLELISM:-$(nproc 2>/dev/null || echo 1)}"
+  if [[ ! "$build_parallelism" =~ ^[1-9][0-9]*$ ]]; then
+    echo "[BUILD] BUILD_PARALLELISM must be a positive integer"
+    return 1
+  fi
+
+  echo "[BUILD] Running the build with ${build_parallelism} parallel jobs ..."
   # shellcheck disable=SC2086
   (print_exec conda run --no-capture-output ${env_prefix} \
-    make -j VERBOSE=1) || return 1
+    make -j "$build_parallelism" VERBOSE=1) || return 1
 
   cd - || return 1
 }

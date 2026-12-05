@@ -18,6 +18,8 @@ def default_compiler_flags():
             "-Wno-c99-extensions",
             "-Wimplicit-fallthrough",
             "-Wignored-qualifiers",
+            "-Wdeprecated-copy-with-dtor",
+            "-Wunused-lambda-capture",
             "-Wunreachable-code-break",
             "-Wunreachable-code-loop-increment",
             "-Wunreachable-code-return",
