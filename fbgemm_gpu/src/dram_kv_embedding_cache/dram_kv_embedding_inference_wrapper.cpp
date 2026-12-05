@@ -2171,6 +2171,43 @@ std::vector<int64_t> DramKVEmbeddingInferenceWrapper::get_fill_stats() const {
   return {fill_written_rows_.load(), fill_existing_rows_.load()};
 }
 
+int64_t DramKVEmbeddingInferenceWrapper::spool_fill_embeddings(
+    const at::Tensor& indices,
+    const at::Tensor& weights,
+    std::optional<int64_t> inplace_update_ts_opt) {
+  TORCH_CHECK(
+      indices.device().is_cpu() && weights.device().is_cpu(),
+      "Fill-only KV writes take CPU indices and rows");
+  TORCH_CHECK(
+      weights.dim() == 2 && weights.size(0) == indices.numel(),
+      "Fill-only KV writes need one row per index");
+  const auto count = indices.numel();
+  if (count == 0) {
+    return 0;
+  }
+  const auto binding = backend_binding();
+  const auto backend_row_bytes =
+      binding.storage_row_bytes.value_or(storage_max_row_bytes_);
+  auto rows = stored_rows(weights, backend_row_bytes);
+  if (!binding.uses_dram && rows.size(1) < backend_row_bytes) {
+    auto padded = at::zeros({rows.size(0), backend_row_bytes}, rows.options());
+    padded.slice(1, 0, rows.size(1)).copy_(rows);
+    rows = padded;
+  }
+  std::optional<uint32_t> ts;
+  if (inplace_update_ts_opt.has_value()) {
+    ts = static_cast<uint32_t>(*inplace_update_ts_opt);
+  }
+  folly::coro::blockingWait(binding.backend->inference_set_kv_db_async(
+      indices.reshape({-1}),
+      rows,
+      at::tensor({count}, at::ScalarType::Long),
+      ts));
+  facebook::fb303::fbData->addStatValue(
+      "fbgemm.kv_fill.spooled_rows", count, facebook::fb303::SUM);
+  return count;
+}
+
 void DramKVEmbeddingInferenceWrapper::set_embeddings_impl(
     const at::Tensor& indices,
     const at::Tensor& weights,
