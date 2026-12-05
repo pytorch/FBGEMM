@@ -124,6 +124,8 @@ Public Member Functions</h2></td></tr>
 <tr class="memitem:adf5b1b467367fa75894c265535eb3ac2" id="r_adf5b1b467367fa75894c265535eb3ac2"><td class="memItemLeft">virtual folly::SemiFuture&lt; std::vector&lt; folly::Unit &gt; &gt;&#160;</td><td class="memItemRight"><a class="el" href="#adf5b1b467367fa75894c265535eb3ac2">inference_set_kv_db_async</a> (const at::Tensor &amp;indices, const at::Tensor &amp;weights, const at::Tensor &amp;count, std::optional&lt; uint32_t &gt; inplace_update_ts)=0</td></tr>
 <tr class="memitem:ac346e4fb361109aa7b64c7ee70582704" id="r_ac346e4fb361109aa7b64c7ee70582704"><td class="memItemLeft">virtual folly::SemiFuture&lt; std::vector&lt; folly::Unit &gt; &gt;&#160;</td><td class="memItemRight"><a class="el" href="#ac346e4fb361109aa7b64c7ee70582704">get_kv_db_async</a> (const at::Tensor &amp;indices, const at::Tensor &amp;weights, const at::Tensor &amp;count)=0</td></tr>
 <tr class="memitem:ada249a81cf619055d68c71d46e250760" id="r_ada249a81cf619055d68c71d46e250760"><td class="memItemLeft">virtual std::optional&lt; at::Tensor &gt;&#160;</td><td class="memItemRight"><a class="el" href="#ada249a81cf619055d68c71d46e250760">contains_keys</a> (const at::Tensor &amp;)</td></tr>
+<tr class="memitem:a043b643b4a354b01ad77b61c0770e8f4" id="r_a043b643b4a354b01ad77b61c0770e8f4"><td class="memItemLeft">virtual std::optional&lt; int64_t &gt;&#160;</td><td class="memItemRight"><a class="el" href="#a043b643b4a354b01ad77b61c0770e8f4">request_dropped_keys</a> (int64_t)</td></tr>
+<tr class="memitem:a2c37a040c873298c88a3ad7ff1436464" id="r_a2c37a040c873298c88a3ad7ff1436464"><td class="memItemLeft">virtual std::optional&lt; at::Tensor &gt;&#160;</td><td class="memItemRight"><a class="el" href="#a2c37a040c873298c88a3ad7ff1436464">take_published_snapshot_dropped_keys</a> (int64_t)</td></tr>
 <tr class="memitem:a9f516adf28eb5af517e13dda7b217c33" id="r_a9f516adf28eb5af517e13dda7b217c33"><td class="memItemLeft">virtual int64_t&#160;</td><td class="memItemRight"><a class="el" href="#a9f516adf28eb5af517e13dda7b217c33">mark_existing_keys</a> (const at::Tensor &amp;indices, const at::Tensor &amp;count, uint32_t inplace_update_ts)=0</td></tr>
 <tr class="memitem:a6ea6cba4fe2f20e3a79aefe4c0a1dae6" id="r_a6ea6cba4fe2f20e3a79aefe4c0a1dae6"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="#a6ea6cba4fe2f20e3a79aefe4c0a1dae6">trigger_feature_evict</a> (std::optional&lt; uint32_t &gt; inplace_update_ts=std::nullopt)=0</td></tr>
 <tr class="memitem:a850d5c94ddabe014ab85a73154bc2506" id="r_a850d5c94ddabe014ab85a73154bc2506"><td class="memItemLeft">virtual size_t&#160;</td><td class="memItemRight"><a class="el" href="#a850d5c94ddabe014ab85a73154bc2506">get_map_used_memsize_in_bytes</a> () const =0</td></tr>
@@ -726,6 +728,34 @@ template&lt;typename weight_type&gt; </div>
 
 </div>
 </div>
+<a id="a043b643b4a354b01ad77b61c0770e8f4" name="a043b643b4a354b01ad77b61c0770e8f4"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a043b643b4a354b01ad77b61c0770e8f4">&#9670;&#160;</a></span>request_dropped_keys()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<div class="memtemplate">
+template&lt;typename weight_type&gt; </div>
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">virtual std::optional&lt; int64_t &gt; request_dropped_keys </td>
+          <td>(</td>
+          <td class="paramtype">int64_t</td>          <td class="paramname"><span class="paramname"><em></em></span></td><td>)</td>
+          <td></td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel virtual">virtual</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>Asks the backend to record which keys the next snapshot to start drops from the rows the store has, and returns the token take_published_snapshot_dropped_keys hands them over for. nullopt when the backend cannot, for example while another snapshot stages. A snapshot that drops more than <span class="tt">max_keys</span> keys hands over none. </p>
+
+</div>
+</div>
 <a id="a97dc5bfa90b30c588d6034e5f0dade79" name="a97dc5bfa90b30c588d6034e5f0dade79"></a>
 <h2 class="memtitle"><span class="permalink"><a href="#a97dc5bfa90b30c588d6034e5f0dade79">&#9670;&#160;</a></span>resume_ongoing_eviction()</h2>
 
@@ -846,6 +876,34 @@ template&lt;typename weight_type&gt; </div>
 </dl>
 
 <p>Implemented in <a class="el" href="classkv__mem_1_1_dram_k_v_inference_embedding.html#ae3d32d5c92b760ca5e7295de11bcf6e9">DramKVInferenceEmbedding&lt; weight_type &gt;</a>.</p>
+
+</div>
+</div>
+<a id="a2c37a040c873298c88a3ad7ff1436464" name="a2c37a040c873298c88a3ad7ff1436464"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a2c37a040c873298c88a3ad7ff1436464">&#9670;&#160;</a></span>take_published_snapshot_dropped_keys()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<div class="memtemplate">
+template&lt;typename weight_type&gt; </div>
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">virtual std::optional&lt; at::Tensor &gt; take_published_snapshot_dropped_keys </td>
+          <td>(</td>
+          <td class="paramtype">int64_t</td>          <td class="paramname"><span class="paramname"><em></em></span></td><td>)</td>
+          <td></td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel virtual">virtual</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>The keys the requested snapshot dropped, as a 1D int64 CPU tensor, handed over once. nullopt when the backend cannot tell, for example when that snapshot failed, has not published, was already taken, or a later snapshot published since. May also name keys that writes made while the snapshot staged added back. </p>
 
 </div>
 </div>
