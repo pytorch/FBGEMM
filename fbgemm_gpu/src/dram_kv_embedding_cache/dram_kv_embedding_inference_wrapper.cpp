@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -250,6 +251,13 @@ std::atomic<int64_t>& hbm_cache_recover_interval_ms() {
 std::atomic<bool>& hbm_cache_serve_during_publish() {
   static std::atomic<bool> enabled{true};
   return enabled;
+}
+
+// Tests only: runs in a post-snapshot sweep after it copies the cache tags
+// and releases the cache lock.
+std::function<void()>& hbm_cache_sweep_hook() {
+  static std::function<void()> hook;
+  return hook;
 }
 
 int64_t round_up(int64_t value, int64_t alignment) {
@@ -900,19 +908,33 @@ class KVHbmRowCache {
     invalidated_ += tags_.numel();
   }
 
-  // Sorted CPU keys of the cached rows, selected and sorted on the host.
-  at::Tensor resident_keys() {
-    std::scoped_lock lock(mutex_);
-    const auto tags = tags_.to(at::kCPU);
-    return std::get<0>(tags.masked_select(tags.ne(kEmptyTag)).sort());
-  }
-
   // Invalidates the cached keys `contains_keys` reports absent from the
   // backend's published snapshot. Without that answer, clears every row.
+  // Lookups wait for the cache lock only while the tags are copied and while
+  // absent keys are invalidated, not while the keys are sorted and checked.
+  // A row admitted after the copy was read from the published snapshot (the
+  // generation rejects earlier reads), so it needs no check.
   void sweep_absent(kv_mem::KVInferenceEmbeddingInterface<uint8_t>& backend) {
-    const auto start = std::chrono::steady_clock::now();
-    const auto keys = resident_keys();
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::time_point from, Clock::time_point to) {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(to - from)
+          .count();
+    };
+    const auto start = Clock::now();
+    at::Tensor tags;
+    {
+      std::scoped_lock lock(mutex_);
+      tags = tags_.to(at::kCPU);
+    }
+    const auto copied = Clock::now();
+    if (const auto& hook = hbm_cache_sweep_hook()) {
+      hook();
+    }
+    const auto keys =
+        std::get<0>(tags.masked_select(tags.ne(kEmptyTag)).sort());
+    const auto sorted = Clock::now();
     const auto present = backend.contains_keys(keys);
+    const auto checked = Clock::now();
     int64_t absent = 0;
     if (present) {
       const auto absent_keys = keys.masked_select(present->logical_not());
@@ -924,18 +946,19 @@ class KVHbmRowCache {
       absent = keys.numel();
       clear();
     }
-    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - start)
-                            .count();
+    const auto end = Clock::now();
     ++sweeps_;
     swept_keys_ += keys.numel();
     swept_absent_ += absent;
-    last_sweep_ms_ = millis;
+    last_sweep_ms_ = ms(start, end);
     LOG(INFO) << "KV HBM row cache on " << device_
               << " swept after a snapshot: " << keys.numel() << " keys, "
               << absent << " invalidated as absent"
               << (present ? "" : " (backend cannot check keys)") << ", "
-              << millis << " ms";
+              << ms(start, end) << " ms (locked copy " << ms(start, copied)
+              << " ms, sort " << ms(copied, sorted) << " ms, check "
+              << ms(sorted, checked) << " ms, invalidate " << ms(checked, end)
+              << " ms)";
   }
 
   // [sweeps, keys checked, keys invalidated, last sweep ms].
@@ -2178,6 +2201,10 @@ void set_kv_hbm_cache_recover_interval_ms_for_testing(int64_t interval_ms) {
 
 void set_kv_hbm_cache_serve_during_publish(bool enabled) {
   hbm_cache_serve_during_publish().store(enabled, std::memory_order_relaxed);
+}
+
+void set_kv_hbm_cache_sweep_hook_for_testing(std::function<void()> hook) {
+  hbm_cache_sweep_hook() = std::move(hook);
 }
 
 void set_kv_lookup_coverage_sample_every_for_testing(int64_t every) {
