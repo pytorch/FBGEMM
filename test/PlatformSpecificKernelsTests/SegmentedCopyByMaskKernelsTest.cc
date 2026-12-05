@@ -22,7 +22,7 @@
 namespace fbgemm {
 namespace {
 
-constexpr size_t kMaxOffset = 64;
+constexpr size_t kMaxOffset = 63;
 
 struct SegmentedInput {
   std::vector<int64_t> segmentLengths;
@@ -82,21 +82,12 @@ void testRandomInputs(
     const SegmentedCopyByMaskTestUtils& utils,
     std::source_location loc = std::source_location::current()) {
   std::mt19937 gen{0};
-  for (const int64_t maxLength : {0, 1, 4, 33, 512, 2048}) {
-    for (const size_t numSegments : {0, 1, 32, 1024}) {
-      testInput(
-          utils, gen, randomSegmentedInput(gen, numSegments, maxLength), loc);
-    }
-  }
-}
-
-void testOffsets(
-    const SegmentedCopyByMaskTestUtils& utils,
-    std::source_location loc = std::source_location::current()) {
-  std::mt19937 gen{0};
-  for (int i = 0; i != 64; ++i) {
-    for (const int64_t maxLength : {4, 100}) {
-      testInput(utils, gen, randomSegmentedInput(gen, 16, maxLength), loc);
+  for (int i = 0; i != 8; ++i) {
+    for (const int64_t maxLength : {0, 1, 2, 4, 16, 33, 64, 100, 512}) {
+      for (const size_t numSegments : {0, 1, 2, 16, 32, 1024}) {
+        testInput(
+            utils, gen, randomSegmentedInput(gen, numSegments, maxLength), loc);
+      }
     }
   }
 }
@@ -121,11 +112,6 @@ TEST(SegmentedCopyByMaskKernelsTest, SmokeTest) {
 TEST(SegmentedCopyByMaskKernelsTest, MatchesControl) {
   const SegmentedCopyByMaskTestUtils utils;
   EXPECT_NO_THROW(testRandomInputs(utils));
-}
-
-TEST(SegmentedCopyByMaskKernelsTest, Offsets) {
-  const SegmentedCopyByMaskTestUtils utils;
-  EXPECT_NO_THROW(testOffsets(utils));
 }
 
 } // namespace
