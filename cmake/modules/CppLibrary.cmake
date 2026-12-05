@@ -105,6 +105,7 @@ function(fbgemm_get_warning_flags)
     -Wdeprecated-this-capture
     -Wdeprecated-copy-with-user-provided-copy
     -Wdeprecated-copy-with-dtor
+    -Wduplicate-enum
     -Wundefined-var-template
     # This flag finds code that only clang accepts. It protects the gcc
     # builds.
