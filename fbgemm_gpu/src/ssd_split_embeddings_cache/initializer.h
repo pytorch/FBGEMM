@@ -52,12 +52,11 @@ class Initializer {
 
       while (!stop_) {
         int64_t i;
-        while (!stop_ &&
-               !consumer_queue_.try_dequeue_until(
-                   i,
-                   std::chrono::steady_clock::now() +
-                       std::chrono::milliseconds(100))) {
-          // loop.
+        if (!consumer_queue_.try_dequeue_until(
+                i,
+                std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(100))) {
+          continue;
         }
         if (stop_) {
           return;
