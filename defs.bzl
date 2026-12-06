@@ -19,6 +19,7 @@ def default_compiler_flags():
             "-Wimplicit-fallthrough",
             "-Wignored-qualifiers",
             "-Wdeprecated-copy-with-dtor",
+            "-Wduplicate-enum",
             "-Wunused-lambda-capture",
             "-Wunreachable-code-break",
             "-Wunreachable-code-loop-increment",
