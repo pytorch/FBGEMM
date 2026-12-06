@@ -696,17 +696,22 @@ class UniqueIndicesTest(unittest.TestCase):
             torch.ops.fbgemm.jagged_hash_size_cumsum(offsets, indices, 0)
 
     @unittest.skipIf(*gpu_unavailable)
-    @unittest.skipIf(torch.version.hip is None, "ROCm launch limit only")
-    def test_jagged_hash_size_cumsum_rejects_overflow_launch(self) -> None:
+    @unittest.skipIf(torch.version.hip is None, "ROCm grid cap only")
+    @optests.dontGenerateOpCheckTests("the operator has no abstract implementation")
+    def test_jagged_hash_size_cumsum_rocm_cap_processes_tail(self) -> None:
         device = torch.accelerator.current_accelerator()
         assert device is not None
-        first_invalid_tables = (2**32 - 2) // 1024 + 1
-        offsets = torch.zeros(
-            first_invalid_tables + 1, dtype=torch.int32, device=device
+        num_features = (2**32 - 2) // 1024 + 1
+        offsets = torch.zeros(num_features + 1, dtype=torch.int32, device=device)
+        offsets[-1] = 1
+        indices = torch.tensor([7], dtype=torch.int32, device=device)
+
+        hash_size_cumsum, hash_size_offsets = torch.ops.fbgemm.jagged_hash_size_cumsum(
+            offsets, indices, 1
         )
-        indices = torch.empty(0, dtype=torch.int32, device=device)
-        with self.assertRaisesRegex(RuntimeError, "exceeds the ROCm launch limit"):
-            torch.ops.fbgemm.jagged_hash_size_cumsum(offsets, indices, 1)
+
+        self.assertEqual(hash_size_cumsum[-2:].tolist(), [0, 8])
+        self.assertEqual(int(hash_size_offsets[-1]), num_features)
 
     @unittest.skipIf(*gpu_unavailable)
     def test_jagged_unique_indices_zch_huge_hash_size(self) -> None:

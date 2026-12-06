@@ -617,27 +617,26 @@ __global__ __launch_bounds__(kMaxThreads) void compute_hash_size_kernel(
   __shared__ typename BlockReduce::TempStorage temp_storage_max;
 
   const auto tid = threadIdx.x;
-  const auto bid = blockIdx.x;
+  for (int64_t bid = blockIdx.x; bid < hash_size.size(0); bid += gridDim.x) {
+    const auto offset_begin = bid * batch_size;
+    const auto offset_end = (bid + 1) * batch_size;
+    const auto index_begin = offsets[offset_begin];
+    const auto index_end = offsets[offset_end];
 
-  const auto offset_begin = bid * batch_size;
-  const auto offset_end = (bid + 1) * batch_size;
-  const auto index_begin = offsets[offset_begin];
-  const auto index_end = offsets[offset_end];
+    if (index_begin != index_end) {
+      index_t t_max = min_value;
+      for (index_t i = (index_begin + tid); i < index_end; i += kMaxThreads) {
+        const index_t value = indices[i];
+        t_max = (value > t_max) ? value : t_max;
+      }
 
-  if (index_begin == index_end) {
-    return;
-  }
-
-  index_t t_max = min_value;
-  for (index_t i = (index_begin + tid); i < index_end; i += kMaxThreads) {
-    const index_t value = indices[i];
-    t_max = (value > t_max) ? value : t_max;
-  }
-
-  index_t block_max =
-      BlockReduce(temp_storage_max).Reduce(t_max, Max<index_t>());
-  if (tid == 0) {
-    hash_size[bid] = block_max + 1;
+      const index_t block_max =
+          BlockReduce(temp_storage_max).Reduce(t_max, Max<index_t>());
+      if (tid == 0) {
+        hash_size[bid] = block_max + 1;
+      }
+    }
+    __syncthreads();
   }
 }
 
@@ -654,33 +653,27 @@ std::tuple<Tensor, Tensor> jagged_hash_size_cumsum_cuda(
       T > 0,
       "jagged_hash_size_cumsum: batch_size must not exceed the number of "
       "offset intervals");
-#ifdef USE_ROCM
-  TORCH_CHECK(
-      T <= utils::cuda::kMaxThreadsPerLaunch / kMaxThreads,
-      "jagged_hash_size_cumsum: table count ",
-      T,
-      " with ",
-      kMaxThreads,
-      " threads per table exceeds the ROCm launch limit");
-#endif
   Tensor hash_size = at::zeros({T}, offsets.options());
 
   using at::RestrictPtrTraits;
 
-  AT_DISPATCH_INDEX_TYPES(indices.scalar_type(), "compute_hash_size", ([&] {
-                            FBGEMM_LAUNCH_KERNEL(
-                                (compute_hash_size_kernel<
-                                    index_t,
-                                    std::numeric_limits<index_t>::min()>),
-                                T,
-                                kMaxThreads,
-                                0,
-                                at::cuda::getCurrentCUDAStream(),
-                                PTA_B(offsets, index_t, 1, 32),
-                                PTA_B(indices, index_t, 1, 32),
-                                batch_size,
-                                PTA_B(hash_size, index_t, 1, 32));
-                          }));
+  AT_DISPATCH_INDEX_TYPES(
+      indices.scalar_type(), "compute_hash_size", ([&] {
+        const auto num_blocks = utils::cuda::cap_grid_dim_x(
+            T, kMaxThreads, at::cuda::getCurrentCUDAStream());
+        FBGEMM_LAUNCH_KERNEL(
+            (compute_hash_size_kernel<
+                index_t,
+                std::numeric_limits<index_t>::min()>),
+            num_blocks,
+            kMaxThreads,
+            0,
+            at::cuda::getCurrentCUDAStream(),
+            PTA_B(offsets, index_t, 1, 32),
+            PTA_B(indices, index_t, 1, 32),
+            batch_size,
+            PTA_B(hash_size, index_t, 1, 32));
+      }));
 
   Tensor hash_size_cumsum;
   hash_size_cumsum = asynchronous_complete_cumsum_gpu(hash_size);
