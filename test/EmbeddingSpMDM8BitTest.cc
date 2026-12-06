@@ -6,6 +6,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
 #include <random>
 
 #include <gtest/gtest.h>
@@ -78,6 +82,66 @@ INSTANTIATE_TEST_SUITE_P(
             UNMATCHED_NUM_INDICES_AND_LENGTHS_SUM),
         ::testing::Values(FLOAT, FLOAT16, BFLOAT16),
         ::testing::Values(DISPATCH_DEFAULT, DISPATCH_AUTOVEC)));
+
+TEST(EmbeddingSpMDM8BitTest, LegacyBfloat16HalfwayRounding) {
+  const array<pair<uint32_t, uint16_t>, 6> cases = {
+      {{0x3f807fff, 0x3f80},
+       {0x3f808000, 0x3f81},
+       {0x3f808001, 0x3f81},
+       {0x3f818000, 0x3f82},
+       {0xbf808000, 0xbf81},
+       {0xbf818000, 0xbf82}}};
+  constexpr bfloat16 sentry{0xbeef};
+  for (const int block_size : {1, 4, 5, 7, 8, 9, 12, 15, 16, 17}) {
+    const int stride = block_size + 2 * sizeof(float);
+    for (const auto& [bits, expected] : cases) {
+      vector<uint8_t> input(stride, 0);
+      const float scale = 1.0f;
+      const float bias = bit_cast<float>(bits);
+      memcpy(input.data() + block_size, &scale, sizeof(scale));
+      memcpy(input.data() + block_size + sizeof(scale), &bias, sizeof(bias));
+      vector<bfloat16> expected_output(stride, sentry);
+      fill_n(expected_output.data(), block_size, bfloat16{expected});
+      for (const bool no_bag : {false, true}) {
+        for (const bool normalize : {false, true}) {
+          const int32_t index_size = !no_bag && normalize ? 2 : 1;
+          const int32_t indices[] = {0, 0};
+          const int32_t offsets[] = {0, index_size};
+          vector<bfloat16> output(stride, sentry);
+          SCOPED_TRACE(
+              testing::Message()
+              << "block_size=" << block_size << " bits=" << bits
+              << " no_bag=" << no_bag << " normalize=" << normalize);
+          const auto kernel = GenerateEmbeddingSpMDMWithStrides<
+              uint8_t,
+              int32_t,
+              int32_t,
+              bfloat16>(
+              block_size,
+              /*has_weight=*/false,
+              normalize,
+              /*prefetch=*/0,
+              /*is_weight_positional=*/false,
+              /*use_offsets=*/true,
+              /*output_stride=*/stride,
+              /*input_stride=*/stride,
+              /*scale_bias_last=*/true,
+              no_bag);
+          ASSERT_TRUE(kernel(
+              /*output_size=*/1,
+              index_size,
+              /*data_size=*/1,
+              input.data(),
+              indices,
+              offsets,
+              /*weights=*/nullptr,
+              output.data()));
+          EXPECT_EQ(output, expected_output);
+        }
+      }
+    }
+  }
+}
 
 TEST_P(Fused8BitRowwiseEmbeddingLookupTest, basicTest) {
   vector<vector<int>> inputs(GetInputs_());
