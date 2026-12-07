@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include "./FbgemmBuild.h" // @manual
+#include "./UtilsAvx2.h" // @manual
 
 /// @defgroup fbgemm-quant-utils-avx2 Quantization Utilities (AVX2)
 ///
@@ -49,6 +50,24 @@ void FusedNBitRowwiseQuantizedSBHalfToFloatOrHalfNeon(
     size_t input_rows,
     int input_columns,
     OutputType* output);
+
+/// NEON counterpart of requantizeOutputProcessingAvx2, with byte-identical
+/// output.
+template <
+    bool A_SYMMETRIC,
+    bool B_SYMMETRIC,
+    QuantizationGranularity Q_GRAN,
+    bool HAS_BIAS,
+    bool FUSE_RELU,
+    typename BIAS_TYPE = std::int32_t,
+    bool DIRECT = false>
+FBGEMM_API void requantizeOutputProcessingNeon(
+    std::uint8_t* out,
+    const std::int32_t* inp,
+    const block_type_t& block,
+    int ld_out,
+    int ld_in,
+    const requantizationParams_t<BIAS_TYPE>& r);
 
 } // namespace fbgemm
 

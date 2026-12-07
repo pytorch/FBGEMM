@@ -22,6 +22,7 @@
 #include "./FbgemmI8Spmdm.h" // @manual
 #include "./FloatConversion.h" // @manual
 #include "./QuantUtilsAvx2.h" // @manual
+#include "./QuantUtilsNeon.h" // @manual
 #include "./Types.h" // @manual
 #include "./Utils.h" // @manual
 
