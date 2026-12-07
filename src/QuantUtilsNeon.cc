@@ -20,10 +20,12 @@
 
 #include <algorithm> //for std::min/std::max
 #include <cassert> //for assert
+#include <cfenv>
 #include <cfloat> // for FLT_MAX
 #include <cmath> //for nearbyint
 #include <cstring> //for memcpy
 #include <limits> //for numeric_limits
+#include <type_traits>
 #include "fbgemm/FloatConversion.h"
 #include "fbgemm/QuantUtilsNeon.h"
 #include "fbgemm/Types.h"
@@ -92,6 +94,354 @@ void FindMinMax(const float* m, float* min, float* max, int64_t len) {
 
   FindMinMaxImpl_f32(m, min, max, static_cast<uint64_t>(len));
 }
+
+// Loads n (1 to 4) lanes and zeroes the rest, so the column tail runs the
+// same vector arithmetic as the main loop without reading past the row.
+static inline int32x4_t loadS32(const int32_t* p, int n) {
+  if (n == 4) {
+    return vld1q_s32(p);
+  }
+#if HAVE_SVE
+  return svget_neonq(svld1_s32(svwhilelt_b32_s32(0, n), p));
+#else
+  int32_t buf[4] = {};
+  std::memcpy(buf, p, n * sizeof(int32_t));
+  return vld1q_s32(buf);
+#endif
+}
+
+static inline float32x4_t loadF32(const float* p, int n) {
+  if (n == 4) {
+    return vld1q_f32(p);
+  }
+#if HAVE_SVE
+  return svget_neonq(svld1_f32(svwhilelt_b32_s32(0, n), p));
+#else
+  float buf[4] = {};
+  std::memcpy(buf, p, n * sizeof(float));
+  return vld1q_f32(buf);
+#endif
+}
+
+// Requantizes the n columns of row i that start at column j, up to and
+// including the conversion back to int32. inp points at element (i, j).
+template <
+    bool A_SYMMETRIC,
+    bool B_SYMMETRIC,
+    QuantizationGranularity Q_GRAN,
+    bool HAS_BIAS,
+    typename BIAS_TYPE,
+    bool DIRECT,
+    bool ROUND_TO_NEAREST>
+static inline int32x4_t requantize4(
+    const int32_t* inp,
+    int64_t i,
+    int64_t j,
+    int n,
+    const block_type_t& block,
+    const requantizationParams_t<BIAS_TYPE>& r,
+    int32x4_t row_offset_v,
+    float32x4_t multiplier_v,
+    float32x4_t act_times_w_rcp_v) {
+  int32x4_t x_v = loadS32(inp, n);
+
+  if constexpr (!A_SYMMETRIC) {
+    const int32_t* col_offsets =
+        r.col_offsets + j + (DIRECT ? i * block.col_size : 0);
+    x_v = vsubq_s32(x_v, vmulq_n_s32(loadS32(col_offsets, n), r.A_zero_point));
+  }
+
+  if constexpr (!B_SYMMETRIC) {
+    if constexpr (Q_GRAN == QuantizationGranularity::OUT_CHANNEL) {
+      row_offset_v = vmulq_n_s32(
+          loadS32(r.B_zero_point + j, n), r.row_offsets[i - block.row_start]);
+    }
+    x_v = vsubq_s32(x_v, row_offset_v);
+  }
+
+  float32x4_t xf_v;
+  if constexpr (HAS_BIAS && std::is_same_v<BIAS_TYPE, float>) {
+    const float32x4_t bias_v = loadF32(r.bias + j, n);
+    float32x4_t x_bias_v;
+    if constexpr (Q_GRAN == QuantizationGranularity::OUT_CHANNEL) {
+      x_bias_v = vdivq_f32(bias_v, loadF32(r.act_times_w_scale + j, n));
+    } else {
+      x_bias_v = vmulq_f32(bias_v, act_times_w_rcp_v);
+    }
+    xf_v = vaddq_f32(vcvtq_f32_s32(x_v), x_bias_v);
+  } else {
+    if constexpr (HAS_BIAS) {
+      x_v = vaddq_s32(x_v, loadS32(r.bias + j, n));
+    }
+    xf_v = vcvtq_f32_s32(x_v);
+  }
+
+  float32x4_t x_scaled_v;
+  if constexpr (Q_GRAN == QuantizationGranularity::OUT_CHANNEL) {
+    x_scaled_v = vmulq_f32(xf_v, loadF32(r.C_multiplier + j, n));
+  } else {
+    x_scaled_v = vmulq_f32(xf_v, multiplier_v);
+  }
+
+  // CVTPS2DQ rounds in the current rounding mode and returns INT32_MIN for NaN
+  // and for values outside int32. Testing the range before rounding is exact:
+  // every float within an ulp of +-2^31 is an integer.
+  int32x4_t x_rounded_v;
+  if constexpr (ROUND_TO_NEAREST) {
+    x_rounded_v = vcvtnq_s32_f32(x_scaled_v);
+  } else {
+    x_rounded_v = vcvtq_s32_f32(vrndiq_f32(x_scaled_v));
+  }
+  return vbslq_s32(
+      vcaltq_f32(x_scaled_v, vdupq_n_f32(0x1p31f)),
+      x_rounded_v,
+      vdupq_n_s32(std::numeric_limits<int32_t>::min()));
+}
+
+// PACKSSDW, PADDSW with the zero point, PACKUSWB, then the ReLU clamp.
+template <bool FUSE_RELU>
+static inline uint8x8_t packToUint8(
+    int32x4_t lo,
+    int32x4_t hi,
+    int16x8_t C_zero_point_s16_v,
+    uint8x8_t C_zero_point_u8_v) {
+  const int16x8_t packed_v = vqaddq_s16(
+      vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi)), C_zero_point_s16_v);
+  const uint8x8_t out_v = vqmovun_s16(packed_v);
+  if constexpr (FUSE_RELU) {
+    return vmax_u8(out_v, C_zero_point_u8_v);
+  }
+  return out_v;
+}
+
+template <
+    bool A_SYMMETRIC,
+    bool B_SYMMETRIC,
+    QuantizationGranularity Q_GRAN,
+    bool HAS_BIAS,
+    bool FUSE_RELU,
+    typename BIAS_TYPE,
+    bool DIRECT,
+    bool ROUND_TO_NEAREST>
+static void requantizeOutputProcessingNeonImpl(
+    uint8_t* out,
+    const int32_t* inp,
+    const block_type_t& block,
+    int ld_out,
+    int ld_in,
+    const requantizationParams_t<BIAS_TYPE>& r) {
+  int quant_param_idx = 0;
+  if constexpr (Q_GRAN == QuantizationGranularity::GROUP) {
+    int ncol_per_group = r.ncols / r.groups;
+    quant_param_idx = block.col_start / ncol_per_group;
+  }
+  const float32x4_t multiplier_v = vdupq_n_f32(r.C_multiplier[quant_param_idx]);
+
+  float32x4_t act_times_w_rcp_v = vdupq_n_f32(0.0f);
+  if constexpr (
+      HAS_BIAS && std::is_same_v<BIAS_TYPE, float> &&
+      Q_GRAN != QuantizationGranularity::OUT_CHANNEL) {
+    act_times_w_rcp_v = vdupq_n_f32(
+        static_cast<float>(1.0 / r.act_times_w_scale[quant_param_idx]));
+  }
+
+  assert(
+      (A_SYMMETRIC == (r.A_zero_point == 0)) &&
+      "A_SYMMETRIC == true if and only if A_zero_point == 0");
+  assert(
+      (B_SYMMETRIC ==
+       ((Q_GRAN == QuantizationGranularity::TENSOR && r.B_zero_point[0] == 0) ||
+        r.row_offsets == nullptr)) &&
+      "B_SYMMETRIC == true if and only if B_zero_point == 0 "
+      "or r.row_offsets == nullptr");
+  assert(
+      (HAS_BIAS == (r.bias != nullptr)) &&
+      "HAS_BIAS == true if and only if bias != nullptr");
+
+  const int16x8_t C_zero_point_s16_v =
+      vdupq_n_s16(static_cast<int16_t>(r.C_zero_point));
+  const uint8x8_t C_zero_point_u8_v =
+      vdup_n_u8(static_cast<uint8_t>(r.C_zero_point));
+  const int32x4_t zero_v = vdupq_n_s32(0);
+
+  constexpr int VLEN = 4;
+  const int64_t col_end = block.col_start + block.col_size;
+  for (int64_t i = block.row_start; i < block.row_start + block.row_size; ++i) {
+    int32_t row_offset = 0;
+    if constexpr (
+        !B_SYMMETRIC && Q_GRAN != QuantizationGranularity::OUT_CHANNEL) {
+      row_offset = static_cast<int32_t>(
+          static_cast<uint32_t>(r.row_offsets[i - block.row_start]) *
+          static_cast<uint32_t>(r.B_zero_point[quant_param_idx]));
+    }
+    const int32x4_t row_offset_v = vdupq_n_s32(row_offset);
+    uint8_t* out_row = out + i * ld_out;
+
+    auto requantize = [&](int64_t j, int n) {
+      return requantize4<
+          A_SYMMETRIC,
+          B_SYMMETRIC,
+          Q_GRAN,
+          HAS_BIAS,
+          BIAS_TYPE,
+          DIRECT,
+          ROUND_TO_NEAREST>(
+          inp + (i - block.row_start) * ld_in + (j - block.col_start),
+          i,
+          j,
+          n,
+          block,
+          r,
+          row_offset_v,
+          multiplier_v,
+          act_times_w_rcp_v);
+    };
+
+    int64_t j = block.col_start;
+    for (; j + 4 * VLEN <= col_end; j += 4 * VLEN) {
+      const uint8x8_t lo_v = packToUint8<FUSE_RELU>(
+          requantize(j, VLEN),
+          requantize(j + VLEN, VLEN),
+          C_zero_point_s16_v,
+          C_zero_point_u8_v);
+      const uint8x8_t hi_v = packToUint8<FUSE_RELU>(
+          requantize(j + 2 * VLEN, VLEN),
+          requantize(j + 3 * VLEN, VLEN),
+          C_zero_point_s16_v,
+          C_zero_point_u8_v);
+      vst1q_u8(out_row + j, vcombine_u8(lo_v, hi_v));
+    }
+
+    for (; j + VLEN <= col_end; j += VLEN) {
+      const uint32_t packed = vget_lane_u32(
+          vreinterpret_u32_u8(
+              packToUint8<FUSE_RELU>(
+                  requantize(j, VLEN),
+                  zero_v,
+                  C_zero_point_s16_v,
+                  C_zero_point_u8_v)),
+          0);
+      std::memcpy(out_row + j, &packed, VLEN);
+    }
+
+    const int remainder = static_cast<int>(col_end - j);
+    if (remainder > 0) {
+      const uint8x8_t packed_v = packToUint8<FUSE_RELU>(
+          requantize(j, remainder),
+          zero_v,
+          C_zero_point_s16_v,
+          C_zero_point_u8_v);
+#if HAVE_SVE
+      svst1_u8(
+          svwhilelt_b8_s32(0, remainder),
+          out_row + j,
+          svset_neonq_u8(svundef_u8(), vcombine_u8(packed_v, packed_v)));
+#else
+      alignas(8) uint8_t packed[8];
+      vst1_u8(packed, packed_v);
+      std::memcpy(out_row + j, packed, remainder);
+#endif
+    }
+  }
+}
+
+template <
+    bool A_SYMMETRIC,
+    bool B_SYMMETRIC,
+    QuantizationGranularity Q_GRAN,
+    bool HAS_BIAS,
+    bool FUSE_RELU,
+    typename BIAS_TYPE,
+    bool DIRECT>
+void requantizeOutputProcessingNeon(
+    uint8_t* out,
+    const int32_t* inp,
+    const block_type_t& block,
+    int ld_out,
+    int ld_in,
+    const requantizationParams_t<BIAS_TYPE>& r) {
+  // FCVTNS covers the default rounding mode; any other mode needs FRINTI,
+  // which competes with the conversions for the same SIMD pipes.
+  if (std::fegetround() == FE_TONEAREST) [[likely]] {
+    requantizeOutputProcessingNeonImpl<
+        A_SYMMETRIC,
+        B_SYMMETRIC,
+        Q_GRAN,
+        HAS_BIAS,
+        FUSE_RELU,
+        BIAS_TYPE,
+        DIRECT,
+        true>(out, inp, block, ld_out, ld_in, r);
+  } else {
+    requantizeOutputProcessingNeonImpl<
+        A_SYMMETRIC,
+        B_SYMMETRIC,
+        Q_GRAN,
+        HAS_BIAS,
+        FUSE_RELU,
+        BIAS_TYPE,
+        DIRECT,
+        false>(out, inp, block, ld_out, ld_in, r);
+  }
+}
+
+#define INSTANTIATE_REQUANTIZE_NEON(A_SYM, B_SYM, Q_GRAN, BIAS, RELU) \
+  INSTANTIATE_REQUANTIZE_NEON_BIAS_TYPE(                              \
+      A_SYM, B_SYM, Q_GRAN, BIAS, RELU, float)                        \
+  INSTANTIATE_REQUANTIZE_NEON_BIAS_TYPE(                              \
+      A_SYM, B_SYM, Q_GRAN, BIAS, RELU, int32_t)
+
+#define INSTANTIATE_REQUANTIZE_NEON_BIAS_TYPE(            \
+    A_SYM, B_SYM, Q_GRAN, BIAS, RELU, BIAS_TYPE)          \
+  INSTANTIATE_REQUANTIZE_NEON_DIRECT(                     \
+      A_SYM, B_SYM, Q_GRAN, BIAS, RELU, BIAS_TYPE, false) \
+  INSTANTIATE_REQUANTIZE_NEON_DIRECT(                     \
+      A_SYM, B_SYM, Q_GRAN, BIAS, RELU, BIAS_TYPE, true)
+
+#define INSTANTIATE_REQUANTIZE_NEON_DIRECT(                \
+    A_SYM, B_SYM, Q_GRAN, BIAS, RELU, BIAS_TYPE, DIRECT)   \
+  template FBGEMM_API void requantizeOutputProcessingNeon< \
+      A_SYM,                                               \
+      B_SYM,                                               \
+      Q_GRAN,                                              \
+      BIAS,                                                \
+      RELU,                                                \
+      BIAS_TYPE,                                           \
+      DIRECT>(                                             \
+      uint8_t* out,                                        \
+      const int32_t* inp,                                  \
+      const block_type_t& block,                           \
+      int ld_out,                                          \
+      int ld_in,                                           \
+      const requantizationParams_t<BIAS_TYPE>& r);
+
+#define INSTANTIATE_A_SYM_NEON(B_SYM, Q_GRAN, BIAS, RELU)      \
+  INSTANTIATE_REQUANTIZE_NEON(true, B_SYM, Q_GRAN, BIAS, RELU) \
+  INSTANTIATE_REQUANTIZE_NEON(false, B_SYM, Q_GRAN, BIAS, RELU)
+
+#define INSTANTIATE_B_SYM_NEON(Q_GRAN, BIAS, RELU) \
+  INSTANTIATE_A_SYM_NEON(true, Q_GRAN, BIAS, RELU) \
+  INSTANTIATE_A_SYM_NEON(false, Q_GRAN, BIAS, RELU)
+
+#define INSTANTIATE_Q_GRANS_NEON(BIAS, RELU)                          \
+  INSTANTIATE_B_SYM_NEON(QuantizationGranularity::TENSOR, BIAS, RELU) \
+  INSTANTIATE_B_SYM_NEON(QuantizationGranularity::GROUP, BIAS, RELU)  \
+  INSTANTIATE_B_SYM_NEON(QuantizationGranularity::OUT_CHANNEL, BIAS, RELU)
+
+#define INSTANTIATE_BIAS_NEON(RELU)    \
+  INSTANTIATE_Q_GRANS_NEON(true, RELU) \
+  INSTANTIATE_Q_GRANS_NEON(false, RELU)
+
+INSTANTIATE_BIAS_NEON(true)
+INSTANTIATE_BIAS_NEON(false)
+
+#undef INSTANTIATE_BIAS_NEON
+#undef INSTANTIATE_Q_GRANS_NEON
+#undef INSTANTIATE_B_SYM_NEON
+#undef INSTANTIATE_A_SYM_NEON
+#undef INSTANTIATE_REQUANTIZE_NEON_DIRECT
+#undef INSTANTIATE_REQUANTIZE_NEON_BIAS_TYPE
+#undef INSTANTIATE_REQUANTIZE_NEON
 
 #if HAVE_SVE
 
