@@ -52,17 +52,16 @@ std::vector<Tensor> permute_multi_embedding_function_cpu(
             permutes_contig->const_data_ptr<int32_t>();
         const int64_t permutes_stride = permutes_contig->stride(0);
         at::parallel_for(0, B, 0, [&](int32_t start, int32_t end) {
-          int32_t in_tensor, out_tensor, in_offset, out_offset, length,
-              next = 0;
+          int32_t in_tensor, out_tensor, in_offset, out_offset, length;
           for (const auto i : c10::irange(permutes.size(0))) {
             const int32_t* __restrict__ pp =
                 permutes_base + i * permutes_stride;
+            const int32_t next = reverse_permute ? pp[PermuteParam::next] : 0;
             if (reverse_permute) {
               out_tensor = pp[PermuteParam::in_tensor];
               in_tensor = pp[PermuteParam::out_tensor];
               out_offset = pp[PermuteParam::in_offset];
               in_offset = pp[PermuteParam::out_offset];
-              next = pp[PermuteParam::next];
             } else {
               in_tensor = pp[PermuteParam::in_tensor];
               out_tensor = pp[PermuteParam::out_tensor];
