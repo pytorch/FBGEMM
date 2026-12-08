@@ -478,7 +478,7 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
           }
           row_valid_v[inner_i] = final_valid;
         }
-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || (defined(USE_ROCM) && defined(__gfx950__))
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || (defined(USE_ROCM) && (defined(__gfx950__) || defined(__gfx1250__)))
         #pragma unroll
         for (int32_t inner_i = 0; inner_i < kRowUnroll; inner_i++) {
           const int32_t i = outer_i + inner_i;
