@@ -39,6 +39,7 @@ torch.ops.import_module("fbgemm_gpu.sparse_ops")
 no_long_tests: bool = False
 
 
+# pyrefly: ignore [bad-argument-type]
 @optests.generate_opcheck_tests(fast=True)
 class TestFusedNBitRowwiseQuantizationConversion(unittest.TestCase):
     # pyrefly: ignore [bad-argument-type]
