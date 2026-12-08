@@ -34,6 +34,7 @@ else:
     )
 
 
+# pyrefly: ignore [bad-argument-type]
 @optests.generate_opcheck_tests()
 class TestFP8RowwiseQuantizationConversion(unittest.TestCase):
     enable_logging: bool = False

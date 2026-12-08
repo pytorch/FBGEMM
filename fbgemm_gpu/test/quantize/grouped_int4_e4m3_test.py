@@ -71,6 +71,7 @@ def sample_rows(dim: int, dtype: torch.dtype) -> torch.Tensor:
     return rows.to(dtype)
 
 
+# pyrefly: ignore [bad-argument-type]
 @optests.generate_opcheck_tests(fast=True)
 class GroupedInt4E4M3Test(unittest.TestCase):
     def test_packed_rows_match_reference(self) -> None:

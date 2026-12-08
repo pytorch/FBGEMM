@@ -39,6 +39,7 @@ class IndicesParams:
     offset_dtype: torch.dtype | None = None
 
     @classmethod
+    # pyrefly: ignore [not-a-type]
     def from_dict(cls, data: dict[str, Any]) -> "IndicesParams":
         if not isinstance(data["heavy_hitters"], torch.Tensor):
             data["heavy_hitters"] = torch.tensor(
@@ -52,6 +53,7 @@ class IndicesParams:
     def from_json(cls, data: str) -> "IndicesParams":
         return cls.from_dict(json.loads(data))
 
+    # pyrefly: ignore [not-a-type]
     def dict(self) -> dict[str, Any]:
         # https://stackoverflow.com/questions/73735974/convert-dataclass-of-dataclass-to-json-string
         tmp = dataclasses.asdict(self)
@@ -99,6 +101,7 @@ class BatchParams:
     Bs: list[int] | None = None
 
     @classmethod
+    # pyrefly: ignore [not-a-type]
     def from_dict(cls, data: dict[str, Any]) -> "BatchParams":
         return cls(**data)
 
@@ -106,6 +109,7 @@ class BatchParams:
     def from_json(cls, data: str) -> "BatchParams":
         return cls.from_dict(json.loads(data))
 
+    # pyrefly: ignore [not-a-type]
     def dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
 
@@ -140,6 +144,7 @@ class PoolingParams:
     Ls: list[float] | None = None
 
     @classmethod
+    # pyrefly: ignore [not-a-type]
     def from_dict(cls, data: dict[str, Any]) -> "PoolingParams":
         return cls(**data)
 
@@ -147,6 +152,7 @@ class PoolingParams:
     def from_json(cls, data: str) -> "PoolingParams":
         return cls.from_dict(json.loads(data))
 
+    # pyrefly: ignore [not-a-type]
     def dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
 
