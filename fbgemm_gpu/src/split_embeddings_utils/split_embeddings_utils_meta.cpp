@@ -36,9 +36,44 @@ get_infos_metadata_meta(Tensor /*unused*/, int64_t /*B*/, int64_t /*T*/) {
   return {-1, -1};
 }
 
+std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor>
+transpose_embedding_input_pooled_meta(
+    Tensor /*hash_size_cumsum*/,
+    int64_t total_hash_size_bits,
+    Tensor indices,
+    Tensor /*offsets*/,
+    const std::optional<Tensor>& per_sample_weights,
+    const std::optional<Tensor>& /*vbe_b_t_map*/,
+    int64_t /*info_B_num_bits*/,
+    int64_t /*info_B_mask*/,
+    bool narrow_sort_keys,
+    const std::optional<Tensor>& /*vbe_B_offsets*/) {
+  auto infos = at::empty_like(indices, indices.options().dtype(at::kInt));
+  const auto key_dtype = narrow_sort_keys &&
+          indices.scalar_type() == at::kLong && total_hash_size_bits > 0 &&
+          total_hash_size_bits <= 31
+      ? at::kInt
+      : indices.scalar_type();
+  auto runs = at::empty_like(indices, indices.options().dtype(key_dtype));
+  auto num_runs = at::empty({1}, infos.options());
+  auto cumulative =
+      at::empty_symint({indices.sym_numel() + 1}, infos.options());
+  return {
+      infos,
+      runs,
+      num_runs,
+      cumulative,
+      per_sample_weights.has_value()
+          ? at::empty_like(*per_sample_weights)
+          : at::empty({0}, indices.options().dtype(at::kFloat))};
+}
+
 } // namespace
 
 TORCH_LIBRARY_IMPL(fbgemm, Meta, m) {
+  m.impl(
+      "transpose_embedding_input_pooled",
+      &transpose_embedding_input_pooled_meta);
   m.impl("generate_vbe_metadata", &generate_vbe_metadata_meta);
   m.impl("get_infos_metadata", &get_infos_metadata_meta);
 }
