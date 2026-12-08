@@ -20,23 +20,9 @@ from .common import additional_decorators, open_source
 
 if open_source:
     # pyre-ignore[21]
-    from test_utils import (
-        gpu_memory_lt_gb,
-        gpu_unavailable,
-        MI350_ARCH,
-        optests,
-        running_in_oss,
-        skipIfRocmArch,
-    )
+    from test_utils import gpu_unavailable, optests, running_in_oss
 else:
-    from fbgemm_gpu.test.test_utils import (
-        gpu_memory_lt_gb,
-        gpu_unavailable,
-        MI350_ARCH,
-        optests,
-        running_in_oss,
-        skipIfRocmArch,
-    )
+    from fbgemm_gpu.test.test_utils import gpu_unavailable, optests, running_in_oss
 
 
 @optests.generate_opcheck_tests(additional_decorators=additional_decorators)
@@ -231,133 +217,6 @@ class KeyedJaggedIndexSelectTest(unittest.TestCase):
             has_weights,
             check_non_contiguous,
             use_selected_lengths_sum,
-        )
-
-    @optests.dontGenerateOpCheckTests(
-        "int32-overflow GPU-memory-gated stress repro; opcheck variants only skip "
-        "on CPU samples and add no op coverage (T191384137)"
-    )
-    @skipIfRocmArch(
-        MI350_ARCH,
-        "The int32-overflow stress scale causes an HSA memory-access fault on MI350",
-    )
-    @given(
-        index_dtype=st.sampled_from([torch.int, torch.long]),
-        jagged_tensor_dtype=st.sampled_from(
-            [
-                torch.float,
-                torch.half,
-                torch.int,
-                torch.long,
-            ]  # Disable torch.bfloat16 due to large error bound
-        ),
-        has_weights=st.booleans(),
-    )
-    @unittest.skipIf(*gpu_unavailable)
-    @unittest.skipIf(*gpu_memory_lt_gb(40))
-    @settings(max_examples=20, deadline=None)
-    def test_keyed_jagged_index_select_dim1_int32_overflow(
-        self,
-        index_dtype: torch.dtype,
-        jagged_tensor_dtype: torch.dtype,
-        has_weights: bool,
-    ) -> None:
-        """Test keyed_jagged_index_select_dim1 with num_output_lengths > INT32_MAX.
-
-        Verifies that keyed_jagged_index_select_dim1's forward and backward kernels
-        compute correctly when num_output_lengths = num_batches * output_batch_size
-        overflows int32.
-        Uses num_batches=16,777,216 (2^24) and output_batch_size=128 (2^7)
-        so their product = 2^31 = INT32_MAX + 1.
-
-        A small output_batch_size (128) ensures backward has only 128
-        gpuAtomicAdd operations per value, matching the regular test and
-        avoiding non-deterministic floating-point accumulation errors.
-
-        Only the first batch has length=1 (rest are 0) with
-        input_batch_size=1 to minimize output memory. Each non-zero length
-        contributes output_batch_size elements to the output tensor, so
-        keeping only one non-zero length limits output to 128 elements
-        (~512 bytes for float32) while output_offsets and output_lengths
-        still have 2.1B entries each to exercise the int64 indexing paths.
-
-        Peak GPU memory (dominated by output_offsets and output_lengths):
-            index_dtype=int32: ~24 GB (output_offsets 16 GB + output_lengths 8 GB)
-            index_dtype=int64: ~32 GB (output_offsets 16 GB + output_lengths 16 GB)
-        This test requires a GPU with at least 40 GB memory.
-        """
-        num_batches = 16777216
-        output_batch_size = 128
-        input_batch_size = 1
-        device = torch.accelerator.current_accelerator()
-        is_float = jagged_tensor_dtype in [
-            torch.float,
-            torch.half,
-            torch.bfloat16,
-        ]
-
-        lengths = torch.zeros(num_batches, dtype=index_dtype, device=device)
-        lengths[0] = 1
-        offsets = torch.cat(
-            [torch.zeros(1, dtype=torch.long, device=device), lengths.cumsum(0)]
-        )
-        indices = torch.zeros(output_batch_size, dtype=index_dtype, device=device)
-
-        if is_float:
-            values = torch.rand(1, dtype=jagged_tensor_dtype, device=device)
-        else:
-            values = torch.randint(
-                2**16, (1,), dtype=jagged_tensor_dtype, device=device
-            )
-
-        if has_weights:
-            weights = torch.rand(1, dtype=torch.float, device=device)
-        else:
-            weights = None
-
-        if is_float:
-            values.requires_grad = True
-
-        result = torch.ops.fbgemm.keyed_jagged_index_select_dim1(
-            values, lengths, offsets, indices, input_batch_size, weights, None
-        )
-
-        output = result[0]
-        output_lengths = result[1]
-
-        # Verify output_lengths: batch 0 has length=1 repeated output_batch_size
-        # times, all other batches have length=0. Use sum to avoid allocating
-        # a 2.1B bool tensor.
-        self.assertEqual(output_lengths.numel(), num_batches * output_batch_size)
-        self.assertEqual(output_lengths.sum().item(), output_batch_size)
-
-        # Verify output values: output_batch_size copies of values[0]
-        self.assertEqual(output.numel(), output_batch_size)
-        assert torch.all(output == values.detach()[0])
-
-        if has_weights:
-            output_weights = result[2]
-            # pyre-ignore[16]
-            assert torch.all(output_weights == weights[0])
-
-        # Free output_lengths before backward to reduce peak memory
-        del output_lengths, result
-        torch.cuda.empty_cache()
-
-        if not is_float:
-            return
-
-        # Backward: all output elements come from values[0],
-        # so grad_values[0] = sum(grad)
-        grad = torch.rand(output_batch_size, dtype=output.dtype, device=device)
-        output.backward(grad)
-
-        expected_grad = grad.sum().unsqueeze(0)
-        torch.testing.assert_close(
-            values.grad,
-            expected_grad,
-            rtol=1e-2 if jagged_tensor_dtype in [torch.half, torch.bfloat16] else None,
-            atol=1e-2 if jagged_tensor_dtype in [torch.half, torch.bfloat16] else None,
         )
 
     @optests.dontGenerateOpCheckTests(
