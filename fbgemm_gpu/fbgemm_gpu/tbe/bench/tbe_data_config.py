@@ -115,6 +115,7 @@ class TBEDataConfig:
         self.validate()
 
     @staticmethod
+    # pyrefly: ignore [not-a-type]
     def complex_fields() -> dict[str, Any]:
         return {
             "batch_params": BatchParams,
@@ -123,6 +124,7 @@ class TBEDataConfig:
         }
 
     @classmethod
+    # pyrefly: ignore [not-a-type]
     def from_dict(cls, data: dict[str, Any]) -> "TBEDataConfig":
         if data.get("indices_params_list") is not None:
             data["indices_params_list"] = [
@@ -151,6 +153,7 @@ class TBEDataConfig:
             )
         return cls.from_dict(existing_fields)
 
+    # pyrefly: ignore [not-a-type]
     def dict(self) -> dict[str, Any]:
         tmp = dataclasses.asdict(self)
         if self.__dict__.get("indices_params_list") is not None:

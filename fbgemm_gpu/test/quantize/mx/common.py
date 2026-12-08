@@ -451,6 +451,7 @@ def _shared_exponents(
         M_ROUND = (1 << (MBITS_FP32 - SBITS - 1)) - 1
         shared_exp = shared_exp.view(dtype=torch.int32) + M_ROUND
         return torch.floor(torch.log2(shared_exp.view(dtype=torch.float32)))
+        # pyrefly: ignore [unreachable]
         """
         roundup_idx = (shared_exp_old != shared_exp).nonzero()
         if roundup_idx.numel() > 0:
