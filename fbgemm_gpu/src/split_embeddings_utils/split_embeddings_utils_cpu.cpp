@@ -205,6 +205,13 @@ TORCH_LIBRARY_FRAGMENT(fbgemm, m) {
       "    int fixed_L_per_warp=0, "
       "    int num_warps_per_feature=0"
       ") -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)");
+  m.def(
+      "transpose_embedding_input_pooled("
+      "Tensor hash_size_cumsum, int total_hash_size_bits, Tensor indices, "
+      "Tensor offsets, Tensor? per_sample_weights, Tensor? vbe_b_t_map, "
+      "int info_B_num_bits, int info_B_mask, bool narrow_sort_keys=False, "
+      "Tensor? vbe_B_offsets=None) -> "
+      "(Tensor, Tensor, Tensor, Tensor, Tensor)");
   m.def("get_infos_metadata(Tensor unused, int B, int T) -> (int, int)");
   m.def(
       "generate_vbe_metadata("

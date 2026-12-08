@@ -9,7 +9,10 @@
 
 # pyre-ignore-all-errors[56]
 
+import os
 import random
+import subprocess
+import sys
 import unittest
 from itertools import accumulate
 
@@ -42,6 +45,39 @@ else:
         on_oss_clang,
         optests,
     )
+
+
+def _check_permute_1D_beyond_int32() -> None:
+    """
+    Lengths [1, n, n] permuted to [n, n, 1] with int64 lengths: 2n + 1 =
+    2**31 + 3 elements, and the last output row starts at 2n, past int32. Each
+    segment still fits int32, as the kernels require. The total is inferred and
+    then supplied, as torchrec's sequence all-to-all does. Run by
+    test_permute_1D_sparse_data_int64_offsets_beyond_int32 in a fresh process.
+    """
+    n = (1 << 30) + 1
+    device = torch.device(torch.accelerator.current_accelerator() or "cuda")
+    permute = torch.tensor([1, 2, 0], dtype=torch.int32, device=device)
+    lengths = torch.tensor([1, n, n], dtype=torch.int64, device=device)
+    # All distinct, and all fit int32.
+    indices = torch.arange(-n, n + 1, dtype=torch.int32, device=device)
+    for permuted_lengths_sum in (None, indices.numel()):
+        case = f"permuted_lengths_sum={permuted_lengths_sum}"
+        (
+            permuted_lengths,
+            permuted_indices,
+            permuted_weights,
+        ) = torch.ops.fbgemm.permute_1D_sparse_data(
+            permute, lengths, indices, None, permuted_lengths_sum
+        )
+        assert permuted_lengths.tolist() == [n, n, 1], case
+        assert permuted_indices.numel() == 2 * n + 1, case
+        assert torch.equal(permuted_indices[:n], indices[1 : n + 1]), case
+        assert torch.equal(permuted_indices[n : 2 * n], indices[n + 1 :]), case
+        assert torch.equal(permuted_indices[2 * n :], indices[:1]), case
+        assert permuted_weights is None, case
+        del permuted_indices
+    print("permute_1D beyond int32: 2 cases passed", flush=True)
 
 
 class PermuteIndicesTest(unittest.TestCase):
@@ -892,6 +928,81 @@ class PermuteIndicesTest(unittest.TestCase):
         torch.testing.assert_close(permuted_lengths_gpu.cpu(), permuted_lengths_cpu)
         torch.testing.assert_close(permuted_indices_gpu.cpu(), permuted_indices_cpu)
         self.assertIsNone(permuted_weights_gpu)
+
+    @unittest.skipIf(*gpu_unavailable)
+    # ~8.6 GB of input and as much output, ~19 GB at peak with the comparison.
+    @unittest.skipIf(*gpu_memory_lt_gb(24))
+    @optests.dontGenerateOpCheckTests(
+        "> 2**31-element stress test; opcheck variants add no coverage"
+    )
+    def test_permute_1D_sparse_data_int64_offsets_beyond_int32(self) -> None:
+        """
+        With int64 lengths (so int64 offsets) the permuted total may exceed
+        int32. Runs _check_permute_1D_beyond_int32 on the vectorized and on the
+        flat kernel (FBGEMM_FLAT_PERMUTE_1D=0 / 1), each in a fresh process
+        because C++ reads the flag once per process.
+        """
+        # Hand the child the memory this process has cached.
+        torch.cuda.empty_cache()
+        script = (
+            "import importlib, sys; "
+            "importlib.import_module(sys.argv[1])._check_permute_1D_beyond_int32()"
+        )
+        for flat in (0, 1):
+            with self.subTest(flat=flat):
+                env = os.environ.copy()
+                env["FBGEMM_FLAT_PERMUTE_1D"] = str(flat)
+                # As in permute_optional_weights_test: keep the Buck link tree
+                # importable from the host interpreter.
+                env["PYTHONPATH"] = os.pathsep.join(sys.path)
+                result = subprocess.run(
+                    [sys.executable, "-c", script, __name__],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=900,
+                )
+                self.assertEqual(
+                    result.returncode, 0, f"{result.stdout}\n{result.stderr}"
+                )
+                self.assertIn("2 cases passed", result.stdout)
+
+    @unittest.skipIf(*gpu_unavailable)
+    @unittest.skipIf(*gpu_memory_lt_gb(4))
+    @optests.dontGenerateOpCheckTests("host-side checks only")
+    def test_permute_1D_sparse_data_rejects_beyond_int32(self) -> None:
+        """
+        The limits that remain: int32 offsets cap the total at int32, and int64
+        offsets still cap each segment at int32. Both checks run before the
+        output is allocated and before any data kernel, so the 2 GiB uint8
+        indices are never read.
+        """
+        n = 1 << 31
+        device = torch.device(torch.accelerator.current_accelerator() or "cuda")
+        indices = torch.empty(n, dtype=torch.uint8, device=device)
+        int32_total = "within int32 when offsets are int32"
+        int64_segment = "each segment must still have"
+        # (lengths dtype, segment sizes, supplied total, expected error)
+        cases = [
+            (torch.int32, [n // 2, n // 2], None, int32_total),
+            (torch.int32, [n // 2, n // 2], n, int32_total),
+            (torch.int64, [n], None, int64_segment),
+            (torch.int64, [n], n, int64_segment),
+        ]
+        for lengths_dtype, segments, permuted_lengths_sum, error in cases:
+            with self.subTest(
+                lengths_dtype=lengths_dtype,
+                segments=segments,
+                permuted_lengths_sum=permuted_lengths_sum,
+            ):
+                permute = torch.arange(
+                    len(segments) - 1, -1, -1, dtype=torch.int32, device=device
+                )
+                lengths = torch.tensor(segments, dtype=lengths_dtype, device=device)
+                with self.assertRaisesRegex(RuntimeError, error):
+                    torch.ops.fbgemm.permute_1D_sparse_data(
+                        permute, lengths, indices, None, permuted_lengths_sum
+                    )
 
     @unittest.skipIf(*gpu_unavailable)
     # Skip on GPUs with insufficient HBM (need ~512 MB for the int32

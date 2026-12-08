@@ -43,6 +43,20 @@ transpose_embedding_input(
     const int64_t fixed_L_per_warp = 0,
     const int64_t num_warps_per_feature = 0);
 
+// Sort bag metadata and weights together so equal keys keep their input order.
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+transpose_embedding_input_pooled(
+    at::Tensor hash_size_cumsum,
+    int64_t total_hash_size_bits,
+    at::Tensor indices,
+    at::Tensor offsets,
+    const std::optional<at::Tensor>& per_sample_weights,
+    const std::optional<at::Tensor>& vbe_b_t_map,
+    int64_t info_B_num_bits,
+    int64_t info_B_mask,
+    bool narrow_sort_keys,
+    const std::optional<at::Tensor>& vbe_B_offsets = std::nullopt);
+
 // Use these functions instead of directly calling cub functions
 // to reduce code size and compilation time.
 // Arguments are the same as cub::DeviceRadixSort::SortPairs

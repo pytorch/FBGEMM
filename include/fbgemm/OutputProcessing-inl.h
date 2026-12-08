@@ -81,12 +81,13 @@ ReQuantizeOutput<FUSE_RELU, Q_GRAN, BIAS_TYPE, outT, inT, nextOPType>::f(
   assert(
       block.col_size <= ncol_per_group &&
       "ReQuantizeOutput should be called at most 1 group at a time.");
-#if defined(__aarch64__)
-  // On aarch64, always use the generic implementation
-  constexpr bool kUseGenericImpl = true;
-#else
   constexpr bool kUseGenericImpl =
       instSet == inst_set_t::anyarch || !std::is_same_v<outT, uint8_t>;
+#if defined(__aarch64__)
+  constexpr bool kUseSimdImpl = !kUseGenericImpl;
+#else
+  constexpr bool kUseSimdImpl =
+      instSet == inst_set_t::avx2 || instSet == inst_set_t::avx512;
 #endif
   if constexpr (kUseGenericImpl) {
     for (int i = block.row_start; i < block.row_start + block.row_size; ++i) {
@@ -131,10 +132,12 @@ ReQuantizeOutput<FUSE_RELU, Q_GRAN, BIAS_TYPE, outT, inT, nextOPType>::f(
       }
     }
 
-#if !defined(__aarch64__)
-
-  } else if constexpr (
-      instSet == inst_set_t::avx2 || instSet == inst_set_t::avx512) {
+  } else if constexpr (kUseSimdImpl) {
+#if defined(__aarch64__)
+#define FBGEMM_REQUANTIZE_KERNEL requantizeOutputProcessingNeon
+#else
+#define FBGEMM_REQUANTIZE_KERNEL requantizeOutputProcessingAvx2
+#endif
     bool b_symmetric =
         (Q_GRAN == QuantizationGranularity::TENSOR && Bq_zero_point_[0] == 0) ||
         q_row_offsets_ == nullptr;
@@ -154,47 +157,41 @@ ReQuantizeOutput<FUSE_RELU, Q_GRAN, BIAS_TYPE, outT, inT, nextOPType>::f(
     if (Aq_zero_point_ == 0) {
       if (b_symmetric) {
         if (bias_ == nullptr) {
-          requantizeOutputProcessingAvx2<true, true, Q_GRAN, false, FUSE_RELU>(
+          FBGEMM_REQUANTIZE_KERNEL<true, true, Q_GRAN, false, FUSE_RELU>(
               out, inp, block, ld_out, ld_in, r);
         } else {
-          requantizeOutputProcessingAvx2<true, true, Q_GRAN, true, FUSE_RELU>(
+          FBGEMM_REQUANTIZE_KERNEL<true, true, Q_GRAN, true, FUSE_RELU>(
               out, inp, block, ld_out, ld_in, r);
         }
       } else {
         if (bias_ == nullptr) {
-          requantizeOutputProcessingAvx2<true, false, Q_GRAN, false, FUSE_RELU>(
+          FBGEMM_REQUANTIZE_KERNEL<true, false, Q_GRAN, false, FUSE_RELU>(
               out, inp, block, ld_out, ld_in, r);
         } else {
-          requantizeOutputProcessingAvx2<true, false, Q_GRAN, true, FUSE_RELU>(
+          FBGEMM_REQUANTIZE_KERNEL<true, false, Q_GRAN, true, FUSE_RELU>(
               out, inp, block, ld_out, ld_in, r);
         }
       }
     } else {
       if (b_symmetric) {
         if (bias_ == nullptr) {
-          requantizeOutputProcessingAvx2<false, true, Q_GRAN, false, FUSE_RELU>(
+          FBGEMM_REQUANTIZE_KERNEL<false, true, Q_GRAN, false, FUSE_RELU>(
               out, inp, block, ld_out, ld_in, r);
         } else {
-          requantizeOutputProcessingAvx2<false, true, Q_GRAN, true, FUSE_RELU>(
+          FBGEMM_REQUANTIZE_KERNEL<false, true, Q_GRAN, true, FUSE_RELU>(
               out, inp, block, ld_out, ld_in, r);
         }
       } else {
         if (bias_ == nullptr) {
-          requantizeOutputProcessingAvx2<
-              false,
-              false,
-              Q_GRAN,
-              false,
-              FUSE_RELU>(out, inp, block, ld_out, ld_in, r);
+          FBGEMM_REQUANTIZE_KERNEL<false, false, Q_GRAN, false, FUSE_RELU>(
+              out, inp, block, ld_out, ld_in, r);
         } else {
-          requantizeOutputProcessingAvx2<false, false, Q_GRAN, true, FUSE_RELU>(
+          FBGEMM_REQUANTIZE_KERNEL<false, false, Q_GRAN, true, FUSE_RELU>(
               out, inp, block, ld_out, ld_in, r);
         }
       }
     }
-
-#endif // __aarch64__
-
+#undef FBGEMM_REQUANTIZE_KERNEL
   } else {
     static_assert(!sizeof(inT*), "Instruction set not supported");
   }
