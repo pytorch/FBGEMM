@@ -496,6 +496,11 @@ def get_fbgemm_inline_neon_srcs(msvc = False, buck = False):
 def get_fbgemm_autovec_srcs():
     return [
         "src/EmbeddingSpMDMAutovec.cc",
+        "src/EmbeddingSpMDMAutovecBFloat16.cc",
+        "src/EmbeddingSpMDMAutovecFloat16.cc",
+        "src/EmbeddingSpMDMAutovecNBitFP8Int32.cc",
+        "src/EmbeddingSpMDMAutovecNBitFP8Int64.cc",
+        "src/EmbeddingSpMDMAutovecUInt8.cc",
         "src/EmbeddingStatsTracker.cc",
     ]
 

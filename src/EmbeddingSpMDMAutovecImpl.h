@@ -1,0 +1,2132 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+#pragma once
+
+// Instantiated in parts by EmbeddingSpMDMAutovec*.cc to compile in parallel.
+
+#include <bit>
+#include "./EmbeddingSpMDMAutovec.h" // @manual
+#include "./EmbeddingSpMDMPrefetch.h"
+#include "./EmbeddingStatsTracker.h"
+#include "./RefImplementations.h" // @manual
+#include "fbgemm/FbgemmBuild.h"
+#include "fbgemm/FloatConversion.h"
+#include "fbgemm/Utils.h"
+
+#if defined(__clang__) && HAVE_SVE
+#include <arm_neon.h>
+#include <arm_sve.h>
+
+#include <arm_neon_sve_bridge.h>
+#endif
+
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
+#include <cmath>
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstring>
+#include <memory>
+#include <utility>
+
+/// @defgroup tbe-cpu-autovec TBE CPU Autovectorization (FP8/16/32)
+
+#ifdef _WIN32
+#define do_prefetch(...)
+#else
+#define do_prefetch(...) __builtin_prefetch(__VA_ARGS__)
+#endif
+
+#ifdef __clang__
+// https://github.com/llvm/llvm-project/issues/114891 / T206675074
+// Work around LLVM loop vectorization not produce optimal code when
+// `block_size` is not a multiple of the natural vector size.
+#ifdef __AVX512F__
+#define FBGEMM_VECTOR_WIDTH 16
+#elif __AVX2__
+#define FBGEMM_VECTOR_WIDTH 8
+#elif __SSE__
+#define FBGEMM_VECTOR_WIDTH 4
+#endif
+#endif // #ifdef __clang__
+
+namespace fbgemm {
+
+static constexpr size_t LOCAL_STORAGE_SIZE = 512;
+
+template <typename OutType>
+static inline void
+fill_output(OutType* out, const float* src, const int64_t block_size) {
+  for (int j = 0; j < block_size; ++j) {
+    out[j] = convert_ref<OutType>(src[j]);
+  }
+}
+
+static inline void fillZero(float* ptr, int64_t count) {
+  detail::zero_fp8_accumulator(ptr, count);
+}
+
+#ifdef __ARM_NEON
+namespace {
+// Internal constant table for AArch64 vectorized table lookup
+static constexpr uint8x16_t table_indices[] = {
+    // Precompute table indices for packing 4 uint8 per uint32x4 (zeros in
+    // between lanes)
+    // idx0: select bytes 0-3 → positions 0,4,8,12
+    {
+        0,
+        255,
+        255,
+        255, // byte 0 to lane 0
+        1,
+        255,
+        255,
+        255, // byte 1 to lane 4
+        2,
+        255,
+        255,
+        255, // byte 2 to lane 8
+        3,
+        255,
+        255,
+        255 // byte 3 to lane 12
+    },
+    // idx1: bytes 4-7
+    {4, 255, 255, 255, 5, 255, 255, 255, 6, 255, 255, 255, 7, 255, 255, 255},
+    // idx2: bytes 8-11
+    {8, 255, 255, 255, 9, 255, 255, 255, 10, 255, 255, 255, 11, 255, 255, 255},
+    // idx3: bytes 12-15
+    {12,
+     255,
+     255,
+     255,
+     13,
+     255,
+     255,
+     255,
+     14,
+     255,
+     255,
+     255,
+     15,
+     255,
+     255,
+     255}};
+} // namespace
+
+// 4-bit dequant (vectorized AArch64 path)
+// Processes 16 input bytes -> 32 FP32 outputs per iteration
+// -----------------------------
+template <bool Accumulate>
+static ALWAYS_INLINE void Dequant4bitToF32_neon(
+    const uint8_t* input_row,
+    float* buf,
+    const int block_size,
+    const float scale,
+    const float bias,
+    int64_t offset) {
+  if (block_size >= 32) {
+    // Main vectorized loop: processes 32 floats per iteration (16 input bytes)
+    // using table lookup for nibble packing
+    const int64_t vec_end = (block_size / 32) * 32;
+    // Broadcast scale and bias to vectors
+    const float32x4_t vscale = vdupq_n_f32(scale);
+    const float32x4_t vbias = vdupq_n_f32(bias);
+
+    // tbl_low_res/tbl_high_res: table lookup result for low/high nibbles
+    // q_u32  : reinterpret as u32 lanes
+    // q_f32  : converted quant values (float)
+    uint8x16_t tbl_low_res[4];
+    uint8x16_t tbl_high_res[4];
+    uint32x4_t q_u32[8];
+    float32x4_t q_f32[8];
+    const uint8x16_t vmask = vdupq_n_u8(0x0F);
+    for (; offset < vec_end; offset += 32) {
+      // Load 16 input bytes (two 4-bit values per byte)
+      const uint8x16_t bytes = vld1q_u8(input_row);
+      input_row += 16;
+
+      // Extract low 4-bit nibbles (0x0F mask)
+      const uint8x16_t low_nibs_tmp = vandq_u8(bytes, vmask);
+      // Extract high 4-bit nibbles (>>4)
+      const uint8x16_t high_nibs_tmp = vshrq_n_u8(bytes, 4);
+      // Interleave high/low nibbles for correct line mapping
+      const uint8x16_t low_nibs = vzip1q_u8(low_nibs_tmp, high_nibs_tmp);
+      const uint8x16_t high_nibs = vzip2q_u8(low_nibs_tmp, high_nibs_tmp);
+
+      // Table lookup -> u32 view -> f32 convert (low/high)
+      for (int i = 0; i < 4; i++) {
+        tbl_low_res[i] = vqtbl1q_u8(low_nibs, table_indices[i]);
+        q_u32[i] = vreinterpretq_u32_u8(tbl_low_res[i]);
+        q_f32[i] = vcvtq_f32_u32(q_u32[i]);
+
+        tbl_high_res[i] = vqtbl1q_u8(high_nibs, table_indices[i]);
+        q_u32[i + 4] = vreinterpretq_u32_u8(tbl_high_res[i]);
+        q_f32[i + 4] = vcvtq_f32_u32(q_u32[i + 4]);
+      }
+
+      for (int i = 0; i < 8; i++) {
+        if constexpr (Accumulate) {
+          const float32x4_t buf_tmp = vld1q_f32(buf + offset + i * 4);
+          vst1q_f32(
+              buf + offset + i * 4,
+              vfmaq_f32(vaddq_f32(buf_tmp, vbias), vscale, q_f32[i]));
+        } else {
+          vst1q_f32(buf + offset + i * 4, vfmaq_f32(vbias, vscale, q_f32[i]));
+        }
+      }
+    }
+  }
+
+  // Scalar tail: handle remaining elements (<32 floats)
+  for (; offset + 1 < block_size; offset += 2) {
+    uint8_t tmp = *input_row++;
+    float quantized1 = float(tmp & 0xf);
+    float quantized2 = float(tmp >> 4);
+    if constexpr (Accumulate) {
+      buf[offset] = std::fma(scale, quantized1, buf[offset] + bias);
+      buf[offset + 1] = std::fma(scale, quantized2, buf[offset + 1] + bias);
+    } else {
+      buf[offset] = std::fma(scale, quantized1, bias);
+      buf[offset + 1] = std::fma(scale, quantized2, bias);
+    }
+  }
+  if (offset < block_size) {
+    const float quantized = float(*input_row & 0xf);
+    if constexpr (Accumulate) {
+      buf[offset] = std::fma(scale, quantized, buf[offset] + bias);
+    } else {
+      buf[offset] = std::fma(scale, quantized, bias);
+    }
+  }
+}
+#endif
+
+template <bool Accumulate>
+#if defined(__x86_64__) || defined(_M_X64)
+static NOINLINE void Dequant4bitToF32(
+#else
+static ALWAYS_INLINE void Dequant4bitToF32(
+#endif
+    const uint8_t* input_row,
+    float* buf,
+    const int64_t block_size,
+    const float scale,
+    const float bias) {
+  int64_t j = 0;
+#ifdef FBGEMM_VECTOR_WIDTH
+  for (; j < block_size - (block_size % (FBGEMM_VECTOR_WIDTH * 2)); j += 2) {
+    const uint8_t tmp = *input_row++;
+    const float quantized1 = float(tmp & 0xf);
+    const float quantized2 = float(tmp >> 4);
+    if constexpr (Accumulate) {
+      buf[j] = std::fma(scale, quantized1, buf[j] + bias);
+      buf[j + 1] = std::fma(scale, quantized2, buf[j + 1] + bias);
+    } else {
+      buf[j] = std::fma(scale, quantized1, bias);
+      buf[j + 1] = std::fma(scale, quantized2, bias);
+    }
+  }
+#endif
+#ifdef __ARM_NEON
+  Dequant4bitToF32_neon<Accumulate>(input_row, buf, block_size, scale, bias, j);
+#else
+  for (; j + 1 < block_size; j += 2) {
+    const uint8_t tmp = *input_row++;
+    const float quantized1 = float(tmp & 0xf);
+    const float quantized2 = float(tmp >> 4);
+    if constexpr (Accumulate) {
+      buf[j] = std::fma(scale, quantized1, buf[j] + bias);
+      buf[j + 1] = std::fma(scale, quantized2, buf[j + 1] + bias);
+    } else {
+      buf[j] = std::fma(scale, quantized1, bias);
+      buf[j + 1] = std::fma(scale, quantized2, bias);
+    }
+  }
+  if (j < block_size) {
+    const float quantized = float(*input_row & 0xf);
+    if constexpr (Accumulate) {
+      buf[j] = std::fma(scale, quantized, buf[j] + bias);
+    } else {
+      buf[j] = std::fma(scale, quantized, bias);
+    }
+  }
+#endif
+}
+
+template <typename OutType>
+static inline EmbeddingStatsTracker::DataType get_output_type() {
+  if constexpr (std::is_same_v<OutType, float>) {
+    return EmbeddingStatsTracker::DataType::FP32;
+  } else if constexpr (std::is_same_v<OutType, bfloat16>) {
+    return EmbeddingStatsTracker::DataType::BF16;
+  } else {
+    return EmbeddingStatsTracker::DataType::FP16;
+  }
+}
+
+template <typename IndexType, typename OffsetType, typename OutType>
+static bool ALWAYS_INLINE EmbeddingSpMDM8Bit_autovec(
+    const int64_t block_size,
+    const int64_t output_size,
+    const int64_t index_size,
+    const int64_t data_size,
+    const uint8_t* input,
+    const IndexType* indices,
+    const OffsetType* offsets_or_lengths,
+    const float* weights, // optional, can be null for non-weighted sum
+    const bool normalize_by_lengths,
+    OutType* out,
+    const bool is_weight_positional,
+    const bool use_offsets,
+    const int64_t output_stride,
+    const int64_t input_stride,
+    const bool scale_bias_last,
+    const bool no_bag) {
+  const bool record_stats = is_stats_enabled();
+  constexpr bool isOutput8bit = std::is_same_v<OutType, uint8_t>;
+  if (data_size < 0) {
+    return false;
+  }
+  constexpr int64_t MAX_INITIAL_PREFETCH_ROWS = 16;
+  const int64_t prefetch_stride =
+      std::min(MAX_INITIAL_PREFETCH_ROWS, index_size);
+  for (int64_t pf_idx = 0; pf_idx < prefetch_stride; ++pf_idx) {
+    [[maybe_unused]] const uint8_t* prefetch_addr =
+        input + input_stride * indices[pf_idx];
+    for (int64_t offset = 0; offset < input_stride; offset += CACHE_LINE_SIZE) {
+      do_prefetch(prefetch_addr + offset, 0, 0);
+    }
+  }
+
+  constexpr int64_t scale_bias_size = 2 * sizeof(float16);
+  const int64_t scale_bias_offset = scale_bias_last ? block_size : 0;
+  const int64_t input_offset = scale_bias_last ? 0 : scale_bias_size;
+
+  std::array<float, LOCAL_STORAGE_SIZE> local_storage;
+  std::unique_ptr<float[]> heap_storage;
+  float* buf = nullptr;
+  if (std::cmp_less_equal(block_size, LOCAL_STORAGE_SIZE)) {
+    buf = local_storage.data();
+  } else {
+    heap_storage.reset(new float[block_size]);
+    buf = heap_storage.get();
+  }
+
+  if (no_bag) {
+    const int64_t copy_width = std::min(output_stride, input_stride);
+    for (int64_t m = 0; m < output_size; ++m) {
+      const IndexType idx = indices[m];
+
+      if (idx < 0 || idx >= data_size) {
+        return false;
+      }
+
+      const uint8_t* input_row_base = input + input_stride * idx;
+      if constexpr (isOutput8bit) {
+        memcpy(out, input_row_base, sizeof(uint8_t) * copy_width);
+      } else {
+        float scale = NAN;
+        float bias = NAN;
+        const uint8_t* scale_bias_addr = input_row_base + scale_bias_offset;
+        if (scale_bias_last) {
+          scale = *(reinterpret_cast<const float*>(scale_bias_addr));
+          bias = *(
+              reinterpret_cast<const float*>(scale_bias_addr + sizeof(float)));
+        } else {
+          scale = to_float(*reinterpret_cast<const float16*>(scale_bias_addr));
+          bias = to_float(*reinterpret_cast<const float16*>(
+              scale_bias_addr + sizeof(float16)));
+        }
+        if (weights) {
+          float weight = weights[m];
+          scale *= weight;
+          bias *= weight;
+        }
+
+        const uint8_t* input_row = input_row_base + input_offset;
+        int64_t j = 0;
+#ifdef FBGEMM_VECTOR_WIDTH
+        for (; j < block_size - (block_size % FBGEMM_VECTOR_WIDTH); ++j) {
+          uint8_t value = input_row[j];
+          buf[j] = std::fma(scale, static_cast<float>(value), bias);
+        }
+#endif
+        for (; j < block_size; ++j) {
+          uint8_t value = input_row[j];
+          buf[j] = std::fma(scale, static_cast<float>(value), bias);
+        }
+        fill_output(out, buf, block_size);
+      }
+      out += output_stride;
+    } // m
+    // Track every forward pass in the no_bag case
+    if (record_stats) {
+      EmbeddingStatsTracker::getInstance().recordPattern(
+          data_size,
+          block_size,
+          EmbeddingStatsTracker::DataType::INT8,
+          isOutput8bit ? EmbeddingStatsTracker::DataType::INT8
+                       : get_output_type<OutType>(),
+          output_size,
+          1);
+    }
+    return true;
+  } // no_bag
+
+  int64_t current = 0;
+  for (int64_t m = 0; m < output_size; ++m) {
+    fillZero(buf, block_size);
+    const OffsetType len = use_offsets
+        ? offsets_or_lengths[m + 1] - offsets_or_lengths[m]
+        : offsets_or_lengths[m];
+    int64_t end = current + len;
+    if (end > index_size) {
+      return false;
+    }
+
+    // Track every forward inference with the actual bag size (len)
+    if (record_stats) {
+      EmbeddingStatsTracker::getInstance().recordPattern(
+          data_size,
+          block_size,
+          EmbeddingStatsTracker::DataType::INT8,
+          get_output_type<OutType>(),
+          output_size,
+          len);
+    }
+
+    const float* weights_addr = weights != nullptr
+        ? (is_weight_positional ? weights : weights + current)
+        : nullptr;
+    for (; current < end; ++current) {
+      IndexType idx = indices[current];
+
+      IndexType prefetch_idx =
+          indices[std::min(current + prefetch_stride, index_size - 1)];
+      [[maybe_unused]] const uint8_t* prefetch_addr =
+          input + input_stride * prefetch_idx;
+      for (int64_t offset = 0; offset < input_stride;
+           offset += CACHE_LINE_SIZE) {
+        do_prefetch(prefetch_addr + offset, 1);
+      }
+      if (idx < 0 || idx >= data_size) {
+        // Skip pruned rows. When scale_bias_last == false, this is a table
+        // batched embedding (TBE) forward where -1 marks a pruned row that
+        // contributes nothing to the pooled result.
+        if (idx == -1 && !scale_bias_last) {
+          if (weights_addr != nullptr) {
+            weights_addr++;
+          }
+          continue;
+        }
+        return false;
+      }
+
+      const uint8_t* input_row_base = input + input_stride * idx;
+
+      const uint8_t* scale_bias_addr = input_row_base + scale_bias_offset;
+      float scale = NAN;
+      float bias = NAN;
+      if (scale_bias_last) {
+        scale = *(reinterpret_cast<const float*>(scale_bias_addr));
+        bias =
+            *(reinterpret_cast<const float*>(scale_bias_addr + sizeof(float)));
+      } else {
+        scale = to_float(*reinterpret_cast<const float16*>(scale_bias_addr));
+        bias = to_float(*reinterpret_cast<const float16*>(
+            scale_bias_addr + sizeof(float16)));
+      }
+
+      if (weights != nullptr) {
+        float weight = *weights_addr++;
+        scale *= weight;
+        bias *= weight;
+      }
+
+      const uint8_t* input_row = input_row_base + input_offset;
+      int64_t j = 0;
+#ifdef FBGEMM_VECTOR_WIDTH
+      for (; j < block_size - (block_size % FBGEMM_VECTOR_WIDTH); ++j) {
+        uint8_t value = input_row[j];
+        buf[j] = std::fma(scale, (float)value, buf[j] + bias);
+      }
+#endif
+      for (; j < block_size; ++j) {
+        uint8_t value = input_row[j];
+        buf[j] = std::fma(scale, (float)value, buf[j] + bias);
+      }
+    }
+    if (normalize_by_lengths && len) {
+      float scale = 1.f / len;
+      for (int64_t j = 0; j < block_size; ++j) {
+        buf[j] *= scale;
+      }
+    }
+    fill_output(out, buf, block_size);
+    out += output_stride;
+  }
+  return current == index_size;
+}
+
+template <
+    int InputBitRate,
+    bool HasWeight,
+    typename IndexType,
+    typename OffsetType,
+    typename OutType>
+static bool ALWAYS_INLINE EmbeddingSpMDMNBit_autovec(
+    const int64_t block_size,
+    const int64_t output_size,
+    const int64_t index_size,
+    const int64_t data_size,
+    const uint8_t* input,
+    const IndexType* indices,
+    const OffsetType* offsets_or_lengths,
+    const float* weights, // optional, can be null for non-weighted sum
+    const bool normalize_by_lengths,
+    OutType* out,
+    const bool is_weight_positional,
+    const bool use_offsets,
+    const int64_t output_stride,
+    const int64_t input_stride,
+    const bool scale_bias_last,
+    const bool no_bag,
+    int output_bit_rate) {
+  const bool record_stats = is_stats_enabled();
+  static_assert(InputBitRate == 2 || InputBitRate == 4);
+  nbit_embedding_sanity_check<OutType>(InputBitRate, output_bit_rate, no_bag);
+  if (data_size < 0) {
+    return false;
+  }
+  const int64_t no_bag_copy_size = no_bag ? nbit_embedding_no_bag_copy_size(
+                                                block_size,
+                                                output_size,
+                                                index_size,
+                                                output_stride,
+                                                input_stride,
+                                                input,
+                                                indices,
+                                                out)
+                                          : 0;
+  const int64_t l1_distance = tbe_l1_prefetch_distance();
+  const int64_t l2_distance = tbe_l2_prefetch_distance();
+  const bool use_tuned_l1_prefetch = l1_distance > 0;
+  const bool use_l2_prefetch =
+      tbe_use_l2_prefetch(l2_distance, input_stride, data_size);
+  const int64_t l1_prefetch_distance =
+      tbe_resolve_l1_prefetch_distance(l1_distance, input_stride, index_size);
+  const int64_t l2_prefetch_distance = std::min(l2_distance, index_size);
+  const int64_t last_index = std::max<int64_t>(index_size - 1, 0);
+
+  constexpr int num_elem_per_byte = 8 / InputBitRate;
+  const int64_t scale_bias_offset =
+      scale_bias_last ? div_up(block_size, num_elem_per_byte) : 0;
+  constexpr size_t scale_bias_size = 2 * sizeof(float16);
+  const int64_t input_row_offset = scale_bias_last ? 0 : scale_bias_size;
+
+  for (int64_t pf_idx = 0; pf_idx < l1_prefetch_distance; ++pf_idx) {
+    const int64_t idx = indices[pf_idx];
+    if (use_tuned_l1_prefetch) {
+      prefetch_row_l1(input + input_stride * idx, input_stride);
+    } else {
+      for (int64_t offset = 0; offset < input_stride;
+           offset += CACHE_LINE_SIZE) {
+        do_prefetch(input + input_stride * idx + offset, 0, 0);
+      }
+    }
+  }
+  if (use_l2_prefetch && index_size <= MAX_TLB_PRIME_INDEX_SIZE) {
+    for (int64_t pf_idx = l1_prefetch_distance; pf_idx < l2_prefetch_distance;
+         ++pf_idx) {
+      const int64_t idx = indices[pf_idx];
+      if (idx < 0 || idx >= data_size) {
+        continue;
+      }
+      do_tlb_prime(input + input_stride * idx);
+    }
+  }
+
+  if (no_bag) {
+    // The preamble above only warms indices [0, l1_prefetch_distance), so
+    // without a rolling prefetch every row past that is a cold, dependent load:
+    // the gather is one scattered row per iteration over a table far larger
+    // than the TLB reach, with no arithmetic to hide the latency behind.
+    for (int64_t i = 0; i < output_size; ++i) {
+      const auto idx = indices[i];
+      if (idx < 0 || idx >= data_size) {
+        return false;
+      }
+      // Stop once there is no row left to look ahead to: tbe_prefetch_row
+      // clamps to last_index, so past this point every iteration would
+      // re-prefetch the final row for no benefit. The preamble above has
+      // already warmed indices [0, l1_prefetch_distance), so between them every
+      // row is prefetched exactly once.
+      if (l1_prefetch_distance > 0 && i + l1_prefetch_distance < output_size) {
+        tbe_prefetch_row<prefetch_row_l1>(
+            input,
+            indices,
+            i,
+            last_index,
+            input_stride,
+            data_size,
+            l1_prefetch_distance);
+      }
+      const uint8_t* input_row = input + input_stride * idx;
+      memcpy(out, input_row, sizeof(uint8_t) * no_bag_copy_size);
+      memset(
+          out + no_bag_copy_size,
+          0,
+          sizeof(uint8_t) * (output_stride - no_bag_copy_size));
+      out += output_stride;
+    }
+
+    // Track every forward pass with the actual bag size (len)
+    if (record_stats) {
+      EmbeddingStatsTracker::getInstance().recordPattern(
+          data_size,
+          block_size,
+          EmbeddingStatsTracker::DataType::INT4,
+          EmbeddingStatsTracker::DataType::INT4,
+          output_size,
+          1);
+    }
+    return true;
+  }
+
+  int64_t current = 0;
+  const int64_t rounded_block_size = round_up(block_size, num_elem_per_byte);
+  constexpr bool use_direct_output =
+      InputBitRate == 4 && std::is_same_v<OutType, float>;
+  const int64_t accumulation_buffer_size =
+      use_direct_output ? block_size : rounded_block_size;
+
+  std::array<float, LOCAL_STORAGE_SIZE> local_storage;
+  std::unique_ptr<float[]> heap_storage;
+  float* buf = nullptr;
+  if constexpr (!use_direct_output) {
+    if (std::cmp_less_equal(rounded_block_size, LOCAL_STORAGE_SIZE)) {
+      buf = local_storage.data();
+    } else {
+      heap_storage.reset(new float[rounded_block_size]);
+      buf = heap_storage.get();
+    }
+  }
+
+  for (int64_t m = 0; m < output_size; ++m) {
+    int len = use_offsets ? offsets_or_lengths[m + 1] - offsets_or_lengths[m]
+                          : offsets_or_lengths[m];
+    int64_t end = current + len;
+    if (end > index_size) {
+      return false;
+    }
+    if constexpr (use_direct_output) {
+      buf = out;
+    }
+
+    // Track every forward pass with the actual bag size (len)
+    if (record_stats) {
+      EmbeddingStatsTracker::getInstance().recordPattern(
+          data_size,
+          block_size,
+          InputBitRate == 4 ? EmbeddingStatsTracker::DataType::INT4
+                            : EmbeddingStatsTracker::DataType::INT2,
+          get_output_type<OutType>(),
+          output_size,
+          len);
+    }
+    bool is_accumulation_buffer_initialized = false;
+    if constexpr (InputBitRate == 2) {
+      fillZero(buf, accumulation_buffer_size);
+      is_accumulation_buffer_initialized = true;
+    }
+
+    const float* weights_addr = nullptr;
+    if constexpr (HasWeight) {
+      weights_addr = weights != nullptr
+          ? (is_weight_positional ? weights : weights + current)
+          : nullptr;
+    }
+    for (; current < end; ++current) {
+      int64_t idx = indices[current];
+      if (idx < 0 || idx >= data_size) {
+        // Skip pruned rows.
+        if (idx == -1 && !scale_bias_last) {
+          if constexpr (HasWeight) {
+            if (weights_addr != nullptr) {
+              weights_addr++;
+            }
+          }
+          continue;
+        }
+        return false;
+      }
+      const uint8_t* input_row_base = input + input_stride * idx;
+      const uint8_t* scale_bias_addr = input_row_base + scale_bias_offset;
+      const uint8_t* input_row = input_row_base + input_row_offset;
+
+      float16 scale16 = *reinterpret_cast<const float16*>(scale_bias_addr);
+      float16 bias16 =
+          *reinterpret_cast<const float16*>(scale_bias_addr + sizeof(float16));
+      static_assert(sizeof(scale16) + sizeof(bias16) == scale_bias_size);
+
+      float scale = to_float(scale16);
+      float bias = to_float(bias16);
+      if constexpr (HasWeight) {
+        // Preserve the existing null-weight behavior of weighted kernels.
+        if (weights != nullptr) {
+          float weight = *weights_addr++;
+          scale *= weight;
+          bias *= weight;
+        }
+      }
+
+      if constexpr (InputBitRate == 4) {
+        if (is_accumulation_buffer_initialized) {
+          Dequant4bitToF32<true>(input_row, buf, block_size, scale, bias);
+        } else {
+          Dequant4bitToF32<false>(input_row, buf, block_size, scale, bias);
+          is_accumulation_buffer_initialized = true;
+        }
+      } else if constexpr (InputBitRate == 2) {
+        int64_t j = 0;
+#ifdef FBGEMM_VECTOR_WIDTH
+        for (; j < block_size - (block_size % (FBGEMM_VECTOR_WIDTH * 4));
+             j += 4) {
+          uint8_t tmp = *input_row++;
+          float quantized1 = float(tmp & 0x3);
+          float quantized2 = float((tmp & 0xC) >> 2);
+          float quantized3 = float((tmp & 0x30) >> 4);
+          float quantized4 = float(tmp >> 6);
+          buf[j] = std::fma(scale, quantized1, buf[j] + bias);
+          buf[j + 1] = std::fma(scale, quantized2, buf[j + 1] + bias);
+          buf[j + 2] = std::fma(scale, quantized3, buf[j + 2] + bias);
+          buf[j + 3] = std::fma(scale, quantized4, buf[j + 3] + bias);
+        }
+#endif
+        for (; j < block_size; j += 4) {
+          uint8_t tmp = *input_row++;
+          float quantized1 = float(tmp & 0x3);
+          float quantized2 = float((tmp & 0xC) >> 2);
+          float quantized3 = float((tmp & 0x30) >> 4);
+          float quantized4 = float(tmp >> 6);
+          buf[j] = std::fma(scale, quantized1, buf[j] + bias);
+          buf[j + 1] = std::fma(scale, quantized2, buf[j + 1] + bias);
+          buf[j + 2] = std::fma(scale, quantized3, buf[j + 2] + bias);
+          buf[j + 3] = std::fma(scale, quantized4, buf[j + 3] + bias);
+        }
+      }
+
+      if (use_tuned_l1_prefetch) {
+        tbe_prefetch_row<prefetch_row_l1>(
+            input,
+            indices,
+            current,
+            last_index,
+            input_stride,
+            data_size,
+            l1_prefetch_distance);
+      } else if (l1_distance == -1) {
+        [[maybe_unused]] const int64_t prefetch_idx =
+            indices[std::min(current + l1_prefetch_distance, last_index)];
+        // Prefetch of an out-of-range address is a harmless no-op, so the
+        // default path issues it unconditionally (matching the
+        // pre-prefetch-diff behavior) to keep the hot loop free of a per-row
+        // bounds branch.
+        for (int64_t offset = 0; offset < input_stride;
+             offset += CACHE_LINE_SIZE) {
+          do_prefetch(input + input_stride * prefetch_idx + offset, 0, 0);
+        }
+      }
+      if (use_l2_prefetch) {
+        tbe_prefetch_row<prefetch_row_l2>(
+            input,
+            indices,
+            current,
+            last_index,
+            input_stride,
+            data_size,
+            l2_prefetch_distance);
+      }
+    }
+
+    if (!is_accumulation_buffer_initialized) {
+      fillZero(buf, accumulation_buffer_size);
+    }
+
+    if (normalize_by_lengths && len) {
+      float scale = 1.f / len;
+      for (int64_t j = 0; j < block_size; ++j) {
+        buf[j] *= scale;
+      }
+    }
+    if constexpr (!use_direct_output) {
+      fill_output(out, buf, block_size);
+    }
+    out += output_stride;
+  }
+  return current == index_size;
+}
+
+template <int BitRate, typename IndexType, typename OffsetType>
+static bool ALWAYS_INLINE EmbeddingSpMDMNBitRowWiseSparse_autovec(
+    const int64_t block_size,
+    const int64_t output_size,
+    const int64_t index_size,
+    const int64_t uncompressed_data_size,
+    const uint8_t* input,
+    const IndexType* indices,
+    const int32_t* compressed_indices_table,
+    const OffsetType* offsets_or_lengths,
+    const float* weights,
+    const bool normalize_by_lengths,
+    float* out,
+    const bool is_weight_positional,
+    const bool use_offsets) {
+  static_assert(BitRate == 2 || BitRate == 4);
+  if (uncompressed_data_size < 0) {
+    return false;
+  }
+
+  // block_size is the number of elements and fused_block_size is the size in
+  // bytes of an entire row, including scale and bias.
+  constexpr int num_elem_per_byte = 8 / BitRate;
+  constexpr uint8_t quantized_mask = (1 << BitRate) - 1;
+  constexpr int64_t scale_bias_size = 2 * sizeof(float16);
+  const uint64_t scale_bias_offset = div_up(block_size, num_elem_per_byte);
+  const int64_t fused_block_size = scale_bias_offset + scale_bias_size;
+
+  int64_t current = 0;
+  float* buf = out;
+  for (int64_t m = 0; m < output_size; ++m) {
+    const OffsetType len = use_offsets
+        ? offsets_or_lengths[m + 1] - offsets_or_lengths[m]
+        : offsets_or_lengths[m];
+    const int64_t end = current + len;
+    if (end > index_size) {
+      return false;
+    }
+
+    memset(buf, 0, sizeof(float) * block_size);
+
+    const float* weights_addr = weights != nullptr
+        ? (is_weight_positional ? weights : weights + current)
+        : nullptr;
+    for (; current < end; ++current) {
+      int64_t uncompressed_idx = indices[current];
+      if (uncompressed_idx < 0 || uncompressed_idx >= uncompressed_data_size) {
+        return false;
+      }
+      int64_t idx = compressed_indices_table[uncompressed_idx];
+      // Skip pruned rows.
+      if (idx == -1) {
+        if (weights_addr != nullptr) {
+          weights_addr++;
+        }
+        continue;
+      }
+
+      const uint8_t* input_row_base = input + fused_block_size * idx;
+      const uint8_t* scale_bias_addr = input_row_base + scale_bias_offset;
+
+      float scale =
+          to_float(*reinterpret_cast<const float16*>(scale_bias_addr));
+      float bias = to_float(
+          *reinterpret_cast<const float16*>(scale_bias_addr + sizeof(float16)));
+
+      if (weights != nullptr) {
+        float weight = *weights_addr++;
+        scale *= weight;
+        bias *= weight;
+      }
+
+      const uint8_t* input_row = input_row_base;
+      if constexpr (BitRate == 4) {
+#if defined(__x86_64__) || defined(_M_X64)
+        Dequant4bitToF32<true>(input_row, buf, block_size, scale, bias);
+#else
+        int64_t j = 0;
+#ifdef FBGEMM_VECTOR_WIDTH
+        for (; j < block_size - (block_size % (FBGEMM_VECTOR_WIDTH * 2));
+             j += 2) {
+          uint8_t tmp = *input_row++;
+          float quantized1 = float(tmp & 0xf);
+          float quantized2 = float(tmp >> 4);
+          buf[j] = std::fma(scale, quantized1, buf[j] + bias);
+          buf[j + 1] = std::fma(scale, quantized2, buf[j + 1] + bias);
+        }
+#endif
+        for (; j < block_size - (block_size % 2); j += 2) {
+          uint8_t tmp = *input_row++;
+          float quantized1 = float(tmp & 0xf);
+          float quantized2 = float(tmp >> 4);
+          buf[j] = std::fma(scale, quantized1, buf[j] + bias);
+          buf[j + 1] = std::fma(scale, quantized2, buf[j + 1] + bias);
+        }
+        for (; j < block_size; ++j) {
+          uint8_t quantized = input_row_base[j / num_elem_per_byte] >>
+              ((j % num_elem_per_byte) * BitRate);
+          quantized &= quantized_mask;
+          buf[j] = std::fma(scale, float(quantized), buf[j] + bias);
+        }
+#endif
+      } else if constexpr (BitRate == 2) {
+        int64_t j = 0;
+#ifdef FBGEMM_VECTOR_WIDTH
+        for (; j < block_size - (block_size % (FBGEMM_VECTOR_WIDTH * 4));
+             j += 4) {
+          uint8_t tmp = *input_row++;
+          float quantized1 = float(tmp & 0x3);
+          float quantized2 = float((tmp & 0xC) >> 2);
+          float quantized3 = float((tmp & 0x30) >> 4);
+          float quantized4 = float(tmp >> 6);
+          buf[j] = std::fma(scale, quantized1, buf[j] + bias);
+          buf[j + 1] = std::fma(scale, quantized2, buf[j + 1] + bias);
+          buf[j + 2] = std::fma(scale, quantized3, buf[j + 2] + bias);
+          buf[j + 3] = std::fma(scale, quantized4, buf[j + 3] + bias);
+        }
+#endif
+        for (; j < block_size - (block_size % 4); j += 4) {
+          uint8_t tmp = *input_row++;
+          float quantized1 = float(tmp & 0x3);
+          float quantized2 = float((tmp & 0xC) >> 2);
+          float quantized3 = float((tmp & 0x30) >> 4);
+          float quantized4 = float(tmp >> 6);
+          buf[j] = std::fma(scale, quantized1, buf[j] + bias);
+          buf[j + 1] = std::fma(scale, quantized2, buf[j + 1] + bias);
+          buf[j + 2] = std::fma(scale, quantized3, buf[j + 2] + bias);
+          buf[j + 3] = std::fma(scale, quantized4, buf[j + 3] + bias);
+        }
+        for (; j < block_size; ++j) {
+          uint8_t quantized = input_row_base[j / num_elem_per_byte] >>
+              ((j % num_elem_per_byte) * BitRate);
+          quantized &= quantized_mask;
+          buf[j] = std::fma(scale, float(quantized), buf[j] + bias);
+        }
+      }
+    }
+    if (normalize_by_lengths && len) {
+      float scale = 1.f / len;
+      for (int j = 0; j < block_size; ++j) {
+        buf[j] *= scale;
+      }
+    }
+    buf += block_size;
+  }
+  return current == index_size;
+}
+
+/// @ingroup tbe-cpu-autovec
+///
+/// Autovectorized version of method `EmbeddingSpMDM_ref` for FP32 weight type.
+///
+/// @tparam InType input data type (`uint8_t` is used)
+/// @tparam IndexType index data type (`int64_t` is used)
+/// @tparam OffsetType offset data type (`int32_t` is used)
+/// @tparam OutType output data type (`float` is used)
+///
+/// @param block_size Number of elements in a block (`int64_t`)
+/// @param output_size Number of elements in output (`int64_t`)
+/// @param index_size Number of elements in index (`int64_t`)
+/// @param data_size Number of elements in data (`int64_t`)
+/// @param input Address of input (`InType*`)
+/// @param indices Address of index (`IndexType*`)
+/// @param offsets_or_lengths Address of offset (`OffsetType*`)
+/// @param weights Weights of sum; optional, can be null for non-weighted sum
+/// (`float*`)
+/// @param normalize_by_lengths Whether or not to normalize by lengths (`bool`)
+/// @param out Address of output (`OutType*`)
+/// @param is_weight_positional If `true`, weight is positional; set to `false`
+/// for FP32 autovec implementation (`bool`)
+/// @param use_offsets If `true`, will use offsets instead of lengths; set to
+/// `true` for FP32 autovec implementation (`bool`)
+/// @param output_stride If -1, output_stride is same as block_size; set to -1
+/// for FP32 autovec implementation (`int64_t`)
+/// @param input_stride If -1, input_stride is same as block_size; set to -1
+/// for FP32 autovec implementation (`int64_t`)
+/// @param scale_bias_last If `true`, scale and bias appear at end of each row;
+/// set to `true` for FP32 autovec implementation (`bool`)
+/// @param no_bag If `true`, no embedding bag; set to `false` for FP32 autovec
+/// implementation (`bool`)
+template <
+    typename InType,
+    typename IndexType,
+    typename OffsetType,
+    typename OutType>
+static bool ALWAYS_INLINE EmbeddingSpMDM_autovec(
+    const int64_t block_size,
+    const int64_t output_size,
+    const int64_t index_size,
+    const int64_t data_size,
+    const InType* input,
+    const IndexType* indices,
+    const OffsetType* offsets_or_lengths,
+    const float* weights, // optional, can be null for non-weighted sum
+    bool normalize_by_lengths,
+    OutType* out,
+    const bool is_weight_positional,
+    const bool use_offsets,
+    const int64_t output_stride,
+    const int64_t input_stride,
+    const bool scale_bias_last,
+    const bool no_bag) {
+  const bool record_stats = is_stats_enabled();
+  if (data_size < 0) {
+    return false;
+  }
+
+  std::array<float, LOCAL_STORAGE_SIZE> local_storage;
+  std::unique_ptr<float[]> heap_storage;
+  float* buf = nullptr;
+  if (std::cmp_less_equal(block_size, LOCAL_STORAGE_SIZE)) {
+    buf = local_storage.data();
+  } else {
+    heap_storage.reset(new float[block_size]);
+    buf = heap_storage.get();
+  }
+
+  if (no_bag) {
+    for (int m = 0; m < output_size; ++m) {
+      int64_t idx = indices[m];
+      if (idx < 0 || idx >= data_size) {
+        return false;
+      }
+
+      if (weights != nullptr) {
+        float weight = weights[m];
+        int64_t j = 0;
+#ifdef FBGEMM_VECTOR_WIDTH
+        for (; j < block_size - (block_size % FBGEMM_VECTOR_WIDTH); ++j) {
+          const InType* inptr = input + input_stride * idx + j;
+          buf[j] = weight * convert_ref<float>(*inptr);
+        }
+#endif
+        for (; j < block_size; ++j) {
+          const InType* inptr = input + input_stride * idx + j;
+          buf[j] = weight * convert_ref<float>(*inptr);
+        }
+      } else {
+        int64_t j = 0;
+#ifdef FBGEMM_VECTOR_WIDTH
+        for (; j < block_size - (block_size % FBGEMM_VECTOR_WIDTH); ++j) {
+          const InType* inptr = input + input_stride * idx + j;
+          buf[j] = convert_ref<float>(*inptr);
+        }
+#endif
+        for (; j < block_size; ++j) {
+          const InType* inptr = input + input_stride * idx + j;
+          buf[j] = convert_ref<float>(*inptr);
+        }
+      }
+      fill_output(out, buf, block_size);
+      out += output_stride;
+    } // m
+
+    if (record_stats) {
+      EmbeddingStatsTracker::getInstance().recordPattern(
+          data_size,
+          block_size,
+          std::is_same_v<InType, bfloat16>
+              ? EmbeddingStatsTracker::DataType::BF16
+              : EmbeddingStatsTracker::DataType::FP32,
+          get_output_type<OutType>(),
+          output_size,
+          1);
+    }
+
+    return true;
+  } // no_bag
+
+  // more prefetch
+  // TODO: in the future we should adjust max_prefetch_bytes based on CPU
+  // cache size
+  constexpr int64_t max_prefetch_bytes = 4096;
+  // 16 is manually tuned for Neoverse-V2 for best performance
+  constexpr int64_t max_initial_prefetch_rows = 8;
+  const int64_t rows_to_prefetch =
+      std::min(max_initial_prefetch_rows, max_prefetch_bytes / input_stride);
+  const int64_t prefetch_stride = std::min(rows_to_prefetch, index_size);
+  // The following prefetch loop is written in this way for better
+  // performance. My understanding is that manually separating the case of
+  // input_stride being greater or not greater than cache line size will make
+  // the branch predictor work better. Same for line 113-126.
+  for (int pf_idx = 0; pf_idx < prefetch_stride; ++pf_idx) {
+    [[maybe_unused]] const uint8_t* prefetch_addr =
+        reinterpret_cast<const uint8_t*>(
+            input + input_stride * indices[pf_idx]);
+    for (int64_t offset = 0; offset < input_stride; offset += CACHE_LINE_SIZE) {
+      do_prefetch(prefetch_addr + offset, 0, 0);
+    }
+  }
+
+  // Reference implementation of FP32 SLS
+  int64_t current = 0;
+  for (int m = 0; m < output_size; ++m) {
+    fillZero(buf, block_size);
+    int len = use_offsets ? offsets_or_lengths[m + 1] - offsets_or_lengths[m]
+                          : offsets_or_lengths[m];
+    if (current + len > index_size) {
+      return false;
+    }
+    // Track every inference for actual bag size (len)
+    if (record_stats) {
+      EmbeddingStatsTracker::getInstance().recordPattern(
+          data_size,
+          block_size,
+          std::is_same_v<InType, bfloat16>
+              ? EmbeddingStatsTracker::DataType::BF16
+              : EmbeddingStatsTracker::DataType::FP32,
+          get_output_type<OutType>(),
+          output_size,
+          len);
+    }
+
+    for (int i = 0; i < len; ++i) {
+      int64_t idx = indices[current];
+      if (idx < 0 || idx >= data_size) {
+        // Skip pruned rows. When scale_bias_last == false, this is a table
+        // batched embedding (TBE) forward where -1 marks a pruned row that
+        // contributes nothing to the pooled result.
+        if (idx == -1 && !scale_bias_last) {
+          ++current;
+          continue;
+        }
+        return false;
+      }
+
+      [[maybe_unused]] int64_t prefetch_idx =
+          indices[std::min(current + prefetch_stride, index_size - 1)];
+
+      do_prefetch(
+          reinterpret_cast<const char*>(input + input_stride * prefetch_idx),
+          0,
+          0);
+      if (input_stride > CACHE_LINE_SIZE) {
+        for (int64_t offset = CACHE_LINE_SIZE; offset < input_stride;
+             offset += CACHE_LINE_SIZE) {
+          do_prefetch(
+              reinterpret_cast<const char*>(
+                  input + input_stride * prefetch_idx + offset),
+              0,
+              0);
+        }
+      }
+
+      float w = 1.f;
+      if (weights) {
+        w = weights[is_weight_positional ? i : current];
+      }
+
+      const InType* input_row = input + input_stride * idx;
+      int64_t j = 0;
+#ifdef FBGEMM_VECTOR_WIDTH
+      for (; j < block_size - (block_size % FBGEMM_VECTOR_WIDTH); ++j) {
+        InType value = *input_row++;
+        buf[j] = std::fma(w, convert_ref<float>(value), buf[j]);
+      }
+#endif
+      for (; j < block_size; ++j) {
+        InType value = *input_row++;
+        buf[j] = std::fma(w, convert_ref<float>(value), buf[j]);
+      }
+
+      ++current;
+    }
+    if (normalize_by_lengths && len) {
+      float scale = 1.f / len;
+
+      for (int64_t j = 0; j < block_size; ++j) {
+        buf[j] *= scale;
+      }
+    }
+
+    fill_output(out, buf, block_size);
+    out += output_stride;
+  }
+  return current == index_size;
+}
+
+template <typename InType, typename IndexType, typename OffsetType>
+static bool ALWAYS_INLINE EmbeddingSpMDMRowWiseSparse_autovec(
+    const int64_t block_size,
+    const int64_t output_size,
+    const int64_t index_size,
+    const int64_t uncompressed_data_size,
+    // const int64_t compressed_data_size,
+    const InType* input,
+    const IndexType* indices,
+    const int32_t* compressed_indices_table,
+    const OffsetType* offsets_or_lengths,
+    const float* weights, // optional, can be null for non-weighted sum
+    const bool normalize_by_lengths,
+    float* out,
+    const bool is_weight_positional,
+    const bool use_offsets) {
+  const bool record_stats = is_stats_enabled();
+  constexpr bool is8bit = std::is_same_v<InType, uint8_t>;
+
+  if constexpr (is8bit) {
+    // block_size is the number of elements and fused_block_size is the size in
+    // bytes of an entire row, including scale and bias.
+    constexpr auto scale_bias_offset = 2 * sizeof(float);
+    const int64_t fused_block_size = block_size + scale_bias_offset;
+    int64_t current = 0;
+    for (int m = 0; m < output_size; ++m) {
+      fillZero(out, block_size);
+      int len = use_offsets ? offsets_or_lengths[m + 1] - offsets_or_lengths[m]
+                            : offsets_or_lengths[m];
+      int64_t end = current + len;
+      if (end > index_size) {
+        return false;
+      }
+      if (record_stats) {
+        EmbeddingStatsTracker::getInstance().recordPattern(
+            uncompressed_data_size,
+            block_size,
+            EmbeddingStatsTracker::DataType::SPARSE_INT8,
+            EmbeddingStatsTracker::DataType::FP32,
+            output_size,
+            len);
+      }
+      const float* weights_addr = weights != nullptr
+          ? (is_weight_positional ? weights : weights + current)
+          : nullptr;
+      for (; current < end; ++current) {
+        IndexType uncompressed_idx = indices[current];
+        if (uncompressed_idx < 0 ||
+            uncompressed_idx >= uncompressed_data_size) {
+          return false;
+        }
+        IndexType idx = compressed_indices_table[uncompressed_idx];
+        // Skip pruned rows.
+        if (idx == -1) {
+          if (weights_addr != nullptr) {
+            weights_addr++;
+          }
+          continue;
+        }
+        // if (idx < 0 || idx >= compressed_data_size) {
+        //   return false;
+        // }
+
+        const uint8_t* scale_bias_addr = reinterpret_cast<const uint8_t*>(
+            input + fused_block_size * idx + block_size);
+
+        float scale = *(reinterpret_cast<const float*>(scale_bias_addr));
+        float bias =
+            *(reinterpret_cast<const float*>(scale_bias_addr + sizeof(float)));
+        if (weights != nullptr) {
+          float weight = *weights_addr++;
+          scale *= weight;
+          bias *= weight;
+        }
+
+        const InType* input_row = input + fused_block_size * idx;
+        int64_t j = 0;
+#ifdef FBGEMM_VECTOR_WIDTH
+        for (; j < block_size - (block_size % FBGEMM_VECTOR_WIDTH); ++j) {
+          InType value = *input_row++;
+          out[j] = std::fma(scale, value, out[j] + bias);
+        }
+#endif
+        for (; j < block_size; ++j) {
+          InType value = *input_row++;
+          out[j] = std::fma(scale, value, out[j] + bias);
+        }
+      }
+      if (normalize_by_lengths && len) {
+        float scale = 1.f / len;
+        for (int j = 0; j < block_size; ++j) {
+          out[j] *= scale;
+        }
+      }
+      out += block_size;
+    }
+    return current == index_size;
+  } else {
+    // Reference implementation of FP32 SLS
+
+    int64_t current = 0;
+    for (int m = 0; m < output_size; ++m) {
+      fillZero(out, block_size);
+      int len = use_offsets ? offsets_or_lengths[m + 1] - offsets_or_lengths[m]
+                            : offsets_or_lengths[m];
+      int64_t end = current + len;
+      if (end > index_size) {
+        return false;
+      }
+
+      if (record_stats) {
+        EmbeddingStatsTracker::getInstance().recordPattern(
+            uncompressed_data_size,
+            block_size,
+            EmbeddingStatsTracker::DataType::SPARSE_FP32,
+            EmbeddingStatsTracker::DataType::FP32,
+            output_size,
+            len);
+      }
+
+      const float* weights_addr = weights != nullptr
+          ? (is_weight_positional ? weights : weights + current)
+          : nullptr;
+      for (; current < end; ++current) {
+        IndexType uncompressed_idx = indices[current];
+        if (uncompressed_idx < 0 ||
+            uncompressed_idx >= uncompressed_data_size) {
+          return false;
+        }
+        IndexType idx = compressed_indices_table[uncompressed_idx];
+        // Skip pruned rows.
+        if (idx == -1) {
+          if (weights_addr != nullptr) {
+            weights_addr++;
+          }
+          continue;
+        }
+
+        float weight = 1.f;
+        if (weights != nullptr) {
+          weight = *weights_addr++;
+        }
+
+        const InType* input_row = input + block_size * idx;
+        int64_t j = 0;
+#ifdef FBGEMM_VECTOR_WIDTH
+        for (; j < block_size - (block_size % FBGEMM_VECTOR_WIDTH); ++j) {
+          const InType* inptr = input_row++;
+          out[j] = std::fma(weight, convert_ref<float>(*inptr), out[j]);
+        }
+#endif
+        for (; j < block_size; ++j) {
+          const InType* inptr = input_row++;
+          out[j] = std::fma(weight, convert_ref<float>(*inptr), out[j]);
+        }
+      }
+      if (normalize_by_lengths && len) {
+        float scale = 1.f / len;
+        for (int j = 0; j < block_size; ++j) {
+          out[j] *= scale;
+        }
+      }
+      out += block_size;
+    }
+    return current == index_size;
+  }
+}
+
+/// @ingroup tbe-cpu-autovec
+
+template <typename InType>
+static constexpr int64_t stride_SpMDMWithStrides(
+    int64_t block_size,
+    bool scale_bias_last) {
+  if constexpr (std::is_same_v<InType, uint8_t>) {
+    const size_t scale_bias_offset =
+        2 * (scale_bias_last ? sizeof(float) : sizeof(uint16_t));
+    return block_size + scale_bias_offset;
+  }
+  return block_size;
+}
+
+namespace {
+
+// Builds the fully generic kernel: every parameter stays a runtime value. This
+// is the catch-all that always exists (it replaces the old all-`var`
+// SPECIALIZE(...) expansion).
+template <
+    typename InType,
+    typename IndexType,
+    typename OffsetType,
+    typename OutType>
+EmbeddingSpMDMKernel<InType, IndexType, OffsetType, OutType> make_spmdm_generic(
+    int64_t block_size,
+    bool has_weight,
+    bool normalize_by_lengths,
+    bool is_weight_positional,
+    bool use_offsets,
+    int64_t output_stride,
+    int64_t input_stride,
+    bool scale_bias_last,
+    bool no_bag) {
+  return [=](int64_t output_size,
+             int64_t index_size,
+             int64_t data_size,
+             const InType* input,
+             const IndexType* indices,
+             const OffsetType* offsets_or_lengths,
+             const float* weights,
+             OutType* out) {
+    if (!has_weight) {
+      weights = nullptr;
+    }
+    if constexpr (std::is_same_v<InType, uint8_t>) {
+      return EmbeddingSpMDM8Bit_autovec(
+          block_size,
+          output_size,
+          index_size,
+          data_size,
+          reinterpret_cast<const uint8_t*>(input),
+          indices,
+          offsets_or_lengths,
+          weights,
+          normalize_by_lengths,
+          out,
+          is_weight_positional,
+          use_offsets,
+          output_stride,
+          input_stride,
+          scale_bias_last,
+          no_bag);
+    } else {
+      return EmbeddingSpMDM_autovec(
+          block_size,
+          output_size,
+          index_size,
+          data_size,
+          input,
+          indices,
+          offsets_or_lengths,
+          weights,
+          normalize_by_lengths,
+          out,
+          is_weight_positional,
+          use_offsets,
+          output_stride,
+          input_stride,
+          scale_bias_last,
+          no_bag);
+    }
+  };
+}
+
+// Builds a kernel with the block size baked in as a compile-time constant
+// (NTTP), together with the booleans that every FBGEMM_MORE_SPECIALIZATION
+// variant pins. With a known block size the inner loops have a fixed trip
+// count, so the autovectorizer can specialize them.
+template <
+    int64_t BlockSize,
+    bool HasWeight,
+    bool ScaleBiasLast,
+    typename InType,
+    typename IndexType,
+    typename OffsetType,
+    typename OutType>
+EmbeddingSpMDMKernel<InType, IndexType, OffsetType, OutType>
+make_spmdm_fixed_block_size(int64_t output_stride) {
+  // Pinned by every FBGEMM_MORE_SPECIALIZATION variant.
+  constexpr bool kNormalizeByLengths = false;
+  constexpr bool kIsWeightPositional = false;
+  constexpr bool kUseOffsets = true;
+  constexpr bool kNoBag = false;
+  // The old macro always matched and passed the stride computed with
+  // scale_bias_last == false, independent of ScaleBiasLast.
+  constexpr int64_t kInputStride =
+      stride_SpMDMWithStrides<InType>(BlockSize, /*scale_bias_last=*/false);
+  return [=](int64_t output_size,
+             int64_t index_size,
+             int64_t data_size,
+             const InType* input,
+             const IndexType* indices,
+             const OffsetType* offsets_or_lengths,
+             const float* weights,
+             OutType* out) {
+    if constexpr (!HasWeight) {
+      weights = nullptr;
+    }
+    if constexpr (std::is_same_v<InType, uint8_t>) {
+      return EmbeddingSpMDM8Bit_autovec(
+          BlockSize,
+          output_size,
+          index_size,
+          data_size,
+          reinterpret_cast<const uint8_t*>(input),
+          indices,
+          offsets_or_lengths,
+          weights,
+          kNormalizeByLengths,
+          out,
+          kIsWeightPositional,
+          kUseOffsets,
+          output_stride,
+          kInputStride,
+          ScaleBiasLast,
+          kNoBag);
+    } else {
+      return EmbeddingSpMDM_autovec(
+          BlockSize,
+          output_size,
+          index_size,
+          data_size,
+          input,
+          indices,
+          offsets_or_lengths,
+          weights,
+          kNormalizeByLengths,
+          out,
+          kIsWeightPositional,
+          kUseOffsets,
+          output_stride,
+          kInputStride,
+          ScaleBiasLast,
+          kNoBag);
+    }
+  };
+}
+
+// Folds over the candidate block sizes for one (HasWeight, ScaleBiasLast)
+// combination and returns the matching block-size-specialized kernel, or an
+// empty kernel if the runtime block_size / input_stride match none of them.
+template <
+    bool HasWeight,
+    bool ScaleBiasLast,
+    typename InType,
+    typename IndexType,
+    typename OffsetType,
+    typename OutType>
+EmbeddingSpMDMKernel<InType, IndexType, OffsetType, OutType>
+try_spmdm_fixed_block_size(
+    int64_t block_size,
+    int64_t input_stride,
+    int64_t output_stride) {
+  EmbeddingSpMDMKernel<InType, IndexType, OffsetType, OutType> kernel;
+  [&]<int64_t... BlockSizes>(std::integer_sequence<int64_t, BlockSizes...>) {
+    (void)((block_size == BlockSizes &&
+            input_stride ==
+                stride_SpMDMWithStrides<InType>(BlockSizes, false) &&
+            (kernel = make_spmdm_fixed_block_size<
+                 BlockSizes,
+                 HasWeight,
+                 ScaleBiasLast,
+                 InType,
+                 IndexType,
+                 OffsetType,
+                 OutType>(output_stride),
+             true)) ||
+           ...);
+  }(std::integer_sequence<
+      int64_t,
+      4,
+      24,
+      32,
+      36,
+      64,
+      72,
+      96,
+      124,
+      128,
+      252,
+      256,
+      320,
+      384,
+      508,
+      512,
+      576,
+      768,
+      1024>{});
+  return kernel;
+}
+
+} // namespace
+
+template <
+    typename InType,
+    typename IndexType,
+    typename OffsetType,
+    typename OutType>
+EmbeddingSpMDMKernel<InType, IndexType, OffsetType, OutType>
+GenerateEmbeddingSpMDMWithStrides_autovec(
+    int64_t block_size,
+    bool has_weight,
+    bool normalize_by_lengths,
+    int prefetch [[maybe_unused]],
+    bool is_weight_positional,
+    bool use_offsets,
+    int64_t output_stride,
+    int64_t input_stride,
+    bool scale_bias_last,
+    bool no_bag) {
+  if (output_stride == -1) {
+    output_stride = block_size;
+  }
+  if (input_stride == -1) {
+    input_stride = stride_SpMDMWithStrides<InType>(block_size, scale_bias_last);
+  }
+
+#ifdef FBGEMM_MORE_SPECIALIZATION
+  // Block-size-specialized fast paths. Every specialized variant pins
+  // normalize_by_lengths=false, is_weight_positional=false, use_offsets=true,
+  // no_bag=false and varies only (has_weight, scale_bias_last) on top of the
+  // block size, so dispatch on that pair and let try_spmdm_fixed_block_size()
+  // fold over the candidate block sizes.
+  if (!normalize_by_lengths && !is_weight_positional && use_offsets &&
+      !no_bag) {
+    auto make_fixed = [&]<bool HasWeight>() {
+      auto make_layout = [&]<bool ScaleBiasLast>() {
+        return try_spmdm_fixed_block_size<
+            HasWeight,
+            ScaleBiasLast,
+            InType,
+            IndexType,
+            OffsetType,
+            OutType>(block_size, input_stride, output_stride);
+      };
+      return scale_bias_last ? make_layout.template operator()<true>()
+                             : make_layout.template operator()<false>();
+    };
+    auto kernel = has_weight ? make_fixed.template operator()<true>()
+                             : make_fixed.template operator()<false>();
+    if (kernel) {
+      return kernel;
+    }
+  }
+  WARN_ONCE(
+      "fbgemm warning: "
+      "using non-specialized EmbeddingSpMDM_autovec (may be slow)\n"
+      "    parameters: block_size: %ld has_weight: %d normalize_by_lengths: %d "
+      "is_weight_positional: %d use_offsets: %d output_stride: %ld "
+      "input_stride: %ld scale_bias_last: %d no_bag: %d\n",
+      static_cast<long>(block_size),
+      static_cast<int>(has_weight),
+      static_cast<int>(normalize_by_lengths),
+      static_cast<int>(is_weight_positional),
+      static_cast<int>(use_offsets),
+      static_cast<long>(output_stride),
+      static_cast<long>(input_stride),
+      static_cast<int>(scale_bias_last),
+      static_cast<int>(no_bag));
+#endif
+
+  return make_spmdm_generic<InType, IndexType, OffsetType, OutType>(
+      block_size,
+      has_weight,
+      normalize_by_lengths,
+      is_weight_positional,
+      use_offsets,
+      output_stride,
+      input_stride,
+      scale_bias_last,
+      no_bag);
+}
+
+static constexpr int64_t stride_SpMDMNBitWith(
+    int input_bit_rate,
+    int64_t block_size) {
+  const int num_elem_per_byte = 8 / input_bit_rate;
+  constexpr size_t scale_bias_size = 2 * sizeof(float16);
+  return div_up(block_size, num_elem_per_byte) + scale_bias_size;
+}
+
+namespace {
+
+// Builds an NBit kernel with input_bit_rate, block size and the pinned booleans
+// baked in as compile-time constants (the old FBGEMM_MORE_SPECIALIZATION
+// variants, which exist for input_bit_rate == 4 only).
+template <
+    int InputBitRate,
+    int64_t BlockSize,
+    bool HasWeight,
+    bool ScaleBiasLast,
+    typename IndexType,
+    typename OffsetType,
+    typename OutType>
+EmbeddingSpMDMNBitKernel<HasWeight, IndexType, OffsetType, OutType>
+make_nbit_fixed_block_size(int64_t output_stride) {
+  // Pinned by every FBGEMM_MORE_SPECIALIZATION variant.
+  constexpr bool kNormalizeByLengths = false;
+  constexpr bool kIsWeightPositional = false;
+  constexpr bool kUseOffsets = true;
+  constexpr bool kNoBag = false;
+  constexpr int kOutputBitRate = 8 * static_cast<int>(sizeof(OutType));
+  constexpr int64_t kInputStride =
+      stride_SpMDMNBitWith(InputBitRate, BlockSize);
+  return [=](int64_t output_size,
+             int64_t index_size,
+             int64_t data_size,
+             const uint8_t* input,
+             const IndexType* indices,
+             const OffsetType* offsets_or_lengths,
+             OutType* out,
+             auto... weight_args) {
+    const float* weights = nullptr;
+    ((weights = weight_args), ...);
+    return EmbeddingSpMDMNBit_autovec<InputBitRate, HasWeight>(
+        BlockSize,
+        output_size,
+        index_size,
+        data_size,
+        input,
+        indices,
+        offsets_or_lengths,
+        weights,
+        kNormalizeByLengths,
+        out,
+        kIsWeightPositional,
+        kUseOffsets,
+        output_stride,
+        kInputStride,
+        ScaleBiasLast,
+        kNoBag,
+        kOutputBitRate);
+  };
+}
+
+// Folds over the candidate NBit block sizes for one (HasWeight, ScaleBiasLast)
+// combination and returns the matching block-size-specialized kernel, or an
+// empty kernel if nothing matches.
+template <
+    int InputBitRate,
+    bool HasWeight,
+    bool ScaleBiasLast,
+    typename IndexType,
+    typename OffsetType,
+    typename OutType>
+EmbeddingSpMDMNBitKernel<HasWeight, IndexType, OffsetType, OutType>
+try_nbit_fixed_block_size(
+    int64_t block_size,
+    int64_t input_stride,
+    int64_t output_stride,
+    int output_bit_rate) {
+  if (output_bit_rate != 8 * static_cast<int>(sizeof(OutType))) {
+    return {};
+  }
+  EmbeddingSpMDMNBitKernel<HasWeight, IndexType, OffsetType, OutType> kernel;
+  [&]<int64_t... BlockSizes>(std::integer_sequence<int64_t, BlockSizes...>) {
+    (void)((block_size == BlockSizes &&
+            input_stride == stride_SpMDMNBitWith(InputBitRate, BlockSizes) &&
+            (kernel = make_nbit_fixed_block_size<
+                 InputBitRate,
+                 BlockSizes,
+                 HasWeight,
+                 ScaleBiasLast,
+                 IndexType,
+                 OffsetType,
+                 OutType>(output_stride),
+             true)) ||
+           ...);
+  }(std::integer_sequence<
+      int64_t,
+      32,
+      56,
+      64,
+      96,
+      120,
+      128,
+      248,
+      256,
+      320,
+      384,
+      512,
+      576,
+      768,
+      1024>{});
+  return kernel;
+}
+
+} // namespace
+
+template <
+    bool HasWeight,
+    typename IndexType,
+    typename OffsetType,
+    typename OutType>
+FBGEMM_API EmbeddingSpMDMNBitKernel<HasWeight, IndexType, OffsetType, OutType>
+GenerateEmbeddingSpMDMNBitWithStrides_autovec(
+    int input_bit_rate,
+    int64_t block_size,
+    bool normalize_by_lengths,
+    int prefetch [[maybe_unused]],
+    bool is_weight_positional,
+    bool use_offsets,
+    int64_t output_stride,
+    int64_t input_stride,
+    bool scale_bias_last,
+    bool no_bag,
+    int output_bit_rate) {
+  if (output_bit_rate == -1) {
+    output_bit_rate = 8 * sizeof(OutType);
+  }
+  if (output_stride == -1) {
+    output_stride = no_bag && output_bit_rate == 4
+        ? nbit_embedding_int4_row_size_in_bytes(block_size)
+        : block_size;
+  }
+
+  if (input_stride == -1) {
+    input_stride = stride_SpMDMNBitWith(input_bit_rate, block_size);
+  }
+
+#ifdef FBGEMM_MORE_SPECIALIZATION
+  // Block-size-specialized fast paths, which exist for input_bit_rate == 4
+  // only. Every variant pins normalize_by_lengths=false,
+  // is_weight_positional=false, use_offsets=true, no_bag=false and
+  // output_bit_rate=8*sizeof(OutType), and varies only (HasWeight,
+  // scale_bias_last) on top of the block size.
+  if (input_bit_rate == 4 && !normalize_by_lengths && !is_weight_positional &&
+      use_offsets && !no_bag) {
+    auto make_fixed = [&]<bool ScaleBiasLast>() {
+      return try_nbit_fixed_block_size<
+          4,
+          HasWeight,
+          ScaleBiasLast,
+          IndexType,
+          OffsetType,
+          OutType>(block_size, input_stride, output_stride, output_bit_rate);
+    };
+    auto kernel = scale_bias_last ? make_fixed.template operator()<true>()
+                                  : make_fixed.template operator()<false>();
+    if (kernel) {
+      return kernel;
+    }
+  }
+  WARN_ONCE(
+      "fbgemm warning: "
+      "using non-specialized EmbeddingSpMDMNBit_autovec (may be slow)\n"
+      "    parameters: input_bit_rate: %d block_size: %ld has_weight: %d "
+      "normalize_by_lengths: %d is_weight_positional: %d use_offsets: %d "
+      "output_stride: %ld input_stride: %ld scale_bias_last: %d no_bag: %d "
+      "output_bit_rate: %d\n",
+      input_bit_rate,
+      static_cast<long>(block_size),
+      static_cast<int>(HasWeight),
+      static_cast<int>(normalize_by_lengths),
+      static_cast<int>(is_weight_positional),
+      static_cast<int>(use_offsets),
+      static_cast<long>(output_stride),
+      static_cast<long>(input_stride),
+      static_cast<int>(scale_bias_last),
+      static_cast<int>(no_bag),
+      output_bit_rate);
+#endif
+
+  auto make_generic = [&]<int InputBitRate>() {
+    return [=](int64_t output_size,
+               int64_t index_size,
+               int64_t data_size,
+               const uint8_t* input,
+               const IndexType* indices,
+               const OffsetType* offsets_or_lengths,
+               OutType* out,
+               auto... weight_args) {
+      const float* weights = nullptr;
+      ((weights = weight_args), ...);
+      return EmbeddingSpMDMNBit_autovec<InputBitRate, HasWeight>(
+          block_size,
+          output_size,
+          index_size,
+          data_size,
+          input,
+          indices,
+          offsets_or_lengths,
+          weights,
+          normalize_by_lengths,
+          out,
+          is_weight_positional,
+          use_offsets,
+          output_stride,
+          input_stride,
+          scale_bias_last,
+          no_bag,
+          output_bit_rate);
+    };
+  };
+  if (input_bit_rate == 2) {
+    return make_generic.template operator()<2>();
+  }
+  if (input_bit_rate == 4) {
+    return make_generic.template operator()<4>();
+  }
+  abort(); // should not get here
+} // NOLINT(clang-analyzer-cplusplus.NewDeleteLeaks)
+
+template <typename IndexType, typename OffsetType, typename OutType>
+EmbeddingSpMDMKernel<uint8_t, IndexType, OffsetType, OutType>
+GenerateEmbeddingSpMDMFP8WithStrides_autovec(
+    int64_t block_size,
+    bool normalize_by_lengths,
+    bool is_weight_positional,
+    bool use_offsets,
+    int64_t output_stride,
+    int64_t input_stride,
+    int exponent_bits,
+    int exponent_bias) {
+  if (output_stride == -1) {
+    output_stride = block_size;
+  }
+  if (input_stride == -1) {
+    input_stride = block_size;
+  }
+  const int mantissa_bits = 7 - exponent_bits;
+  const float multiplier =
+      std::bit_cast<float>(uint32_t(254 - exponent_bias) << 23);
+  return [=](int64_t output_size,
+             int64_t index_size,
+             int64_t data_size,
+             const uint8_t* input,
+             const IndexType* indices,
+             const OffsetType* offsets_or_lengths,
+             const float* weights,
+             OutType* out) {
+    const bool record_stats = is_stats_enabled();
+    return detail::embedding_spmdm_fp8(
+        block_size,
+        output_size,
+        index_size,
+        data_size,
+        input,
+        indices,
+        offsets_or_lengths,
+        weights,
+        out,
+        is_weight_positional,
+        normalize_by_lengths,
+        use_offsets,
+        output_stride,
+        input_stride,
+        [=](uint8_t value) {
+          return detail::hfp8_to_float(value, mantissa_bits, multiplier);
+        },
+        [record_stats](
+            int64_t rows, int64_t dims, int64_t batch, int64_t length) {
+          if (record_stats) {
+            EmbeddingStatsTracker::getInstance().recordPattern(
+                rows,
+                dims,
+                EmbeddingStatsTracker::DataType::FP8,
+                get_output_type<OutType>(),
+                batch,
+                length);
+          }
+        },
+        true);
+  };
+}
+
+template <typename InType, typename IndexType, typename OffsetType>
+typename EmbeddingSpMDMRowWiseSparseKernelSignature<
+    InType,
+    IndexType,
+    OffsetType>::Type
+GenerateEmbeddingSpMDMRowWiseSparse_autovec(
+    int64_t block_size,
+    bool has_weight,
+    bool normalize_by_lengths,
+    int prefetch [[maybe_unused]],
+    bool is_weight_positional,
+    bool use_offsets) {
+  return [=](int64_t output_size,
+             int64_t index_size,
+             int64_t uncompressed_data_size,
+             const InType* input,
+             const IndexType* indices,
+             const OffsetType* offsets_or_lengths,
+             const float* weights,
+             float* out,
+             const int32_t* compressed_indices_table) {
+    if (!has_weight) {
+      weights = nullptr;
+    }
+    return EmbeddingSpMDMRowWiseSparse_autovec(
+        /*block_size=*/block_size,
+        /*output_size=*/output_size,
+        /*index_size=*/index_size,
+        /*uncompressed_data_size=*/uncompressed_data_size,
+        /*input=*/input,
+        /*indices=*/indices,
+        /*compressed_indices_table=*/compressed_indices_table,
+        /*offsets_or_lengths=*/offsets_or_lengths,
+        /*weights=*/weights,
+        /*normalize_by_lengths=*/normalize_by_lengths,
+        /*out=*/out,
+        /*is_weight_positional=*/is_weight_positional,
+        /*use_offsets=*/use_offsets);
+  };
+}
+
+#define INSTANTIATE_SPMDM_NBIT_WITH_STRIDES(I, O, T, W)      \
+  template FBGEMM_API EmbeddingSpMDMNBitKernel<W, I, O, T>   \
+  GenerateEmbeddingSpMDMNBitWithStrides_autovec<W, I, O, T>( \
+      int, int64_t, bool, int, bool, bool, int64_t, int64_t, bool, bool, int);
+
+#define INSTANTIATE_SPMDM_FP8(INDEX_TYPE, OFFSET_TYPE, OUT_TYPE)            \
+  template EmbeddingSpMDMKernel<uint8_t, INDEX_TYPE, OFFSET_TYPE, OUT_TYPE> \
+  GenerateEmbeddingSpMDMFP8WithStrides_autovec<                             \
+      INDEX_TYPE,                                                           \
+      OFFSET_TYPE,                                                          \
+      OUT_TYPE>(                                                            \
+      int64_t block_size,                                                   \
+      bool normalize_by_lengths,                                            \
+      bool is_weight_positional,                                            \
+      bool use_offsets,                                                     \
+      int64_t output_stride,                                                \
+      int64_t input_stride,                                                 \
+      int exponent_bits,                                                    \
+      int exponent_bias);
+
+#define INSTANTIATE_SPMDM_NBIT_FP8_BASE(I, O, T)      \
+  INSTANTIATE_SPMDM_NBIT_WITH_STRIDES(I, O, T, false) \
+  INSTANTIATE_SPMDM_NBIT_WITH_STRIDES(I, O, T, true)  \
+  INSTANTIATE_SPMDM_FP8(I, O, T)
+
+#define INSTANTIATE_SPMDM_NBIT_FP8_OUT_T(I, O)              \
+  INSTANTIATE_SPMDM_NBIT_FP8_BASE(I, O, float)              \
+  INSTANTIATE_SPMDM_NBIT_FP8_BASE(I, O, float16)            \
+  INSTANTIATE_SPMDM_NBIT_FP8_BASE(I, O, bfloat16)           \
+  INSTANTIATE_SPMDM_NBIT_WITH_STRIDES(I, O, uint8_t, false) \
+  INSTANTIATE_SPMDM_NBIT_WITH_STRIDES(I, O, uint8_t, true)
+
+#define INSTANTIATE_SPMDM_NBIT_FP8(INDEX_TYPE)          \
+  INSTANTIATE_SPMDM_NBIT_FP8_OUT_T(INDEX_TYPE, int32_t) \
+  INSTANTIATE_SPMDM_NBIT_FP8_OUT_T(INDEX_TYPE, int64_t)
+
+#define INSTANTIATE_SPMDM_ROWWISE(IN_TYPE, OFFSET_TYPE, OUT_TYPE)              \
+  template typename EmbeddingSpMDMRowWiseSparseKernelSignature<                \
+      IN_TYPE,                                                                 \
+      OFFSET_TYPE,                                                             \
+      OUT_TYPE>::Type                                                          \
+  GenerateEmbeddingSpMDMRowWiseSparse_autovec<IN_TYPE, OFFSET_TYPE, OUT_TYPE>( \
+      int64_t block_size,                                                      \
+      bool has_weight,                                                         \
+      bool normalize_by_lengths,                                               \
+      int prefetch,                                                            \
+      bool is_weight_positional,                                               \
+      bool use_offsets);
+
+#define INSTANTIATE_SPMDM_BASE(IN_TYPE, INDEX_TYPE, OFFSET_TYPE, OUT_TYPE)  \
+  template EmbeddingSpMDMKernel<IN_TYPE, INDEX_TYPE, OFFSET_TYPE, OUT_TYPE> \
+  GenerateEmbeddingSpMDMWithStrides_autovec<                                \
+      IN_TYPE,                                                              \
+      INDEX_TYPE,                                                           \
+      OFFSET_TYPE,                                                          \
+      OUT_TYPE>(                                                            \
+      int64_t block_size,                                                   \
+      bool has_weight,                                                      \
+      bool normalize_by_lengths,                                            \
+      int prefetch,                                                         \
+      bool is_weight_positional,                                            \
+      bool use_offsets,                                                     \
+      int64_t output_stride,                                                \
+      int64_t input_stride,                                                 \
+      bool scale_bias_last,                                                 \
+      bool no_bag);
+
+#define INSTANTIATE_SPMDM_OUT_T(IN_TYPE, INDEX_TYPE, OFFSET_TYPE)        \
+  INSTANTIATE_SPMDM_BASE(IN_TYPE, INDEX_TYPE, OFFSET_TYPE, float)        \
+  INSTANTIATE_SPMDM_BASE(IN_TYPE, INDEX_TYPE, OFFSET_TYPE, float16)      \
+  INSTANTIATE_SPMDM_BASE(IN_TYPE, INDEX_TYPE, OFFSET_TYPE, bfloat16)     \
+  INSTANTIATE_SPMDM_BASE(IN_TYPE, INDEX_TYPE, OFFSET_TYPE, std::uint8_t) \
+  INSTANTIATE_SPMDM_ROWWISE(IN_TYPE, INDEX_TYPE, OFFSET_TYPE)
+
+#define INSTANTIATE_SPMDM_OFFSET_T(IN_TYPE, INDEX_TYPE)      \
+  INSTANTIATE_SPMDM_OUT_T(IN_TYPE, INDEX_TYPE, std::int32_t) \
+  INSTANTIATE_SPMDM_OUT_T(IN_TYPE, INDEX_TYPE, std::int64_t)
+
+#define INSTANTIATE_SPMDM_INDEX_T(IN_TYPE)          \
+  INSTANTIATE_SPMDM_OFFSET_T(IN_TYPE, std::int32_t) \
+  INSTANTIATE_SPMDM_OFFSET_T(IN_TYPE, std::int64_t)
+
+namespace {
+
+// Builds the NBit row-wise-sparse kernel with bit_rate baked in as a
+// compile-time constant (the old dispatch specialized only on bit_rate);
+// every other parameter stays a runtime value.
+template <int BitRate, typename IndexType, typename OffsetType>
+typename EmbeddingSpMDMRowWiseSparseKernelSignature<
+    uint8_t,
+    IndexType,
+    OffsetType>::Type
+make_nbit_rowwise_sparse_generic(
+    int64_t block_size,
+    bool has_weight,
+    bool normalize_by_lengths,
+    bool is_weight_positional,
+    bool use_offsets) {
+  return [=](int64_t output_size,
+             int64_t index_size,
+             int64_t uncompressed_data_size,
+             const uint8_t* input,
+             const IndexType* indices,
+             const OffsetType* offsets_or_lengths,
+             const float* weights,
+             float* out,
+             const int32_t* compressed_indices_table) {
+    if (!has_weight) {
+      weights = nullptr;
+    }
+    return EmbeddingSpMDMNBitRowWiseSparse_autovec<BitRate>(
+        block_size,
+        output_size,
+        index_size,
+        uncompressed_data_size,
+        input,
+        indices,
+        compressed_indices_table,
+        offsets_or_lengths,
+        weights,
+        normalize_by_lengths,
+        out,
+        is_weight_positional,
+        use_offsets);
+  };
+}
+
+} // namespace
+
+template <typename IndexType, typename OffsetType>
+typename EmbeddingSpMDMRowWiseSparseKernelSignature<
+    uint8_t,
+    IndexType,
+    OffsetType>::Type
+GenerateEmbeddingSpMDMNBitRowWiseSparse_autovec(
+    int bit_rate,
+    int64_t block_size,
+    bool has_weight,
+    bool normalize_by_lengths,
+    [[maybe_unused]] int prefetch,
+    bool is_weight_positional,
+    bool use_offsets) {
+  assert((bit_rate == 2 || bit_rate == 4) && "bit_rate must be 2 or 4");
+  if (bit_rate == 4) {
+    return make_nbit_rowwise_sparse_generic<4, IndexType, OffsetType>(
+        block_size,
+        has_weight,
+        normalize_by_lengths,
+        is_weight_positional,
+        use_offsets);
+  }
+  if (bit_rate == 2) {
+    return make_nbit_rowwise_sparse_generic<2, IndexType, OffsetType>(
+        block_size,
+        has_weight,
+        normalize_by_lengths,
+        is_weight_positional,
+        use_offsets);
+  }
+  abort(); // should not get here
+}
+
+#define INSTANTIATE_SPMDM_NBIT_ROWWISE_SPARSE(INDEX_TYPE, OFFSET_TYPE)      \
+  template typename EmbeddingSpMDMRowWiseSparseKernelSignature<             \
+      uint8_t,                                                              \
+      INDEX_TYPE,                                                           \
+      OFFSET_TYPE>::Type                                                    \
+  GenerateEmbeddingSpMDMNBitRowWiseSparse_autovec<INDEX_TYPE, OFFSET_TYPE>( \
+      int bit_rate,                                                         \
+      int64_t block_size,                                                   \
+      bool has_weight,                                                      \
+      bool normalize_by_lengths,                                            \
+      int prefetch,                                                         \
+      bool is_weight_positional,                                            \
+      bool use_offsets);
+
+} // namespace fbgemm
