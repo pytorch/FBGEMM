@@ -89,6 +89,21 @@ void expectEqual(
       loc.function_name());
 }
 
+void expectLessEqual(
+    const auto& got,
+    const auto& bound,
+    std::string_view what,
+    std::source_location loc) {
+  if (got <= bound) {
+    return;
+  }
+  throw Error(
+      str(what, ": got ", +got, ", expected at most ", +bound),
+      loc.file_name(),
+      static_cast<int>(loc.line()),
+      loc.function_name());
+}
+
 void expectRangesEqual(
     const auto& got,
     const auto& expected,
