@@ -62,8 +62,14 @@ __global__ __launch_bounds__(kMaxThreads) void jagged_jagged_bmm_kernel(
         const auto length = min(row_end - row_start, (index_t)max_L);
 
         if (length > 0) {
+          static_assert(
+              (BLOCK_TILE_K & (BLOCK_TILE_K - 1)) == 0,
+              "BLOCK_TILE_K must be a power of 2");
           __shared__ scalar_t As[BLOCK_TILE_M][BLOCK_TILE_K];
           __shared__ scalar_t Bs[BLOCK_TILE_K][BLOCK_TILE_N];
+          auto swizzle_a_col = [](int row, int col) {
+            return col ^ ((row >> 1) & (BLOCK_TILE_K - 1));
+          };
 
           const auto NUM_K_BLOCKS = (length + BLOCK_TILE_K - 1) / BLOCK_TILE_K;
 
@@ -94,11 +100,13 @@ __global__ __launch_bounds__(kMaxThreads) void jagged_jagged_bmm_kernel(
               auto x_row_offset =
                   block_row * BLOCK_TILE_M + inner_row_a + offset;
               auto x_col_offset = block * BLOCK_TILE_K + inner_col_a;
+              const auto a_row = inner_row_a + offset;
+              const auto a_col = swizzle_a_col(a_row, inner_col_a);
               if ((x_row_offset < M) && (x_col_offset < length)) {
-                As[inner_row_a + offset][inner_col_a] =
+                As[a_row][a_col] =
                     x_values[row_start + x_col_offset][x_row_offset];
               } else {
-                As[inner_row_a + offset][inner_col_a] = 0;
+                As[a_row][a_col] = 0;
               }
             }
 
@@ -125,7 +133,8 @@ __global__ __launch_bounds__(kMaxThreads) void jagged_jagged_bmm_kernel(
             for (auto k = 0; k < BLOCK_TILE_K; k++) {
               // Load values from shared memory to registers for x_values
               for (auto row = 0; row < THREAD_TILE_M; row++) {
-                fragment_a[row] = As[thread_row * THREAD_TILE_M + row][k];
+                const auto a_row = thread_row * THREAD_TILE_M + row;
+                fragment_a[row] = As[a_row][swizzle_a_col(a_row, k)];
               }
 
               // Load values from shared memory to registers for y
