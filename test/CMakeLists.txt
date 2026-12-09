@@ -47,6 +47,7 @@ function(add_gtest TESTNAME)
     PlatformSpecificKernelsTests/Float16ConvertTestUtils.cc
     PlatformSpecificKernelsTests/SegmentedCopyByMaskTestUtils.cc
     QuantizationHelpers.cc
+    TestAllocator.cc
     TestUtils.cc)
 
   add_executable(${TESTNAME} ${test_sources})

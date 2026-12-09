@@ -218,6 +218,7 @@ cc_library(
         "test/PlatformSpecificKernelsTests/Float16ConvertTestUtils.cc",
         "test/PlatformSpecificKernelsTests/SegmentedCopyByMaskTestUtils.cc",
         "test/QuantizationHelpers.cc",
+        "test/TestAllocator.cc",
         "test/TestUtils.cc",
     ],
     copts = select({
