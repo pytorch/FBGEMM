@@ -216,6 +216,10 @@ Functions</h2></td></tr>
 <tr class="memitem:a1671cc912f6aa4bab678a0d255c8a690" id="r_a1671cc912f6aa4bab678a0d255c8a690"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#a1671cc912f6aa4bab678a0d255c8a690">SparseDenseMM</a> (int M, int N, const int *row_ptr, const int *col_idx, const float *values, const float *B, int ldb, float *C, int ldc, bool accum=false)</td></tr>
 <tr class="memitem:a25c40fb5a5070ea7ea71c695b1614d38" id="r_a25c40fb5a5070ea7ea71c695b1614d38"><td class="memTemplParams" colspan="2">template&lt;typename T&gt; </td></tr>
 <tr class="memitem:a25c40fb5a5070ea7ea71c695b1614d38 template"><td class="memItemLeft">T&#160;</td><td class="memItemRight"><a class="el" href="#a25c40fb5a5070ea7ea71c695b1614d38">Quantize</a> (float src, std::int32_t zero_point, float scale, int result_precision, bool result_is_signed=std::is_signed_v&lt; T &gt;)</td></tr>
+<tr class="memitem:a2685aff09d1b899e18c0092fe5b6085f" id="r_a2685aff09d1b899e18c0092fe5b6085f"><td class="memTemplParams" colspan="2">template&lt;typename T, FbgemmHalfType InputType&gt; <br />
+requires ( std::is_same_v&lt;T, std::int8_t&gt; || std::is_same_v&lt;T, std::uint8_t&gt; || std::is_same_v&lt;T, std::int16_t&gt; || std::is_same_v<br class="typebreak" />
+&lt;T, std::uint16_t&gt;)</td></tr>
+<tr class="memitem:a2685aff09d1b899e18c0092fe5b6085f template"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="#a2685aff09d1b899e18c0092fe5b6085f">Quantize</a> (const InputType *src, T *dst, std::int64_t len, const <a class="el" href="structfbgemm_1_1_tensor_quantization_params.html">TensorQuantizationParams</a> &amp;qparams, int thread_id=0, int num_threads=1)</td></tr>
 <tr class="memitem:ga7a5705b5705425abc8f72fe339c2ae91" id="r_ga7a5705b5705425abc8f72fe339c2ae91"><td class="memTemplParams" colspan="2">template&lt;typename T, layout_t LAYOUT = layout_t::KCX&gt; </td></tr>
 <tr class="memitem:ga7a5705b5705425abc8f72fe339c2ae91 template"><td class="memItemLeft">void&#160;</td><td class="memItemRight"><a class="el" href="group__fbgemm-quant-utils-generic.html#ga7a5705b5705425abc8f72fe339c2ae91">QuantizeGroupwise</a> (const float *src, int K, int C, int X, int G, const float *scales, const std::int32_t *zero_points, T *dst)</td></tr>
 <tr class="memitem:gaa51ab0f363fbcdf8ffa0a561884225d9" id="r_gaa51ab0f363fbcdf8ffa0a561884225d9"><td class="memTemplParams" colspan="2">template&lt;typename T&gt; </td></tr>
@@ -2735,8 +2739,58 @@ template&lt;typename T&gt; </div>
 
 </div>
 </div>
+<a id="a2685aff09d1b899e18c0092fe5b6085f" name="a2685aff09d1b899e18c0092fe5b6085f"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a2685aff09d1b899e18c0092fe5b6085f">&#9670;&#160;</a></span>Quantize() <span class="overload">[1/2]</span></h2>
+
+<div class="memitem">
+<div class="memproto">
+<div class="memtemplate">
+template&lt;typename T, FbgemmHalfType InputType&gt; <br />
+requires ( std::is_same_v&lt;T, std::int8_t&gt; || std::is_same_v&lt;T, std::uint8_t&gt; || std::is_same_v&lt;T, std::int16_t&gt; || std::is_same_v<br class="typebreak" />
+&lt;T, std::uint16_t&gt;)</div>
+      <table class="memname">
+        <tr>
+          <td class="memname">void Quantize </td>
+          <td>(</td>
+          <td class="paramtype">const InputType *</td>          <td class="paramname"><span class="paramname"><em>src</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">T *</td>          <td class="paramname"><span class="paramname"><em>dst</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">std::int64_t</td>          <td class="paramname"><span class="paramname"><em>len</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const <a class="el" href="structfbgemm_1_1_tensor_quantization_params.html">TensorQuantizationParams</a> &amp;</td>          <td class="paramname"><span class="paramname"><em>qparams</em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">int</td>          <td class="paramname"><span class="paramname"><em>thread_id</em></span><span class="paramdefsep"> = </span><span class="paramdefval">0</span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">int</td>          <td class="paramname"><span class="paramname"><em>num_threads</em></span><span class="paramdefsep"> = </span><span class="paramdefval">1</span>&#160;)</td>
+        </tr>
+      </table>
+</div><div class="memdoc">
+<p>Quantize FP16 or BF16 input into INT8, UINT8, INT16 or UINT16 with the same affine parameters and thread partitioning as the FP32 overload.</p>
+<p>The scale must be finite and positive. Precision ranges from 1 to the output bit width.</p>
+<p>The 8-bit AVX2 path widens input in registers without an intermediate FP32 buffer. FP16 additionally requires F16C; unsupported CPUs use a portable fallback. The 16-bit output paths use portable scalar code.</p>
+<p>NaNs saturate to the upper quantization bound in every path, including arithmetic NaNs for nonzero BF16 subnormals under DAZ. Exact zero is classified from input bits, independently of the floating environment, and maps to clamped zero_point even when the reciprocal overflows.</p>
+<p>FP32 uses the same NaN and exact-zero policies. AVX2 retains int32 zero-point addition for non-NaN inputs, including wraparound for scaled inputs outside the int32 range. </p>
+
+</div>
+</div>
 <a id="a25c40fb5a5070ea7ea71c695b1614d38" name="a25c40fb5a5070ea7ea71c695b1614d38"></a>
-<h2 class="memtitle"><span class="permalink"><a href="#a25c40fb5a5070ea7ea71c695b1614d38">&#9670;&#160;</a></span>Quantize()</h2>
+<h2 class="memtitle"><span class="permalink"><a href="#a25c40fb5a5070ea7ea71c695b1614d38">&#9670;&#160;</a></span>Quantize() <span class="overload">[2/2]</span></h2>
 
 <div class="memitem">
 <div class="memproto">
@@ -2770,7 +2824,7 @@ template&lt;typename T&gt; </div>
         </tr>
       </table>
 </div><div class="memdoc">
-<p>Quantize src using zero_point and scale, clamp to the specified precision, and convert it to type T </p>
+<p>Quantize src using zero_point and scale, clamp to the specified precision, and convert it to type T. NaNs saturate to the signedness/precision-dependent upper bound. Exact zero maps to clamped zero_point if the reciprocal overflows; zero classification is independent of DAZ. </p>
 
 </div>
 </div>
