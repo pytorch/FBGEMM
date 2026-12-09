@@ -28,6 +28,9 @@ permissions:
 
 jobs:
   build-linux:
+    name: >-
+      Linux ${{ matrix.host-machine.arch }} (${{ matrix.library-type }},
+      ${{ matrix.compiler.name }} ${{ matrix.compiler.version }}, native=${{ matrix.build-native }})
     if: ${{ github.repository_owner == 'pytorch' }}
     runs-on: ${{ matrix.host-machine.instance }}
     container:
@@ -41,6 +44,7 @@ jobs:
       BUILD_ENV: build_${{ matrix.library-type }}
       BUILD_DIR: build_${{ matrix.library-type }}
       BUILD_PARALLELISM: ${{ matrix.host-machine.build-parallelism }}
+      FBGEMM_AARCH64_BUILD_NATIVE: ${{ matrix.build-native }}
     strategy:
       fail-fast: false
       matrix:
@@ -49,11 +53,21 @@ jobs:
           { arch: arm, instance: "mt-l-arm64g3-16-62", build-parallelism: 8 },
         ]
         library-type: [ static, shared ]
+        build-native: [ "OFF" ]
         compiler: [
           { name: gcc, version: 11.4.0 },
           { name: gcc, version: 14.1.0 },
           { name: clang, version: 16.0.6 }
         ]
+        include:
+          - host-machine: { arch: arm, instance: "mt-l-arm64g4-16-62", build-parallelism: 8 }
+            library-type: static
+            compiler: { name: gcc, version: 14.1.0 }
+            build-native: "ON"
+          - host-machine: { arch: arm, instance: "mt-l-arm64g4-16-62", build-parallelism: 8 }
+            library-type: shared
+            compiler: { name: gcc, version: 14.1.0 }
+            build-native: "ON"
 
     steps:
     - name: Setup Build Container
@@ -66,6 +80,16 @@ jobs:
 
     - name: Display System Info
       run: . $PRELUDE; print_system_info
+
+    - name: Verify Native AArch64 Features
+      if: matrix.build-native == 'ON'
+      run: |
+        for feature in sve sve2; do
+          if ! grep -qw "$feature" /proc/cpuinfo; then
+            echo "Native AArch64 tests require CPU feature: $feature"
+            exit 1
+          fi
+        done
 
     - name: Setup Miniconda
       run: . $PRELUDE; setup_miniconda $HOME/miniconda

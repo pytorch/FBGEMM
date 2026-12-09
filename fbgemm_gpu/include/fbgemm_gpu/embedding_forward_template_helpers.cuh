@@ -155,6 +155,8 @@ __device__ __forceinline__ void cp_async_wait() {
     defined(__gfx950__)
 
   __builtin_amdgcn_s_waitcnt(0);
+#elif defined(USE_ROCM) && defined(__gfx1250__)
+  __builtin_amdgcn_s_wait_asynccnt(0);
 #endif
 }
 
@@ -170,6 +172,8 @@ __device__ __forceinline__ void cp_async_wait<0>() {
     defined(__gfx950__)
 
   __builtin_amdgcn_s_waitcnt(0);
+#elif defined(USE_ROCM) && defined(__gfx1250__)
+  __builtin_amdgcn_s_wait_asynccnt(0);
 #endif
 }
 
@@ -247,6 +251,19 @@ __device__ __forceinline__ void cp_async_zfill_cg(
       "global_load_lds_dwordx4 %1, off\n" ::"s"(smem),
       "v"(static_cast<const uint32_t*>(src_ptr))
       :);
+// if MI450
+#elif defined(USE_ROCM) && defined(__gfx1250__)
+  static __device__ __constant__ uint4 zero_tile = {0, 0, 0, 0};
+  static_assert(
+      SizeInBytes == 16,
+      "cp_async_zfill_cg() function is implemented for 16B inputs only");
+  using v4i32 = int __attribute__((ext_vector_type(4)));
+  const void* src_ptr = (pred_guard) ? global_ptr : &zero_tile;
+  __builtin_amdgcn_global_load_async_to_lds_b128(
+      (__attribute__((address_space(1))) v4i32*)(src_ptr),
+      (__attribute__((address_space(3))) v4i32*)(smem_ptr),
+      0,
+      0);
 #else
   static_assert(SizeInBytes == 16, "");
   using AccessType = uint4;

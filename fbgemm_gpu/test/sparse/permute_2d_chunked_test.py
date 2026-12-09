@@ -82,6 +82,9 @@ class Permute2DChunkedTest(unittest.TestCase):
 
     @unittest.skipIf(torch.version.hip is None, "ROCm launch chunking only")
     def test_flat_permute_covers_chunk_boundaries(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("Requires a visible ROCm GPU")
+
         # C++ caches these flags; isolate the test from earlier kernel calls.
         env = os.environ.copy()
         env["FBGEMM_FLAT_PERMUTE_2D"] = "1"

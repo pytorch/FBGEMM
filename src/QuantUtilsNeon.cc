@@ -1070,6 +1070,7 @@ void FusedNBitRowwiseQuantizedSBHalfToFloatOrHalfNeon(
         in_v_0 = svlsr_u32_x(allTruePred, in_v_0, shift);
 
         in_v_0 = svand_n_u32_x(allTruePred, in_v_0, 3);
+        in_v_1 = svdup_n_u32(0);
       }
 
       input += input_columns_mod;

@@ -23,6 +23,7 @@ __configure_fbgemm_build_cmake () {
 
   # shellcheck disable=SC2206
   build_args=(
+    -DFBGEMM_AARCH64_BUILD_NATIVE="${FBGEMM_AARCH64_BUILD_NATIVE:-OFF}"
     -DFBGEMM_USE_SANITIZER=address
     -DFBGEMM_LIBRARY_TYPE=${fbgemm_library_type}
     -DPYTHON_EXECUTABLE=${python_path}
@@ -160,7 +161,7 @@ test_fbgemm_library () {
   echo "[BUILD] Running FBGEMM tests ..."
   # shellcheck disable=SC2086
   print_exec conda run --no-capture-output ${env_prefix} \
-    ctest --rerun-failed --output-on-failure
+    ctest --output-on-failure || return 1
 
   cd - || return 1
 }
