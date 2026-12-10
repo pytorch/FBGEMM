@@ -116,7 +116,7 @@ if [[ $CU_VERSION = cu* ]]; then
 elif [[ $CU_VERSION = rocm* ]]; then
   echo "[NOVA] Setting the FBGEMM build variant: rocm ..."
   export fbgemm_build_variant="rocm"
-  # CU_VERSION has the format `rocm6300`, so extract only the `6300` part
+  # CU_VERSION has the format `rocm10.1`, so extract only the `10.1` part
   export BUILD_ROCM_VERSION="${CU_VERSION:4}"
 
 else
