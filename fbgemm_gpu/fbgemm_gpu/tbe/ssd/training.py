@@ -6479,6 +6479,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                     bucket_ascending_id_tensor if self.kv_zch_params else None
                 ),
                 checkpoint_handle=checkpoint_handle,
+                is_plain_kv=self.kv_zch_params is None,
                 only_load_weight=(
                     True
                     if self.load_ckpt_without_opt and is_loading_checkpoint

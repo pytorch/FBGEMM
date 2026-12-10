@@ -38,7 +38,8 @@ KVTensorWrapper::KVTensorWrapper(
     [[maybe_unused]] const std::optional<
         c10::intrusive_ptr<RocksdbCheckpointHandleWrapper>>,
     bool read_only [[maybe_unused]],
-    bool only_load_weight [[maybe_unused]])
+    bool only_load_weight [[maybe_unused]],
+    bool is_plain_kv [[maybe_unused]])
     // @lint-ignore CLANGTIDY clang-diagnostic-missing-noreturn
     : shape_(std::move(shape)), row_offset_(row_offset) {
   FBEXCEPTION("Not implemented");
