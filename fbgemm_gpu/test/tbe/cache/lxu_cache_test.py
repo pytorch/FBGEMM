@@ -488,5 +488,50 @@ class LXUCacheTest(unittest.TestCase):
             self.assertGreater(output.numel(), 0)
 
 
+class PrefetchPipelineLockTest(unittest.TestCase):
+    @unittest.skipIf(*gpu_unavailable)
+    def test_forward_without_backward_releases_cache_locks(self) -> None:
+        # prefetch_pipeline locks the cache slots of a batch until its backward.
+        # Eval (no_grad) has no backward: without a release in forward, the slots
+        # stayed locked, and after reset_cache_states no row could be cached.
+        cc, cc_ref, E, _ = generate_cache_tbes(
+            T=1,
+            D=2,
+            log_E=3,
+            mixed=False,
+            prefetch_pipeline=True,
+            use_int_weight=True,
+            cache_sets=1,
+        )
+        counter = cc.lxu_cache_locking_counter
+        assert isinstance(counter, Tensor)
+        # Batches a and b of WARP_SIZE // 2 distinct rows fill the single set
+        rows = torch.randperm(E, device=counter.device)[:WARP_SIZE]
+        offsets = torch.arange(WARP_SIZE // 2 + 1, device=counter.device)
+        a = (rows[: WARP_SIZE // 2], offsets)
+        b = (rows[WARP_SIZE // 2 :], offsets)
+
+        # Eval pipeline order (prefetch(i + 1) right after forward(i)), with the
+        # cache reset (in-place checkpoint reload) while b is prefetched
+        with torch.no_grad():
+            cc.prefetch(*a)
+            torch.testing.assert_close(cc(*a), cc_ref(*a))
+            cc.prefetch(*b)
+            cc.reset_cache_states()
+            self.assertEqual(counter.sum().item(), WARP_SIZE // 2)  # b's locks
+            torch.testing.assert_close(cc(*b), cc_ref(*b))
+            cc.prefetch(*a)
+            self.assertTrue(torch.all(cc.lxu_cache_locations_list[-1] >= 0).item())
+            torch.testing.assert_close(cc(*a), cc_ref(*a))
+        self.assertTrue(torch.all(counter == 0).item())
+
+        # Training is unchanged: forward keeps the locks, backward releases them
+        cc.prefetch(*b)
+        output = cc(*b)
+        self.assertEqual(counter.sum().item(), WARP_SIZE // 2)
+        output.backward(torch.zeros_like(output))
+        self.assertTrue(torch.all(counter == 0).item())
+
+
 if __name__ == "__main__":
     unittest.main()
