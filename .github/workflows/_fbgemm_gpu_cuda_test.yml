@@ -57,10 +57,6 @@ on:
         type: string
         required: false
         default: test
-    secrets:
-      PYPI_TOKEN:
-        # The PyPI token is only needed if publishing the artifact to PyPI is desired
-        required: false
 
 jobs:
   # Download the built artifact from GHA, test on GPU, and push to PyPI
@@ -68,6 +64,10 @@ jobs:
     # runs-on: linux.4xlarge.nvidia.gpu
     # Use available instance types - https://github.com/pytorch/test-infra/blob/main/.github/scale-config.yml
     runs-on: ${{ matrix.host-machine.instance }}
+    # PYPI_TOKEN is a secret of the pypi environment, which only main and the
+    # release branches can use. Only the run that publishes enters it,
+    # so callers don't pass the token.
+    environment: ${{ (inputs.publish-to-pypi && matrix.cuda-version == inputs.cuda-version-publish) && 'pypi' || '' }}
     container: ${{ fromJson(inputs.container) }}
     defaults:
       run:
