@@ -101,6 +101,7 @@ def cpu_jagged_dense_bmm(
     if use_fbgemm_kernel:
         return torch.ops.fbgemm.jagged_dense_bmm(x, x_offsets, y, N)[0]
     else:
+        # pyrefly: ignore [unreachable]
         return JaggedDenseBmmCPU.apply(x, y, x_offsets, N)
 
 
@@ -164,6 +165,7 @@ def cpu_jagged_jagged_bmm(
     if use_fbgemm_kernel:
         return torch.ops.fbgemm.jagged_jagged_bmm(x, y, x_offsets, N)
     else:
+        # pyrefly: ignore [unreachable]
         return JaggedJaggedBmm.apply(x, y, x_offsets, N)
 
 
@@ -398,6 +400,7 @@ def cpu_jagged_softmax(
     if use_fbgemm_kernel:
         return torch.ops.fbgemm.jagged_softmax(x, x_offsets, max_seq_len)[0]
     else:
+        # pyrefly: ignore [unreachable]
         return JaggedSoftmaxCPU.apply(x, x_offsets, max_seq_len)
 
 
@@ -945,6 +948,7 @@ def cpu_jagged_dense_elementwise_add(
             x, [x_offsets], y
         )[0]
     else:
+        # pyrefly: ignore [unreachable]
         return JaggedDenseAddCPU.apply(x, x_offsets, y, max_seq_len)
 
 
