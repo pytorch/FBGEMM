@@ -280,6 +280,7 @@ def get_fbgemm_public_headers():
         "include/fbgemm/SimdUtils.h",
         "include/fbgemm/Utils.h",
         "include/fbgemm/UtilsAvx2.h",
+        "include/fbgemm/UtilsSve.h",
         "include/fbgemm/Types.h",
     ]
 
@@ -297,6 +298,7 @@ def get_fbgemm_platform_kernels_srcs():
         "src/isa_specific/FbgemmFloat16ConvertKernelsAutovectorized.cc",
         "src/isa_specific/FbgemmFloat16ConvertKernelsIntrinsics.cc",
         "src/isa_specific/FbgemmSegmentedCopyByMaskKernels.cc",
+        "src/isa_specific/KernelGuards.cc",
         "src/isa_specific/PlatformSpecificKernelsIsa.cc",
     ]
 

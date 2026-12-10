@@ -96,7 +96,7 @@ std::vector<const PlatformSpecificKernels*> supportedPlatformKernels() {
   }
 #endif
 #ifdef FBGEMM_PLATFORM_KERNELS_SVE128
-  if (cpuinfo_has_arm_sve2() && cpuinfo_get_max_arm_sve_length() == 128) {
+  if (cpuinfo_has_arm_sve2() && volatileSvcntb() == 16) {
     res.push_back(&sve128::kernels());
   }
 #endif

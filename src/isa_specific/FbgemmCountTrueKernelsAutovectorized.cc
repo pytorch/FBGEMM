@@ -18,6 +18,7 @@ namespace fbgemm::FBGEMM_SIMD_NAMESPACE {
 
 #if FBGEMM_SIMD_IN(ref)
 size_t Kernels::CountTrue(const bool* mask, size_t size) const noexcept {
+  PlatformGuard _;
   size_t count = 0;
   for (size_t i = 0; i != size; ++i) {
     count += mask[i] ? 1 : 0;
@@ -41,6 +42,7 @@ constexpr auto split_first_chunk(std::span<T> s)
 } // namespace
 
 size_t Kernels::CountTrue(const bool* maskData, size_t size) const noexcept {
+  PlatformGuard _;
   std::span<const bool> mask(maskData, size);
   constexpr std::size_t kChunkSize = std::numeric_limits<uint16_t>::max();
   // Autovectorizes counting as a reduction to uint16_t. This is good enough for
