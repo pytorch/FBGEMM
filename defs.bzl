@@ -297,7 +297,7 @@ def get_fbgemm_platform_kernels_srcs():
         "src/isa_specific/FbgemmFloat16ConvertKernelsAutovectorized.cc",
         "src/isa_specific/FbgemmFloat16ConvertKernelsIntrinsics.cc",
         "src/isa_specific/FbgemmRemoveZeroesTestKernel.cc",
-        "src/isa_specific/FbgemmSegmentedCopyByMaskKernelsScalar.cc",
+        "src/isa_specific/FbgemmSegmentedCopyByMaskKernels.cc",
         "src/isa_specific/PlatformSpecificKernelsIsa.cc",
     ]
 
