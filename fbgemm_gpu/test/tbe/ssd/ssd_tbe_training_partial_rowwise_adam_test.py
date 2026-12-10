@@ -106,6 +106,12 @@ class SSDSplitTBEPartialRowwiseAdamTest(SSDSplitTableBatchedEmbeddingsTestCommon
             },
         )
 
+        # Element-wise momentum1 lives on UVM (host), rowwise momentum2 stays
+        # on device; full-dim HBM momentum would OOM large tables.
+        self.assertEqual(emb.momentum1_dev.numel(), 0)
+        self.assertGreater(emb.momentum1_uvm.numel(), 0)
+        self.assertGreater(emb.momentum2_dev.numel(), 0)
+
         Es = [emb.embedding_specs[t][0] for t in range(T)]
         (
             indices_list,
@@ -198,6 +204,32 @@ class SSDSplitTBEPartialRowwiseAdamTest(SSDSplitTableBatchedEmbeddingsTestCommon
                 atol=tolerance,
                 rtol=tolerance,
             )
+
+        # Non-offloaded optimizer-state fetch (used by delta trackers):
+        # gathered momentum2 must match the split views.
+        row_offsets = torch.tensor(
+            [0] + Es, device=emb.current_device, dtype=torch.int64
+        ).cumsum(0)
+        table_arg_indices = list(
+            self.get_physical_table_arg_indices_(emb.feature_table_map)
+        )
+        lin_ids = torch.cat(
+            [
+                indices_list[f].flatten().add(row_offsets[t])
+                for f, t in table_arg_indices
+            ]
+        )
+        fetched, fetch_mask = emb.fetch_from_l1_sp_w_row_ids(
+            lin_ids, only_get_optimizer_states=True
+        )
+        expected_m2 = torch.cat(
+            [
+                split_optimizer_states[t][1][indices_list[f].flatten()]
+                for f, t in table_arg_indices
+            ]
+        )
+        self.assert_close_(fetched[0].flatten(), expected_m2.flatten())
+        self.assertTrue(bool(fetch_mask.all()))
 
     @given(
         **default_st,
