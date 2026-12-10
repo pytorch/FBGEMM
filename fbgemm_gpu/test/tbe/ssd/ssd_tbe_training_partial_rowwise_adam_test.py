@@ -42,6 +42,8 @@ class SSDSplitTBEPartialRowwiseAdamTest(SSDSplitTableBatchedEmbeddingsTestCommon
     @given(
         **default_st,
         backend_type=st.sampled_from([BackendType.SSD, BackendType.DRAM]),
+        use_uvm=st.booleans(),
+        uvm_host_mapped=st.booleans(),
     )
     @settings(verbosity=Verbosity.verbose, max_examples=MAX_EXAMPLES, deadline=None)
     def test_ssd_backward_partial_rowwise_adam(
@@ -62,6 +64,8 @@ class SSDSplitTBEPartialRowwiseAdamTest(SSDSplitTableBatchedEmbeddingsTestCommon
         trigger_bounds_check: bool,
         mixed_B: bool,
         backend_type: BackendType,
+        use_uvm: bool,
+        uvm_host_mapped: bool,
         **kwargs: Any,
     ) -> None:
         assume(not weighted or pooling_mode == PoolingMode.SUM)
@@ -104,7 +108,14 @@ class SSDSplitTBEPartialRowwiseAdamTest(SSDSplitTableBatchedEmbeddingsTestCommon
                 "momentum1": m1_dtype,
                 "momentum2": m2_dtype,
             },
+            use_uvm_for_elementwise_optimizer_state=use_uvm,
+            uvm_host_mapped=uvm_host_mapped,
         )
+
+        expect_uvm = use_uvm and backend_type == BackendType.SSD
+        self.assertEqual(emb.momentum1_dev.numel() == 0, expect_uvm)
+        self.assertEqual(emb.momentum1_uvm.numel() > 0, expect_uvm)
+        self.assertGreater(emb.momentum2_dev.numel(), 0)
 
         Es = [emb.embedding_specs[t][0] for t in range(T)]
         (
@@ -198,6 +209,32 @@ class SSDSplitTBEPartialRowwiseAdamTest(SSDSplitTableBatchedEmbeddingsTestCommon
                 atol=tolerance,
                 rtol=tolerance,
             )
+
+        # Non-offloaded optimizer-state fetch (used by delta trackers):
+        # gathered momentum2 must match the split views.
+        row_offsets = torch.tensor(
+            [0] + Es, device=emb.current_device, dtype=torch.int64
+        ).cumsum(0)
+        table_arg_indices = list(
+            self.get_physical_table_arg_indices_(emb.feature_table_map)
+        )
+        lin_ids = torch.cat(
+            [
+                indices_list[f].flatten().add(row_offsets[t])
+                for f, t in table_arg_indices
+            ]
+        )
+        fetched, fetch_mask = emb.fetch_from_l1_sp_w_row_ids(
+            lin_ids, only_get_optimizer_states=True
+        )
+        expected_m2 = torch.cat(
+            [
+                split_optimizer_states[t][1][indices_list[f].flatten()]
+                for f, t in table_arg_indices
+            ]
+        )
+        self.assert_close_(fetched[0].flatten(), expected_m2.flatten())
+        self.assertTrue(bool(fetch_mask.all()))
 
     @given(
         **default_st,
