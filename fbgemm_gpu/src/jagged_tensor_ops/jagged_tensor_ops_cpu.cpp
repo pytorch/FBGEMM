@@ -94,29 +94,17 @@ std::vector<at::TensorAccessor<index_t, 1>> collect_offsets_accessors(
   return x_offsets_accessors;
 }
 
-/**
- * @tparam F element wise compute functor
- * @param padding_value instead of zero, can configure the padding
- *                      value for x_values
- *
- * See more details comments at jagged_elementwise_dense_output_kernel in
- * jagged_tensor_ops.cu
- */
 template <
     int NUM_JAGGED_DIM,
     bool NO_INNER_DENSE,
     typename index_t,
-    typename scalar_t,
-    typename F>
-void jagged_dense_elementwise_dense_output_kernel_(
+    typename scalar_t>
+void jagged_to_padded_dense_kernel_(
     const Tensor& x_values,
     const std::vector<Tensor>& x_offsets,
-    const Tensor& y,
     const Tensor& output,
-    F f,
     const scalar_t& padding_value) {
   TENSOR_ON_CPU(x_values);
-  TENSOR_ON_CPU(y);
   TENSOR_ON_CPU(output);
 
   TORCH_CHECK(
@@ -126,16 +114,14 @@ void jagged_dense_elementwise_dense_output_kernel_(
       " != NUM_JAGGED_DIM, ",
       NUM_JAGGED_DIM);
 
-  const auto outer_dense_size = y.size(0);
+  const auto outer_dense_size = output.size(0);
   TORCH_CHECK(
       outer_dense_size == x_offsets[0].numel() - 1,
       "outer_dense_size, ",
       outer_dense_size,
       " != x_offsets[0].numel() - 1, ",
       x_offsets[0].numel() - 1);
-  TORCH_CHECK(
-      !NO_INNER_DENSE || y.size(-1) == 1, "y.size(-1), ", y.size(-1), " != 1");
-  const auto inner_dense_size = NO_INNER_DENSE ? 1 : y.size(-1);
+  const auto inner_dense_size = NO_INNER_DENSE ? 1 : output.size(-1);
   TORCH_CHECK(
       inner_dense_size == x_values.size(-1),
       "inner_dense_size, ",
@@ -143,128 +129,91 @@ void jagged_dense_elementwise_dense_output_kernel_(
       " != x_values.size(-1), ",
       x_values.size(-1));
 
-  if (y.numel() == 0) {
+  if (output.numel() == 0) {
     return;
   }
 
-  const auto jagged_folded_size =
-      y.numel() / (static_cast<int64_t>(outer_dense_size * inner_dense_size));
-  const auto jagged_innermost_size = y.size(-2);
-
-  // Canonicalize y and output to 3D, collapsing jagged dimensions.
-  const Tensor y_reshaped = y.view({y.size(0), -1, y.size(-1)});
-  Tensor output_reshaped = output.view(y_reshaped.sizes());
-
-  const std::vector<at::TensorAccessor<index_t, 1>> x_offsets_accessors =
-      collect_offsets_accessors<index_t>(
-          x_offsets, outer_dense_size, NUM_JAGGED_DIM);
-
-  const at::TensorAccessor<scalar_t, 2> x_accessor =
-      x_values.accessor<scalar_t, 2>();
-  const at::TensorAccessor<scalar_t, 3> y_accessor =
-      y_reshaped.accessor<scalar_t, 3>();
-  at::TensorAccessor<scalar_t, 3> output_accessor =
-      output_reshaped.accessor<scalar_t, 3>();
-  const scalar_t* x_data = x_accessor.data();
+  const auto jagged_innermost_size = output.size(-2);
+  const auto row_size = jagged_innermost_size * inner_dense_size;
+  const auto outer_jagged_size = output.numel() / (outer_dense_size * row_size);
+  const auto x_offsets_accessors = collect_offsets_accessors<index_t>(
+      x_offsets, outer_dense_size, NUM_JAGGED_DIM);
+  const auto x_accessor = x_values.accessor<scalar_t, 2>();
+  const scalar_t* const x_data = x_accessor.data();
   const auto x_stride0 = x_accessor.stride(0);
   const auto x_stride1 = x_accessor.stride(1);
+  const bool contiguous_values =
+      x_stride0 == inner_dense_size && (NO_INNER_DENSE || x_stride1 == 1);
+  // The forward caller allocates a contiguous output.
+  scalar_t* out_row = output.data_ptr<scalar_t>();
+
   for (int64_t oidx = 0; oidx < outer_dense_size; ++oidx) {
-    const auto output_outer = output_accessor[oidx];
-    const auto y_outer = y_accessor[oidx];
-    scalar_t* const out_data = output_outer.data();
-    const scalar_t* const y_data = y_outer.data();
-    const auto out_stride0 = output_outer.stride(0);
-    const auto out_stride1 = output_outer.stride(1);
-    const auto y_stride0 = y_outer.stride(0);
-    const auto y_stride1 = y_outer.stride(1);
-    for (int joidx = 0; joidx < jagged_folded_size / jagged_innermost_size;
-         ++joidx) {
+    for (int joidx = 0; joidx < outer_jagged_size; ++joidx) {
       int offset_base = oidx;
       const bool is_zero =
           walk_down_tensor_storage_tree_except_last_<NUM_JAGGED_DIM>(
-              offset_base, joidx, y.sizes().data(), x_offsets_accessors);
+              offset_base, joidx, output.sizes().data(), x_offsets_accessors);
 
-      // As a perf optimization, a separate loop level for the inner-most
-      // jagged dimension.
-      int jiidx = 0;
+      index_t begin = 0;
+      int64_t len = 0;
       if (!is_zero) {
-        const auto begin = x_offsets_accessors[NUM_JAGGED_DIM - 1][offset_base];
-        const auto end =
-            x_offsets_accessors[NUM_JAGGED_DIM - 1][offset_base + 1];
-        for (; jiidx <
-             std::min(end - begin, static_cast<index_t>(jagged_innermost_size));
-             ++jiidx) {
-          int jidx = joidx * jagged_innermost_size + jiidx;
-          if (NO_INNER_DENSE) {
-            out_data[jidx * out_stride0] = f(
-                x_data[(begin + jiidx) * x_stride0], y_data[jidx * y_stride0]);
-          } else {
-            scalar_t* const out_row = out_data + jidx * out_stride0;
-            const scalar_t* const x_row = x_data + (begin + jiidx) * x_stride0;
-            const scalar_t* const y_row = y_data + jidx * y_stride0;
-            for (int64_t iidx = 0; iidx < inner_dense_size; ++iidx) {
-              out_row[iidx * out_stride1] =
-                  f(x_row[iidx * x_stride1], y_row[iidx * y_stride1]);
+        const auto& offsets = x_offsets_accessors[NUM_JAGGED_DIM - 1];
+        begin = offsets[offset_base];
+        len = std::clamp<int64_t>(
+            static_cast<int64_t>(offsets[offset_base + 1]) - begin,
+            0,
+            jagged_innermost_size);
+      }
+
+      const auto copied = len * inner_dense_size;
+      if (copied == 1) {
+        *out_row = x_data[begin * x_stride0];
+      } else if (copied > 1) {
+        if (contiguous_values) {
+          std::copy_n(x_data + begin * x_stride0, copied, out_row);
+        } else {
+          for (int64_t j = 0; j < len; ++j) {
+            const scalar_t* const x_row = x_data + (begin + j) * x_stride0;
+            scalar_t* const dst = out_row + j * inner_dense_size;
+            if constexpr (!NO_INNER_DENSE) {
+              if (x_stride1 == 1) {
+                std::copy_n(x_row, inner_dense_size, dst);
+                continue;
+              }
+            }
+            for (int64_t i = 0; i < inner_dense_size; ++i) {
+              dst[i] = x_row[i * x_stride1];
             }
           }
         }
       }
-      for (; jiidx < jagged_innermost_size; ++jiidx) {
-        int jidx = joidx * jagged_innermost_size + jiidx;
-        if (NO_INNER_DENSE) {
-          out_data[jidx * out_stride0] =
-              f(padding_value, y_data[jidx * y_stride0]);
-        } else {
-          scalar_t* const out_row = out_data + jidx * out_stride0;
-          const scalar_t* const y_row = y_data + jidx * y_stride0;
-          for (int64_t iidx = 0; iidx < inner_dense_size; ++iidx) {
-            out_row[iidx * out_stride1] =
-                f(padding_value, y_row[iidx * y_stride1]);
-          }
-        }
+      if (copied < row_size) {
+        std::fill_n(out_row + copied, row_size - copied, padding_value);
       }
+      out_row += row_size;
     } // for each joidx
   } // for each oidx
 }
 
-template <typename scalar_t, typename F>
-void jagged_dense_elementwise_dense_output_(
+template <typename scalar_t>
+void jagged_to_padded_dense_(
     const Tensor& x_values,
     const std::vector<Tensor>& x_offsets,
-    const Tensor& y,
     const Tensor& output,
-    F f,
-    const scalar_t& padding_value = static_cast<scalar_t>(0)) {
+    const scalar_t& padding_value) {
 #define INVOKE_KERNEL_WITH_DIM(NUM_JAGGED_DIM)                      \
-  if (y.size(-1) == 1) {                                            \
-    jagged_dense_elementwise_dense_output_kernel_<                  \
-        NUM_JAGGED_DIM,                                             \
-        true,                                                       \
-        index_t>(x_values, x_offsets, y, output, f, padding_value); \
+  if (output.size(-1) == 1) {                                       \
+    jagged_to_padded_dense_kernel_<NUM_JAGGED_DIM, true, index_t>(  \
+        x_values, x_offsets, output, padding_value);                \
   } else {                                                          \
-    jagged_dense_elementwise_dense_output_kernel_<                  \
-        NUM_JAGGED_DIM,                                             \
-        false,                                                      \
-        index_t>(x_values, x_offsets, y, output, f, padding_value); \
+    jagged_to_padded_dense_kernel_<NUM_JAGGED_DIM, false, index_t>( \
+        x_values, x_offsets, output, padding_value);                \
   }
 
-  const auto num_jagged_dim = y.dim() - 2;
+  const auto num_jagged_dim = output.dim() - 2;
   JAGGED_TENSOR_DISPATCH_DIMS();
 
 #undef INVOKE_KERNEL_WITH_DIM
-}
-
-template <typename scalar_t, typename F>
-Tensor jagged_dense_elementwise_dense_output_(
-    const Tensor& x_values,
-    const std::vector<Tensor>& x_offsets,
-    const Tensor& y,
-    F f,
-    const scalar_t& padding_value = static_cast<scalar_t>(0)) {
-  Tensor output = at::empty_like(y);
-  jagged_dense_elementwise_dense_output_(
-      x_values, x_offsets, y, output, f, padding_value);
-  return output;
 }
 
 template <
@@ -431,12 +380,10 @@ at::Tensor jagged_to_padded_dense_forward(
 
   FBGEMM_DISPATCH_ALL_TYPES(
       values.scalar_type(), "jagged_to_padded_dense", [&] {
-        jagged_dense_elementwise_dense_output_<scalar_t>(
+        jagged_to_padded_dense_<scalar_t>(
             values_canonicalized,
             offsets,
-            padded_values_view, // dummy not used in the lambda function
             padded_values_view,
-            [](scalar_t x, scalar_t /*unused*/) -> scalar_t { return x; },
             static_cast<scalar_t>(padding_value));
       });
 
