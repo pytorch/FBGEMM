@@ -646,7 +646,7 @@ TEST_F(DramSsdKVEmbeddingCacheTest, FlushPreservesMetadataAcrossCleanEviction) {
 
   std::atomic<bool> evicted{false};
   composite_->set_after_metadata_snapshot_hook_for_testing(
-      [this, id, &evicted](int64_t /*shard_id*/) {
+      [this, &evicted](int64_t /*shard_id*/) {
         evicted.store(evictCleanDramKey(id));
       });
 
