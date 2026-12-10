@@ -130,6 +130,9 @@ TestAllocator::RawAllocation TestAllocator::allocateOnThePageBytes(
 TestAllocator::RawAllocation TestAllocator::allocateOnTheHeapBytes(
     size_t offset,
     size_t size) {
+  if (size == 0) {
+    return {.data = nullptr, .heapBlock = nullptr};
+  }
   auto* block = new std::byte[offset + size];
   std::fill_n(block, offset, heapPrefixPoison_);
   // dealing with uninitialized memory here to catch the bugs when the memory

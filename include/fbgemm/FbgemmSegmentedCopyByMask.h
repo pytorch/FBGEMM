@@ -8,14 +8,16 @@
 
 #pragma once
 
-#include <cassert>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
+#include <string>
 #include <type_traits>
 
 #include "fbgemm/Abi.h"
+#include "fbgemm/Assert.h"
 #include "fbgemm/FbgemmCountTrue.h"
 #include "fbgemm/Utils.h"
 #include "fbgemm/detail/PlatformSpecificKernelsInterface.h"
@@ -35,18 +37,30 @@ concept SupportedSegmentedCopyIndexType = is_one_of<Index, int32_t, int64_t>;
 
 namespace detail {
 
+static_assert(sizeof(size_t) == 8);
+
 template <SupportedSegmentedCopyIndexType Index>
-bool validateSegmentLengths(
+std::string invalidSegmentLengthsMessage(
     std::span<const Index> segmentLengths,
     size_t numElements) {
   size_t total = 0;
-  for (Index length : segmentLengths) {
+  for (size_t b = 0; b != segmentLengths.size(); ++b) {
+    const Index length = segmentLengths[b];
     if (length < 0) {
-      return false;
+      return str("segment ", b, " has a negative length: ", length);
+    }
+    if (static_cast<size_t>(length) > numElements - total) {
+      return str(
+          "segment ", b, " ends past the last of ", numElements, " elements");
     }
     total += static_cast<size_t>(length);
   }
-  return total == numElements;
+  return str(
+      "segment lengths add up to ",
+      total,
+      ", but there are ",
+      numElements,
+      " elements");
 }
 
 template <typename T, typename Index>
@@ -59,7 +73,11 @@ SegmentedCopyByMaskOutputSizes segmentedCopyByMaskGeneric(
   size_t in = 0;
   size_t kept = 0;
   for (size_t b = 0; b != args.numSegments; ++b) {
-    const size_t segmentEnd = in + static_cast<size_t>(args.segmentLengths[b]);
+    const Index length = args.segmentLengths[b];
+    if (static_cast<size_t>(length) > args.numElements - in) [[unlikely]] {
+      return {.invalidInput = true};
+    }
+    const size_t segmentEnd = in + static_cast<size_t>(length);
     const size_t segmentStart = kept;
     for (; in != segmentEnd; ++in) {
       if (args.mask[in]) {
@@ -68,6 +86,9 @@ SegmentedCopyByMaskOutputSizes segmentedCopyByMaskGeneric(
       }
     }
     outSegmentLengths[b] = static_cast<Index>(kept - segmentStart);
+  }
+  if (in != args.numElements) [[unlikely]] {
+    return {.invalidInput = true};
   }
   return {.elements = kept, .segmentLengths = args.numSegments};
 }
@@ -87,8 +108,10 @@ SegmentedCopyByMaskOutputSizes segmentedCopyByMask(
     std::span<const Index> segmentLengths,
     AllocateElements&& allocateElements,
     AllocateSegmentLengths&& allocateSegmentLengths) {
-  assert(elements.size() == mask.size());
-  assert(detail::validateSegmentLengths(segmentLengths, elements.size()));
+  FBGEMM_CHECK(elements.size() == mask.size());
+  FBGEMM_CHECK(
+      elements.size() <=
+      static_cast<size_t>(std::numeric_limits<int64_t>::max()));
   using Bits = uint_n_t<sizeof(T)>;
   const auto allocateBits = [&](size_t size) {
     T* const out = allocateElements(size);
@@ -104,12 +127,18 @@ SegmentedCopyByMaskOutputSizes segmentedCopyByMask(
       .allocateSegmentLengths =
           abiCallback<Index*(size_t)>(allocateSegmentLengths),
   };
-  // At the time of writing the only important case.
-  if constexpr (sizeof(T) == 8 && std::same_as<Index, int64_t>) {
-    return platformKernels().SegmentedCopyByMask(args);
-  } else {
-    return detail::segmentedCopyByMaskGeneric(args);
-  }
+  const SegmentedCopyByMaskOutputSizes sizes = [&] {
+    // At the time of writing the only important case.
+    if constexpr (sizeof(T) == 8 && std::same_as<Index, int64_t>) {
+      return platformKernels().SegmentedCopyByMask(args);
+    } else {
+      return detail::segmentedCopyByMaskGeneric(args);
+    }
+  }();
+  FBGEMM_CHECK(
+      !sizes.invalidInput,
+      detail::invalidSegmentLengthsMessage(segmentLengths, elements.size()));
+  return sizes;
 }
 
 } // namespace fbgemm
