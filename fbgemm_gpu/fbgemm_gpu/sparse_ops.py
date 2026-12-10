@@ -1503,7 +1503,9 @@ def fused_8_bit_rowwise_quantized_to_float_or_half(
     ncols = input_t.size(last_dim)
     quant_padding_size = 4 if quant_padding_float_type else 2
     ncols_aligned = (
-        (ncols + quant_padding_size - 1) // quant_padding_size * quant_padding_size
+        ncols
+        if input_t.device.type == "cpu"
+        else (ncols + quant_padding_size - 1) // quant_padding_size * quant_padding_size
     )
     output_columns = ncols_aligned - 2 * quant_padding_size
     output_shape[last_dim] = output_columns
@@ -1522,7 +1524,7 @@ def float_or_half_to_fused_8_bit_rowwise(
     last_dim = input_t.dim() - 1
     output_shape = list(input_t.shape)
     ncols = input_t.size(last_dim)
-    ncols_aligned = (ncols + 4 - 1) // 4 * 4
+    ncols_aligned = ncols if input_t.device.type == "cpu" else (ncols + 4 - 1) // 4 * 4
     output_columns = ncols_aligned + 2 * 4
     output_shape[last_dim] = output_columns
     return torch.empty(output_shape, dtype=torch.uint8, device=input_t.device)
@@ -1540,7 +1542,9 @@ def fused_8_bit_rowwise_quantized_to_float(
     ncols = input_t.size(last_dim)
     quant_padding_size = 4 if quant_padding_float_type else 2
     ncols_aligned = (
-        (ncols + quant_padding_size - 1) // quant_padding_size * quant_padding_size
+        ncols
+        if input_t.device.type == "cpu"
+        else (ncols + quant_padding_size - 1) // quant_padding_size * quant_padding_size
     )
     output_columns = ncols_aligned - 2 * quant_padding_size
     output_shape[last_dim] = output_columns
@@ -1559,7 +1563,9 @@ def fused_8_bit_rowwise_quantized_to_half(
     ncols = input_t.size(last_dim)
     quant_padding_size = 4 if quant_padding_float_type else 2
     ncols_aligned = (
-        (ncols + quant_padding_size - 1) // quant_padding_size * quant_padding_size
+        ncols
+        if input_t.device.type == "cpu"
+        else (ncols + quant_padding_size - 1) // quant_padding_size * quant_padding_size
     )
     output_columns = ncols_aligned - 2 * quant_padding_size
     output_shape[last_dim] = output_columns
@@ -1577,7 +1583,9 @@ def fused_8_bit_rowwise_quantized_to_bfloat16(
     # padding, matching quant_padding_float_type=True in the sibling ops.
     quant_padding_size = 4
     ncols_aligned = (
-        (ncols + quant_padding_size - 1) // quant_padding_size * quant_padding_size
+        ncols
+        if input_t.device.type == "cpu"
+        else (ncols + quant_padding_size - 1) // quant_padding_size * quant_padding_size
     )
     output_columns = ncols_aligned - 2 * quant_padding_size
     output_shape[last_dim] = output_columns
