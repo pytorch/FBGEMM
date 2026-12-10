@@ -160,6 +160,7 @@ void jagged_dense_dense_elementwise_jagged_output_opt_(
           if (blocks.y > 65535) {
             blocks.y = 65535;
           }
+          gfx1250_opt_gather_launch(threads, blocks, nnz, E);
           const auto ff = [f] __device__(
                               __half x, __half y0, __half y1) -> __half {
             return f(x, y0, y1);

@@ -160,6 +160,25 @@ class DenseToJaggedTest(unittest.TestCase):
             precompute_total_L,
         )
 
+    @unittest.skipIf(*gpu_unavailable)
+    @optests.dontGenerateOpCheckTests("exactness test of the fp16 gather path")
+    def test_dense_to_jagged_opt_exact(self) -> None:
+        # The fp16 gather path copies rows; its output must equal the
+        # masked dense rows exactly for every launch geometry, including
+        # row counts that need several grid-stride passes.
+        device = torch.device(torch.accelerator.current_accelerator() or "cuda")
+        B, max_L = 2048, 160
+        lengths = torch.randint(0, max_L + 1, (B,), device=device)
+        offsets = torch.ops.fbgemm.asynchronous_complete_cumsum(lengths)
+        for inner_dense_size in (8, 32, 64, 128, 256):
+            dense = torch.randn(
+                B, max_L, inner_dense_size, dtype=torch.half, device=device
+            )
+            mask = torch.arange(max_L, device=device)[None, :] < lengths[:, None]
+            expected = dense[mask]
+            values, _ = torch.ops.fbgemm.dense_to_jagged(dense, [offsets])
+            self.assertTrue(torch.equal(values, expected))
+
     @optests.dontGenerateOpCheckTests("regression test for negative-size guard")
     def test_dense_to_jagged_negative_total_L_errors(self) -> None:
         """Regression: corrupted offsets must fail fast, not allocate a tensor
