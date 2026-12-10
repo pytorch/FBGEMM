@@ -1066,6 +1066,7 @@ void FusedNBitRowwiseQuantizedSBHalfToFloatOrHalfNeon(
         in_v_1 = svand_n_u32_x(allTruePred, in_v_1, 15);
       } else if constexpr (BIT_RATE == 2) {
         in_v_0 = svreinterpret_u32_u8(svdup_n_u8(input[0]));
+        in_v_1 = svdup_n_u32(0);
 
         in_v_0 = svlsr_u32_x(allTruePred, in_v_0, shift);
 

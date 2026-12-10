@@ -782,6 +782,48 @@ TEST_P(EmbeddingQuantizeTest, embeddingHalfTest) {
   }
 }
 
+TEST(FusedNBitDequantizeTest, PackedTwoBitTail) {
+  auto check = []<typename OutputType>() {
+    auto convert = [](float value) -> OutputType {
+      if constexpr (std::is_same_v<OutputType, float>) {
+        return value;
+      } else if constexpr (std::is_same_v<OutputType, float16>) {
+        return cpu_float2half_rn(value);
+      } else {
+        return cpu_float2bfloat16(value);
+      }
+    };
+    constexpr int rows = 2;
+    const float16 scale_bias[] = {
+        cpu_float2half_rn(2.0f), cpu_float2half_rn(-1.0f)};
+    for (int cols : {4, 8, 12, 20}) {
+      const int packed_cols = cols / 4;
+      const int input_cols = packed_cols + sizeof(scale_bias);
+      vector<uint8_t> input(rows * input_cols);
+      vector<OutputType> expected(rows * cols + 2, convert(-7.0f));
+      vector<OutputType> actual(expected);
+      for (int row = 0; row < rows; ++row) {
+        std::fill_n(
+            input.data() + row * input_cols, packed_cols, row ? 0x1b : 0xe4);
+        std::memcpy(
+            input.data() + row * input_cols + packed_cols,
+            scale_bias,
+            sizeof(scale_bias));
+        for (int col = 0; col < cols; ++col) {
+          const int quantized = row ? 3 - col % 4 : col % 4;
+          expected[1 + row * cols + col] = convert(2.0f * quantized - 1.0f);
+        }
+      }
+      FusedNBitRowwiseQuantizedSBHalfToFloatOrHalf<OutputType>(
+          2, input.data(), rows, input_cols, actual.data() + 1);
+      EXPECT_EQ(actual, expected) << "cols=" << cols;
+    }
+  };
+  check.template operator()<float>();
+  check.template operator()<float16>();
+  check.template operator()<bfloat16>();
+}
+
 // Check that the public entry point honours the front-layout flag rather than
 // decoding the leading scale and bias as quantized data.
 TEST_P(EmbeddingQuantizeTest, embeddingHalfScaleBiasFrontTest) {
