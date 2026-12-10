@@ -7,6 +7,8 @@
 
 # pyre-strict
 
+import os
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -165,12 +167,11 @@ class TestTBEBenchmarkParamsReporter(unittest.TestCase):
         B: int,
     ) -> None:
         """
-        Test writing extrcted TBEDataConfig to FB FileStore
+        Test writing extracted TBEDataConfig through the reporter's FileStore.
+        Uses a local directory so the test never touches a production bucket.
         """
-        from fbgemm_gpu.fb.utils.manifold_wrapper import FileStore
+        from fbgemm_gpu.utils.filestore import FileStore
 
-        # Initialize the reporter
-        bucket = "tlparse_reports"
         path_prefix = "tree/unit_tests/"
 
         # Generate a TBEDataConfig
@@ -201,7 +202,16 @@ class TestTBEBenchmarkParamsReporter(unittest.TestCase):
         # Generate the embedding dimension list
         _, Ds = generate_embedding_dims(tbeconfig)
 
-        with patch(
+        with tempfile.TemporaryDirectory() as bucket, patch.dict(
+            os.environ,
+            {
+                "FBGEMM_REPORT_INPUT_PARAMS_BUCKET": bucket,
+                "FBGEMM_REPORT_INPUT_PARAMS_INTERVAL": "1",
+                "FBGEMM_REPORT_INPUT_PARAMS_PATH_PREFIX": path_prefix,
+            },
+        ), patch(
+            "fbgemm_gpu.tbe.monitoring.bench_params_reporter.FileStore", FileStore
+        ), patch(
             "torch.ops.fbgemm.check_feature_gate_key"
         ) as mock_check_feature_gate_key:
             # Mock the return value for TBE_REPORT_INPUT_PARAMS
@@ -236,13 +246,9 @@ class TestTBEBenchmarkParamsReporter(unittest.TestCase):
             # Execute the embedding operation with reporting flag enable
             embedding_op.forward(request.indices, request.offsets)
 
-            # Check if the file was written to Manifold
             store = FileStore(bucket)
             path = f"{path_prefix}tbe-{embedding_op.uuid}-config-estimation-{embedding_op.iter_cpu.item()}.json"
             assert store.exists(path), f"{path} not exists"
-
-            # Clenaup, delete the file
-            store.remove(path)
 
 
 class TestInferenceTBEBenchmarkParamsReporter(unittest.TestCase):
