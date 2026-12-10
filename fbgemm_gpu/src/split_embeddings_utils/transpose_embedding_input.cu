@@ -25,54 +25,52 @@
 #include <cub/block/block_scan.cuh>
 #include <cub/block/block_store.cuh>
 #endif
-#include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_run_length_encode.cuh>
 #include <cub/device/device_scan.cuh>
-#ifndef USE_ROCM
-#include <cub/device/device_select.cuh>
-#endif
 #include "fbgemm_gpu/utils/cub_namespace_postfix.cuh" // @manual
 // clang-format on
 
 using Tensor = at::Tensor;
 using namespace fbgemm_gpu;
 
-inline at::Tensor asynchronous_complete_cumsum(at::Tensor t_in) {
+#if defined(__GNUC__) || defined(__clang__)
+#define FBGEMM_HOST_NOINLINE __attribute__((noinline))
+#else
+#define FBGEMM_HOST_NOINLINE
+#endif
+
+static FBGEMM_HOST_NOINLINE at::Tensor asynchronous_complete_cumsum_int32(
+    const at::Tensor& t_in) {
   CUDA_DEVICE_GUARD(t_in);
 
   size_t temp_storage_bytes = 0;
   TORCH_CHECK(t_in.is_contiguous());
-  TORCH_CHECK(t_in.dtype() == at::kInt || t_in.dtype() == at::kLong);
+  TORCH_CHECK(t_in.dtype() == at::kInt);
   // CUB only handles up to INT_MAX elements.
   TORCH_CHECK_LT(t_in.numel(), std::numeric_limits<int32_t>::max());
   TORCH_CHECK_EQ(t_in.dim(), 1);
   auto t_out = at::empty({t_in.numel() + 1}, t_in.options());
   t_out[0].zero_();
-  AT_DISPATCH_INDEX_TYPES(
-      t_in.scalar_type(), "cub_inclusive_sum_wrapper1", [&] {
-        AT_CUDA_CHECK(
-            FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceScan::InclusiveSum(
-                nullptr,
-                temp_storage_bytes,
-                t_in.data_ptr<index_t>(),
-                t_out.data_ptr<index_t>() + 1,
-                t_in.numel(),
-                at::cuda::getCurrentCUDAStream()));
-      });
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  AT_CUDA_CHECK(
+      FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceScan::InclusiveSum(
+          nullptr,
+          temp_storage_bytes,
+          t_in.const_data_ptr<int32_t>(),
+          t_out.data_ptr<int32_t>() + 1,
+          t_in.numel(),
+          stream));
   auto temp_storage = at::empty(
       {static_cast<int64_t>(temp_storage_bytes)},
       t_in.options().dtype(at::kByte));
-  AT_DISPATCH_INDEX_TYPES(
-      t_in.scalar_type(), "cub_inclusive_sum_wrapper2", [&] {
-        AT_CUDA_CHECK(
-            FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceScan::InclusiveSum(
-                temp_storage.data_ptr(),
-                temp_storage_bytes,
-                t_in.const_data_ptr<index_t>(),
-                t_out.data_ptr<index_t>() + 1,
-                t_in.numel(),
-                at::cuda::getCurrentCUDAStream()));
-      });
+  AT_CUDA_CHECK(
+      FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceScan::InclusiveSum(
+          temp_storage.data_ptr(),
+          temp_storage_bytes,
+          t_in.const_data_ptr<int32_t>(),
+          t_out.data_ptr<int32_t>() + 1,
+          t_in.numel(),
+          stream));
   return t_out;
 }
 
@@ -143,38 +141,6 @@ __global__ __launch_bounds__(kUnpackThreads) void unpack_weighted_bag_info(
 }
 
 #ifndef USE_ROCM
-struct CountingIndexIterator {
-  using difference_type = ptrdiff_t;
-  using value_type = int32_t;
-  using pointer = const int32_t*;
-  using reference = int32_t;
-  using iterator_category = std::random_access_iterator_tag;
-
-  int32_t base;
-
-  __host__ __device__ __forceinline__ int32_t operator*() const {
-    return base;
-  }
-  __host__ __device__ __forceinline__ int32_t operator[](ptrdiff_t n) const {
-    return base + static_cast<int32_t>(n);
-  }
-  __host__ __device__ __forceinline__ CountingIndexIterator
-  operator+(ptrdiff_t n) const {
-    return {base + static_cast<int32_t>(n)};
-  }
-  __host__ __device__ __forceinline__ CountingIndexIterator& operator++() {
-    ++base;
-    return *this;
-  }
-};
-
-__global__ void write_cum_tail_kernel(
-    int32_t* cum_lengths,
-    const int32_t* num_runs,
-    int32_t n) {
-  cum_lengths[*num_runs] = n;
-}
-
 constexpr int32_t kFlatLinearizeThreads = 256;
 
 template <typename index_t, typename info_acc_t, bool vbe, typename key_t>
@@ -783,7 +749,7 @@ __global__ __launch_bounds__(BT, 2) void pooled_radix_onesweep_kernel(
 }
 
 template <typename ValueT, int RADIX_BITS>
-static void launch_pooled_radix_sort(
+static FBGEMM_HOST_NOINLINE void launch_pooled_radix_sort(
     Tensor& linear_indices,
     Tensor& linear_indices_sorted,
     Tensor& infos,
@@ -1346,7 +1312,7 @@ __global__ __launch_bounds__(256) void pooled_copy_high_if_direct_low_kernel(
   }
 }
 
-static Tensor launch_pooled_radix_sort_adaptive7(
+static FBGEMM_HOST_NOINLINE Tensor launch_pooled_radix_sort_adaptive7(
     Tensor& linear_indices,
     Tensor& linear_indices_sorted,
     Tensor& infos,
@@ -1998,7 +1964,7 @@ __launch_bounds__(kMaxThreads) void linearize_index_index_select_kernel(
 }
 
 template <typename index_t, typename info_acc_t, bool nobag, typename key_t>
-static void invoke_linearize_index_kernel(
+static FBGEMM_HOST_NOINLINE void invoke_linearize_index_kernel(
     const Tensor& hash_size_cumsum,
     const Tensor& indices,
     const Tensor& offsets,
@@ -2046,66 +2012,73 @@ static void invoke_linearize_index_kernel(
     }
   }
   if (!launched_flat) {
-    const auto stream = at::cuda::getCurrentCUDAStream();
-    const auto grid =
-        utils::cuda::cap_grid_dim_x_from_workload(total_B, kMaxThreads, stream);
-    const auto max_T = (1u << (DEFAULT_INFO_NUM_BITS - info_B_num_bits)) - 1;
-    const auto max_B = (1u << info_B_num_bits) - 1;
-    const auto fd = FixedDivisor(total_B / T);
-    const float* psw_ptr =
-        weighted ? per_sample_weights->const_data_ptr<float>() : nullptr;
-    if (vbe) {
-      FBGEMM_LAUNCH_KERNEL(
-          (linearize_index_kernel<index_t, info_acc_t, nobag, true, key_t>),
-          grid,
-          kMaxThreads,
-          0,
-          stream,
-          PTA_B(hash_size_cumsum, int64_t, 1, 32),
-          PTA_B(indices, index_t, 1, 32),
-          PTA_B(offsets, index_t, 1, 32),
-          PTA_B(infos, info_acc_t, 1, 32),
-          PTA_B(linear_indices, key_t, 1, 32),
-          info_B_num_bits,
-          info_B_mask,
-          max_T,
-          max_B,
-          reinterpret_cast<const uint32_t*>(
-              vbe_b_t_map.value().const_data_ptr()),
-          fd,
-          lane_group,
-          psw_ptr);
-    } else {
-      FBGEMM_LAUNCH_KERNEL(
-          (linearize_index_kernel<index_t, info_acc_t, nobag, false, key_t>),
-          grid,
-          kMaxThreads,
-          0,
-          stream,
-          PTA_B(hash_size_cumsum, int64_t, 1, 32),
-          PTA_B(indices, index_t, 1, 32),
-          PTA_B(offsets, index_t, 1, 32),
-          PTA_B(infos, info_acc_t, 1, 32),
-          PTA_B(linear_indices, key_t, 1, 32),
-          info_B_num_bits,
-          info_B_mask,
-          max_T,
-          max_B,
-          nullptr,
-          fd,
-          lane_group,
-          psw_ptr);
+#ifndef USE_ROCM
+    if constexpr (!std::is_same_v<index_t, key_t>) {
+      TORCH_CHECK(
+          false,
+          "Narrowed sort keys require pooled_fast flat linearization on CUDA");
+    } else
+#endif
+    {
+      const auto stream = at::cuda::getCurrentCUDAStream();
+      const auto grid = utils::cuda::cap_grid_dim_x_from_workload(
+          total_B, kMaxThreads, stream);
+      const auto max_T = (1u << (DEFAULT_INFO_NUM_BITS - info_B_num_bits)) - 1;
+      const auto max_B = (1u << info_B_num_bits) - 1;
+      const auto fd = FixedDivisor(total_B / T);
+      const float* psw_ptr =
+          weighted ? per_sample_weights->const_data_ptr<float>() : nullptr;
+      if (vbe) {
+        FBGEMM_LAUNCH_KERNEL(
+            (linearize_index_kernel<index_t, info_acc_t, nobag, true, key_t>),
+            grid,
+            kMaxThreads,
+            0,
+            stream,
+            PTA_B(hash_size_cumsum, int64_t, 1, 32),
+            PTA_B(indices, index_t, 1, 32),
+            PTA_B(offsets, index_t, 1, 32),
+            PTA_B(infos, info_acc_t, 1, 32),
+            PTA_B(linear_indices, key_t, 1, 32),
+            info_B_num_bits,
+            info_B_mask,
+            max_T,
+            max_B,
+            reinterpret_cast<const uint32_t*>(
+                vbe_b_t_map.value().const_data_ptr()),
+            fd,
+            lane_group,
+            psw_ptr);
+      } else {
+        FBGEMM_LAUNCH_KERNEL(
+            (linearize_index_kernel<index_t, info_acc_t, nobag, false, key_t>),
+            grid,
+            kMaxThreads,
+            0,
+            stream,
+            PTA_B(hash_size_cumsum, int64_t, 1, 32),
+            PTA_B(indices, index_t, 1, 32),
+            PTA_B(offsets, index_t, 1, 32),
+            PTA_B(infos, info_acc_t, 1, 32),
+            PTA_B(linear_indices, key_t, 1, 32),
+            info_B_num_bits,
+            info_B_mask,
+            max_T,
+            max_B,
+            nullptr,
+            fd,
+            lane_group,
+            psw_ptr);
+      }
     }
   }
 }
 
 template <typename index_t, typename info_t, typename key_t>
-static void transpose_embedding_input_for_keys(
+static FBGEMM_HOST_NOINLINE void linearize_embedding_input_for_keys(
     const Tensor& hash_size_cumsum,
-    const int64_t total_hash_size_bits,
     const Tensor& indices,
     const Tensor& offsets,
-    [[maybe_unused]] const bool nobag,
     const bool vbe,
     const bool weighted,
     const bool is_index_select,
@@ -2114,24 +2087,14 @@ static void transpose_embedding_input_for_keys(
     const std::optional<Tensor>& vbe_B_offsets,
     const int64_t info_B_num_bits,
     const int64_t info_B_mask,
-    const int64_t total_unique_indices,
     const std::optional<Tensor>& total_L_offsets,
     const int64_t fixed_L_per_warp,
     const int64_t T,
     const int64_t total_B,
     const int32_t lane_group,
     const Tensor* per_sample_weights,
-    [[maybe_unused]] Tensor* sorted_sample_weights,
     Tensor& infos,
-    Tensor& infos_sorted,
-    Tensor& linear_indices,
-    Tensor& linear_indices_sorted,
-    Tensor& sorted_linear_indices_run,
-    Tensor& sorted_linear_indices_run_lengths,
-    Tensor& sorted_linear_indices_num_runs,
-    [[maybe_unused]] Tensor& sorted_linear_indices_cumulative_run_lengths,
-    [[maybe_unused]] bool& direct_cum_ready,
-    [[maybe_unused]] bool& weighted_unpacked) {
+    Tensor& linear_indices) {
   if (!is_index_select) {
     if constexpr (std::is_same_v<info_t, int64_t>) {
       if (weighted) {
@@ -2209,67 +2172,56 @@ static void transpose_embedding_input_for_keys(
         FixedDivisor(total_B / T),
         fixed_L_per_warp);
   }
+}
+
+template <typename key_t, typename info_t>
+static FBGEMM_HOST_NOINLINE void sort_embedding_input_for_keys(
+    const int64_t total_hash_size_bits,
+    const Tensor& indices,
+    [[maybe_unused]] const bool nobag,
+    [[maybe_unused]] const bool weighted,
+    [[maybe_unused]] const bool is_index_select,
+    [[maybe_unused]] const bool pooled_fast,
+    [[maybe_unused]] const Tensor* per_sample_weights,
+    [[maybe_unused]] Tensor* sorted_sample_weights,
+    Tensor& infos,
+    Tensor& infos_sorted,
+    Tensor& linear_indices,
+    Tensor& linear_indices_sorted,
+    [[maybe_unused]] Tensor& adaptive_meta_t,
+    [[maybe_unused]] bool& weighted_unpacked) {
+  size_t temp_storage_bytes = 0;
 #ifndef USE_ROCM
-  Tensor adaptive_meta_t;
-#endif
-  {
-    size_t temp_storage_bytes = 0;
-#ifndef USE_ROCM
-    const auto n_items = linear_indices.numel();
-    const auto stream = at::cuda::getCurrentCUDAStream();
-    const bool use_pooled_radix = pooled_fast && !nobag && !is_index_select &&
-        sizeof(key_t) == sizeof(int32_t) && total_hash_size_bits > 0 &&
-        total_hash_size_bits <= 31 && n_items > 0 &&
-        n_items <= std::numeric_limits<int32_t>::max();
-    if (use_pooled_radix) {
-      if constexpr (std::is_same_v<key_t, int32_t>) {
-        Tensor bag_info_out;
-        int32_t* unpacked_infos = nullptr;
-        float* unpacked_weights = nullptr;
-        if (weighted) {
-          bag_info_out =
-              at::empty_like(indices, indices.options().dtype(at::kInt));
-          *sorted_sample_weights = at::empty_like(*per_sample_weights);
-          unpacked_infos = bag_info_out.data_ptr<int32_t>();
-          unpacked_weights = sorted_sample_weights->data_ptr<float>();
-        }
-        const bool use_adaptive7 = !weighted && total_hash_size_bits > 7 &&
-            total_hash_size_bits <= 28 && n_items >= 1000000;
-        if constexpr (std::is_same_v<info_t, int32_t>) {
-          if (use_adaptive7) {
-            adaptive_meta_t = launch_pooled_radix_sort_adaptive7(
-                linear_indices,
-                linear_indices_sorted,
-                infos,
-                infos_sorted,
-                static_cast<int32_t>(n_items),
-                static_cast<int32_t>(total_hash_size_bits),
-                stream);
-          } else if (total_hash_size_bits <= 28) {
-            launch_pooled_radix_sort<info_t, 7>(
-                linear_indices,
-                linear_indices_sorted,
-                infos,
-                infos_sorted,
-                static_cast<int32_t>(n_items),
-                static_cast<int32_t>(total_hash_size_bits),
-                weighted,
-                unpacked_infos,
-                unpacked_weights,
-                stream);
-          } else {
-            launch_pooled_radix_sort<info_t, 8>(
-                linear_indices,
-                linear_indices_sorted,
-                infos,
-                infos_sorted,
-                static_cast<int32_t>(n_items),
-                static_cast<int32_t>(total_hash_size_bits),
-                weighted,
-                unpacked_infos,
-                unpacked_weights,
-                stream);
-          }
+  const auto n_items = linear_indices.numel();
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const bool use_pooled_radix = pooled_fast && !nobag && !is_index_select &&
+      sizeof(key_t) == sizeof(int32_t) && total_hash_size_bits > 0 &&
+      total_hash_size_bits <= 31 && n_items > 0 &&
+      n_items <= std::numeric_limits<int32_t>::max();
+  if (use_pooled_radix) {
+    if constexpr (std::is_same_v<key_t, int32_t>) {
+      Tensor bag_info_out;
+      int32_t* unpacked_infos = nullptr;
+      float* unpacked_weights = nullptr;
+      if (weighted) {
+        bag_info_out =
+            at::empty_like(indices, indices.options().dtype(at::kInt));
+        *sorted_sample_weights = at::empty_like(*per_sample_weights);
+        unpacked_infos = bag_info_out.data_ptr<int32_t>();
+        unpacked_weights = sorted_sample_weights->data_ptr<float>();
+      }
+      const bool use_adaptive7 = !weighted && total_hash_size_bits > 7 &&
+          total_hash_size_bits <= 28 && n_items >= 1000000;
+      if constexpr (std::is_same_v<info_t, int32_t>) {
+        if (use_adaptive7) {
+          adaptive_meta_t = launch_pooled_radix_sort_adaptive7(
+              linear_indices,
+              linear_indices_sorted,
+              infos,
+              infos_sorted,
+              static_cast<int32_t>(n_items),
+              static_cast<int32_t>(total_hash_size_bits),
+              stream);
         } else if (total_hash_size_bits <= 28) {
           launch_pooled_radix_sort<info_t, 7>(
               linear_indices,
@@ -2295,275 +2247,239 @@ static void transpose_embedding_input_for_keys(
               unpacked_weights,
               stream);
         }
-        if (weighted) {
-          infos_sorted = std::move(bag_info_out);
-          weighted_unpacked = true;
-        }
+      } else if (total_hash_size_bits <= 28) {
+        launch_pooled_radix_sort<info_t, 7>(
+            linear_indices,
+            linear_indices_sorted,
+            infos,
+            infos_sorted,
+            static_cast<int32_t>(n_items),
+            static_cast<int32_t>(total_hash_size_bits),
+            weighted,
+            unpacked_infos,
+            unpacked_weights,
+            stream);
+      } else {
+        launch_pooled_radix_sort<info_t, 8>(
+            linear_indices,
+            linear_indices_sorted,
+            infos,
+            infos_sorted,
+            static_cast<int32_t>(n_items),
+            static_cast<int32_t>(total_hash_size_bits),
+            weighted,
+            unpacked_infos,
+            unpacked_weights,
+            stream);
       }
-    } else if (
-        pooled_fast && n_items > 0 &&
-        n_items <= std::numeric_limits<int32_t>::max()) {
-      FBGEMM_GPU_CUB_NS_PREFIX cub::DoubleBuffer<key_t> d_keys(
-          linear_indices.data_ptr<key_t>(),
-          linear_indices_sorted.data_ptr<key_t>());
-      FBGEMM_GPU_CUB_NS_PREFIX cub::DoubleBuffer<info_t> d_vals(
-          infos.data_ptr<info_t>(), infos_sorted.data_ptr<info_t>());
-      AT_CUDA_CHECK(
-          FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceRadixSort::SortPairs(
-              nullptr,
-              temp_storage_bytes,
-              d_keys,
-              d_vals,
-              static_cast<int32_t>(n_items),
-              0,
-              static_cast<int>(total_hash_size_bits),
-              stream));
-      auto temp_storage = at::empty(
-          {static_cast<int64_t>(temp_storage_bytes)},
-          indices.options().dtype(at::kByte));
-      AT_CUDA_CHECK(
-          FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceRadixSort::SortPairs(
-              temp_storage.data_ptr(),
-              temp_storage_bytes,
-              d_keys,
-              d_vals,
-              static_cast<int32_t>(n_items),
-              0,
-              static_cast<int>(total_hash_size_bits),
-              stream));
-      if (d_keys.Current() != linear_indices_sorted.data_ptr<key_t>()) {
-        std::swap(linear_indices, linear_indices_sorted);
+      if (weighted) {
+        infos_sorted = std::move(bag_info_out);
+        weighted_unpacked = true;
       }
-      if (d_vals.Current() != infos_sorted.data_ptr<info_t>()) {
-        std::swap(infos, infos_sorted);
-      }
-    } else {
-      AT_CUDA_CHECK(
-          FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceRadixSort::SortPairs(
-              nullptr,
-              temp_storage_bytes,
-              linear_indices.const_data_ptr<key_t>(),
-              linear_indices_sorted.data_ptr<key_t>(),
-              infos.data_ptr<info_t>(),
-              infos_sorted.data_ptr<info_t>(),
-              n_items,
-              0,
-              total_hash_size_bits,
-              stream));
-      auto temp_storage = at::empty(
-          {static_cast<int64_t>(temp_storage_bytes)},
-          indices.options().dtype(at::kByte));
-      AT_CUDA_CHECK(
-          FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceRadixSort::SortPairs(
-              temp_storage.data_ptr(),
-              temp_storage_bytes,
-              linear_indices.data_ptr<key_t>(),
-              linear_indices_sorted.data_ptr<key_t>(),
-              infos.data_ptr<info_t>(),
-              infos_sorted.data_ptr<info_t>(),
-              n_items,
-              0,
-              total_hash_size_bits,
-              stream));
     }
+  } else {
+    TORCH_CHECK_LE(n_items, std::numeric_limits<int32_t>::max());
+    AT_CUDA_CHECK(radix_sort_pairs(
+        nullptr,
+        temp_storage_bytes,
+        linear_indices.const_data_ptr<key_t>(),
+        linear_indices_sorted.data_ptr<key_t>(),
+        infos.const_data_ptr<info_t>(),
+        infos_sorted.data_ptr<info_t>(),
+        static_cast<int>(n_items),
+        0,
+        static_cast<int>(total_hash_size_bits),
+        stream));
+    auto temp_storage = at::empty(
+        {static_cast<int64_t>(temp_storage_bytes)},
+        indices.options().dtype(at::kByte));
+    AT_CUDA_CHECK(radix_sort_pairs(
+        temp_storage.data_ptr(),
+        temp_storage_bytes,
+        linear_indices.const_data_ptr<key_t>(),
+        linear_indices_sorted.data_ptr<key_t>(),
+        infos.const_data_ptr<info_t>(),
+        infos_sorted.data_ptr<info_t>(),
+        static_cast<int>(n_items),
+        0,
+        static_cast<int>(total_hash_size_bits),
+        stream));
+  }
 #else
-    using config = rocprim::radix_sort_config<
-        rocprim::default_config,
-        rocprim::default_config,
-        rocprim::default_config,
-        400000>;
-    using config7 = rocprim::radix_sort_config<
-        rocprim::default_config,
-        rocprim::default_config,
-        rocprim::radix_sort_onesweep_config<
-            rocprim::kernel_config<1024, 32>,
-            rocprim::kernel_config<1024, 12>,
-            7,
-            rocprim::block_radix_rank_algorithm::match>,
-        400000>;
-    static const bool sort_radix7_env = [] {
-      const char* v = std::getenv("TBE_ROCM_SORT_RADIX_BITS");
-      return v != nullptr && v[0] == '7' && v[1] == '\0';
-    }();
-    const bool sort_radix7 = sort_radix7_env &&
-        (total_hash_size_bits + 6) / 7 == (total_hash_size_bits + 7) / 8;
-    auto sort_pairs = [&](auto config_tag) {
-      using C = decltype(config_tag);
-      AT_CUDA_CHECK(
-          rocprim::radix_sort_pairs<C>(
-              nullptr,
-              temp_storage_bytes,
-              linear_indices.data_ptr<key_t>(),
-              linear_indices_sorted.data_ptr<key_t>(),
-              infos.data_ptr<info_t>(),
-              infos_sorted.data_ptr<info_t>(),
-              linear_indices.numel(),
-              0,
-              total_hash_size_bits,
-              at::cuda::getCurrentCUDAStream(),
-              false));
-      auto temp_storage = at::empty(
-          {static_cast<int64_t>(temp_storage_bytes)},
-          indices.options().dtype(at::kByte));
-      AT_CUDA_CHECK(
-          rocprim::radix_sort_pairs<C>(
-              temp_storage.data_ptr(),
-              temp_storage_bytes,
-              linear_indices.data_ptr<key_t>(),
-              linear_indices_sorted.data_ptr<key_t>(),
-              infos.data_ptr<info_t>(),
-              infos_sorted.data_ptr<info_t>(),
-              linear_indices.numel(),
-              0,
-              total_hash_size_bits,
-              at::cuda::getCurrentCUDAStream(),
-              false));
-    };
-    using config7_or_stock = std::conditional_t<
-        sizeof(index_t) == 4 && sizeof(info_t) == 4,
-        config7,
-        config>;
-    if (sort_radix7) {
-      sort_pairs(config7_or_stock{});
-    } else {
-      sort_pairs(config{});
-    }
-#endif
+  using config = rocprim::radix_sort_config<
+      rocprim::default_config,
+      rocprim::default_config,
+      rocprim::default_config,
+      400000>;
+  using config7 = rocprim::radix_sort_config<
+      rocprim::default_config,
+      rocprim::default_config,
+      rocprim::radix_sort_onesweep_config<
+          rocprim::kernel_config<1024, 32>,
+          rocprim::kernel_config<1024, 12>,
+          7,
+          rocprim::block_radix_rank_algorithm::match>,
+      400000>;
+  static const bool sort_radix7_env = [] {
+    const char* v = std::getenv("TBE_ROCM_SORT_RADIX_BITS");
+    return v != nullptr && v[0] == '7' && v[1] == '\0';
+  }();
+  const bool sort_radix7 = sort_radix7_env &&
+      (total_hash_size_bits + 6) / 7 == (total_hash_size_bits + 7) / 8;
+  auto sort_pairs = [&](auto config_tag) {
+    using C = decltype(config_tag);
+    AT_CUDA_CHECK(
+        rocprim::radix_sort_pairs<C>(
+            nullptr,
+            temp_storage_bytes,
+            linear_indices.data_ptr<key_t>(),
+            linear_indices_sorted.data_ptr<key_t>(),
+            infos.data_ptr<info_t>(),
+            infos_sorted.data_ptr<info_t>(),
+            linear_indices.numel(),
+            0,
+            total_hash_size_bits,
+            at::cuda::getCurrentCUDAStream(),
+            false));
+    auto temp_storage = at::empty(
+        {static_cast<int64_t>(temp_storage_bytes)},
+        indices.options().dtype(at::kByte));
+    AT_CUDA_CHECK(
+        rocprim::radix_sort_pairs<C>(
+            temp_storage.data_ptr(),
+            temp_storage_bytes,
+            linear_indices.data_ptr<key_t>(),
+            linear_indices_sorted.data_ptr<key_t>(),
+            infos.data_ptr<info_t>(),
+            infos_sorted.data_ptr<info_t>(),
+            linear_indices.numel(),
+            0,
+            total_hash_size_bits,
+            at::cuda::getCurrentCUDAStream(),
+            false));
+  };
+  using config7_or_stock = std::
+      conditional_t<sizeof(key_t) == 4 && sizeof(info_t) == 4, config7, config>;
+  if (sort_radix7) {
+    sort_pairs(config7_or_stock{});
+  } else {
+    sort_pairs(config{});
   }
-#ifndef USE_ROCM
-  if (pooled_fast && total_unique_indices == -1 &&
-      linear_indices_sorted.numel() <= std::numeric_limits<int32_t>::max()) {
-    const auto n_sorted = static_cast<int32_t>(linear_indices_sorted.numel());
-    const auto stream = at::cuda::getCurrentCUDAStream();
-    sorted_linear_indices_run = at::empty_like(linear_indices_sorted);
-    sorted_linear_indices_cumulative_run_lengths = at::empty(
-        {static_cast<int64_t>(n_sorted) + 1},
-        indices.options().dtype(at::kInt));
-    if (n_sorted == 0) {
-      sorted_linear_indices_num_runs =
-          at::zeros({1}, indices.options().dtype(at::kInt));
-      sorted_linear_indices_cumulative_run_lengths.zero_();
-    } else if constexpr (std::is_same_v<key_t, int32_t>) {
-      sorted_linear_indices_num_runs =
-          at::empty({1}, indices.options().dtype(at::kInt));
-      const int32_t num_tiles = (n_sorted + kExtractTile - 1) / kExtractTile;
-      size_t ts_bytes = 0;
-      AT_CUDA_CHECK(
-          FBGEMM_GPU_CUB_NS_PREFIX cub::ScanTileState<int32_t>::AllocationSize(
-              num_tiles, ts_bytes));
-      auto ts_buf = at::empty(
-          {static_cast<int64_t>(ts_bytes)}, indices.options().dtype(at::kByte));
-      FBGEMM_GPU_CUB_NS_PREFIX cub::ScanTileState<int32_t> ts;
-      AT_CUDA_CHECK(ts.Init(num_tiles, ts_buf.data_ptr(), ts_bytes));
-      FBGEMM_LAUNCH_KERNEL(
-          init_extract_tile_state_kernel,
-          static_cast<unsigned int>((num_tiles + 127) / 128),
-          128,
-          0,
-          stream,
-          ts,
-          num_tiles);
-      FBGEMM_LAUNCH_KERNEL(
-          pooled_extract_runs_kernel,
-          static_cast<unsigned int>(num_tiles),
-          kExtractBlock,
-          0,
-          stream,
-          linear_indices_sorted.const_data_ptr<int32_t>(),
-          linear_indices.const_data_ptr<int32_t>(),
-          adaptive_meta_t.defined() ? reinterpret_cast<const AdaptiveSortMeta*>(
-                                          adaptive_meta_t.const_data_ptr())
-                                    : nullptr,
-          sorted_linear_indices_run.data_ptr<int32_t>(),
-          sorted_linear_indices_cumulative_run_lengths.data_ptr<int32_t>(),
-          sorted_linear_indices_num_runs.data_ptr<int32_t>(),
-          ts,
-          n_sorted,
-          num_tiles);
-    } else {
-      sorted_linear_indices_num_runs =
-          at::zeros({1}, indices.options().dtype(at::kInt));
-      size_t temp_storage_bytes = 0;
-      AT_CUDA_CHECK(
-          FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceSelect::UniqueByKey(
-              nullptr,
-              temp_storage_bytes,
-              linear_indices_sorted.const_data_ptr<key_t>(),
-              CountingIndexIterator{0},
-              sorted_linear_indices_run.data_ptr<key_t>(),
-              sorted_linear_indices_cumulative_run_lengths.data_ptr<int32_t>(),
-              sorted_linear_indices_num_runs.data_ptr<int32_t>(),
-              n_sorted,
-              stream));
-      auto temp_storage = at::empty(
-          {static_cast<int64_t>(temp_storage_bytes)},
-          indices.options().dtype(at::kByte));
-      AT_CUDA_CHECK(
-          FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceSelect::UniqueByKey(
-              temp_storage.data_ptr(),
-              temp_storage_bytes,
-              linear_indices_sorted.const_data_ptr<key_t>(),
-              CountingIndexIterator{0},
-              sorted_linear_indices_run.data_ptr<key_t>(),
-              sorted_linear_indices_cumulative_run_lengths.data_ptr<int32_t>(),
-              sorted_linear_indices_num_runs.data_ptr<int32_t>(),
-              n_sorted,
-              stream));
-      FBGEMM_LAUNCH_KERNEL(
-          write_cum_tail_kernel,
-          1,
-          1,
-          0,
-          stream,
-          sorted_linear_indices_cumulative_run_lengths.data_ptr<int32_t>(),
-          sorted_linear_indices_num_runs.const_data_ptr<int32_t>(),
-          n_sorted);
-    }
-    direct_cum_ready = true;
-  } else
 #endif
-  {
-    if (total_unique_indices != -1) {
-      TORCH_CHECK(total_unique_indices >= 0);
-      sorted_linear_indices_run =
-          at::empty({total_unique_indices}, linear_indices.options());
-      sorted_linear_indices_run_lengths =
-          at::zeros({total_unique_indices}, indices.options().dtype(at::kInt));
-    } else {
-      sorted_linear_indices_run = at::empty_like(linear_indices);
-      sorted_linear_indices_run_lengths =
-          at::zeros_like(indices, indices.options().dtype(at::kInt));
-    }
-    sorted_linear_indices_num_runs =
-        at::zeros({1}, indices.options().dtype(at::kInt));
+}
 
-    {
-      size_t temp_storage_bytes = 0;
-      AT_CUDA_CHECK(
-          FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceRunLengthEncode::Encode(
-              nullptr,
-              temp_storage_bytes,
-              linear_indices_sorted.data_ptr<key_t>(),
-              sorted_linear_indices_run.data_ptr<key_t>(),
-              sorted_linear_indices_run_lengths.data_ptr<int32_t>(),
-              sorted_linear_indices_num_runs.data_ptr<int32_t>(),
-              linear_indices_sorted.numel(),
-              at::cuda::getCurrentCUDAStream()));
-      auto temp_storage = at::empty(
-          {static_cast<int64_t>(temp_storage_bytes)},
-          indices.options().dtype(at::kByte));
-      AT_CUDA_CHECK(
-          FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceRunLengthEncode::Encode(
-              temp_storage.data_ptr(),
-              temp_storage_bytes,
-              linear_indices_sorted.data_ptr<key_t>(),
-              sorted_linear_indices_run.data_ptr<key_t>(),
-              sorted_linear_indices_run_lengths.data_ptr<int32_t>(),
-              sorted_linear_indices_num_runs.data_ptr<int32_t>(),
-              linear_indices_sorted.numel(),
-              at::cuda::getCurrentCUDAStream()));
+template <typename key_t>
+static FBGEMM_HOST_NOINLINE void extract_runs_for_keys(
+    const Tensor& indices,
+    const int64_t total_unique_indices,
+    [[maybe_unused]] const bool pooled_fast,
+    [[maybe_unused]] const Tensor& linear_indices,
+    const Tensor& linear_indices_sorted,
+    [[maybe_unused]] const Tensor& adaptive_meta_t,
+    Tensor& sorted_linear_indices_run,
+    Tensor& sorted_linear_indices_run_lengths,
+    Tensor& sorted_linear_indices_num_runs,
+    [[maybe_unused]] Tensor& sorted_linear_indices_cumulative_run_lengths,
+    [[maybe_unused]] bool& direct_cum_ready) {
+#ifndef USE_ROCM
+  if constexpr (std::is_same_v<key_t, int32_t>) {
+    if (pooled_fast && total_unique_indices == -1 &&
+        linear_indices_sorted.numel() <= std::numeric_limits<int32_t>::max()) {
+      const auto n_sorted = static_cast<int32_t>(linear_indices_sorted.numel());
+      const auto stream = at::cuda::getCurrentCUDAStream();
+      sorted_linear_indices_run = at::empty_like(linear_indices_sorted);
+      sorted_linear_indices_cumulative_run_lengths = at::empty(
+          {static_cast<int64_t>(n_sorted) + 1},
+          indices.options().dtype(at::kInt));
+      if (n_sorted == 0) {
+        sorted_linear_indices_num_runs =
+            at::zeros({1}, indices.options().dtype(at::kInt));
+        sorted_linear_indices_cumulative_run_lengths.zero_();
+      } else {
+        sorted_linear_indices_num_runs =
+            at::empty({1}, indices.options().dtype(at::kInt));
+        const int32_t num_tiles = (n_sorted + kExtractTile - 1) / kExtractTile;
+        size_t ts_bytes = 0;
+        AT_CUDA_CHECK(
+            FBGEMM_GPU_CUB_NS_PREFIX
+                cub::ScanTileState<int32_t>::AllocationSize(
+                    num_tiles, ts_bytes));
+        auto ts_buf = at::empty(
+            {static_cast<int64_t>(ts_bytes)},
+            indices.options().dtype(at::kByte));
+        FBGEMM_GPU_CUB_NS_PREFIX cub::ScanTileState<int32_t> ts;
+        AT_CUDA_CHECK(ts.Init(num_tiles, ts_buf.data_ptr(), ts_bytes));
+        FBGEMM_LAUNCH_KERNEL(
+            init_extract_tile_state_kernel,
+            static_cast<unsigned int>((num_tiles + 127) / 128),
+            128,
+            0,
+            stream,
+            ts,
+            num_tiles);
+        FBGEMM_LAUNCH_KERNEL(
+            pooled_extract_runs_kernel,
+            static_cast<unsigned int>(num_tiles),
+            kExtractBlock,
+            0,
+            stream,
+            linear_indices_sorted.const_data_ptr<int32_t>(),
+            linear_indices.const_data_ptr<int32_t>(),
+            adaptive_meta_t.defined()
+                ? reinterpret_cast<const AdaptiveSortMeta*>(
+                      adaptive_meta_t.const_data_ptr())
+                : nullptr,
+            sorted_linear_indices_run.data_ptr<int32_t>(),
+            sorted_linear_indices_cumulative_run_lengths.data_ptr<int32_t>(),
+            sorted_linear_indices_num_runs.data_ptr<int32_t>(),
+            ts,
+            n_sorted,
+            num_tiles);
+      }
+      direct_cum_ready = true;
+      return;
     }
   }
+#endif
+  if (total_unique_indices != -1) {
+    TORCH_CHECK(total_unique_indices >= 0);
+    sorted_linear_indices_run =
+        at::empty({total_unique_indices}, linear_indices_sorted.options());
+    sorted_linear_indices_run_lengths =
+        at::zeros({total_unique_indices}, indices.options().dtype(at::kInt));
+  } else {
+    sorted_linear_indices_run = at::empty_like(linear_indices_sorted);
+    sorted_linear_indices_run_lengths =
+        at::zeros_like(indices, indices.options().dtype(at::kInt));
+  }
+  sorted_linear_indices_num_runs =
+      at::zeros({1}, indices.options().dtype(at::kInt));
+
+  size_t temp_storage_bytes = 0;
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  AT_CUDA_CHECK(
+      FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceRunLengthEncode::Encode(
+          nullptr,
+          temp_storage_bytes,
+          linear_indices_sorted.const_data_ptr<key_t>(),
+          sorted_linear_indices_run.data_ptr<key_t>(),
+          sorted_linear_indices_run_lengths.data_ptr<int32_t>(),
+          sorted_linear_indices_num_runs.data_ptr<int32_t>(),
+          linear_indices_sorted.numel(),
+          stream));
+  auto temp_storage = at::empty(
+      {static_cast<int64_t>(temp_storage_bytes)},
+      indices.options().dtype(at::kByte));
+  AT_CUDA_CHECK(
+      FBGEMM_GPU_CUB_NS_PREFIX cub::DeviceRunLengthEncode::Encode(
+          temp_storage.data_ptr(),
+          temp_storage_bytes,
+          linear_indices_sorted.const_data_ptr<key_t>(),
+          sorted_linear_indices_run.data_ptr<key_t>(),
+          sorted_linear_indices_run_lengths.data_ptr<int32_t>(),
+          sorted_linear_indices_num_runs.data_ptr<int32_t>(),
+          linear_indices_sorted.numel(),
+          stream));
 }
 
 using TransposedEmbeddingInput = std::tuple<
@@ -2647,6 +2563,7 @@ static TransposedEmbeddingInput transpose_embedding_input_impl(
   Tensor sorted_linear_indices_run_lengths;
   Tensor sorted_linear_indices_num_runs;
   Tensor sorted_linear_indices_cumulative_run_lengths;
+  Tensor adaptive_meta_t;
   bool direct_cum_ready = false;
   bool weighted_unpacked = false;
 
@@ -2667,12 +2584,10 @@ static TransposedEmbeddingInput transpose_embedding_input_impl(
             indices.scalar_type(), "transpose_embedding_input_2", [&] {
               if constexpr (std::is_same_v<index_t, int64_t>) {
                 if (narrow_sort_keys && key_dtype == at::kInt) {
-                  transpose_embedding_input_for_keys<index_t, info_t, int32_t>(
+                  linearize_embedding_input_for_keys<index_t, info_t, int32_t>(
                       hash_size_cumsum,
-                      total_hash_size_bits,
                       indices,
                       offsets,
-                      nobag,
                       vbe,
                       weighted,
                       is_index_select,
@@ -2681,31 +2596,19 @@ static TransposedEmbeddingInput transpose_embedding_input_impl(
                       vbe_B_offsets,
                       info_B_num_bits,
                       info_B_mask,
-                      total_unique_indices,
                       total_L_offsets,
                       fixed_L_per_warp,
                       T,
                       total_B,
                       lane_group,
                       per_sample_weights,
-                      sorted_sample_weights,
                       infos,
-                      infos_sorted,
-                      linear_indices,
-                      linear_indices_sorted,
-                      sorted_linear_indices_run,
-                      sorted_linear_indices_run_lengths,
-                      sorted_linear_indices_num_runs,
-                      sorted_linear_indices_cumulative_run_lengths,
-                      direct_cum_ready,
-                      weighted_unpacked);
+                      linear_indices);
                 } else {
-                  transpose_embedding_input_for_keys<index_t, info_t, index_t>(
+                  linearize_embedding_input_for_keys<index_t, info_t, index_t>(
                       hash_size_cumsum,
-                      total_hash_size_bits,
                       indices,
                       offsets,
-                      nobag,
                       vbe,
                       weighted,
                       is_index_select,
@@ -2714,32 +2617,20 @@ static TransposedEmbeddingInput transpose_embedding_input_impl(
                       vbe_B_offsets,
                       info_B_num_bits,
                       info_B_mask,
-                      total_unique_indices,
                       total_L_offsets,
                       fixed_L_per_warp,
                       T,
                       total_B,
                       lane_group,
                       per_sample_weights,
-                      sorted_sample_weights,
                       infos,
-                      infos_sorted,
-                      linear_indices,
-                      linear_indices_sorted,
-                      sorted_linear_indices_run,
-                      sorted_linear_indices_run_lengths,
-                      sorted_linear_indices_num_runs,
-                      sorted_linear_indices_cumulative_run_lengths,
-                      direct_cum_ready,
-                      weighted_unpacked);
+                      linear_indices);
                 }
               } else {
-                transpose_embedding_input_for_keys<index_t, info_t, index_t>(
+                linearize_embedding_input_for_keys<index_t, info_t, index_t>(
                     hash_size_cumsum,
-                    total_hash_size_bits,
                     indices,
                     offsets,
-                    nobag,
                     vbe,
                     weighted,
                     is_index_select,
@@ -2748,26 +2639,58 @@ static TransposedEmbeddingInput transpose_embedding_input_impl(
                     vbe_B_offsets,
                     info_B_num_bits,
                     info_B_mask,
-                    total_unique_indices,
                     total_L_offsets,
                     fixed_L_per_warp,
                     T,
                     total_B,
                     lane_group,
                     per_sample_weights,
-                    sorted_sample_weights,
                     infos,
-                    infos_sorted,
-                    linear_indices,
-                    linear_indices_sorted,
-                    sorted_linear_indices_run,
-                    sorted_linear_indices_run_lengths,
-                    sorted_linear_indices_num_runs,
-                    sorted_linear_indices_cumulative_run_lengths,
-                    direct_cum_ready,
-                    weighted_unpacked);
+                    linear_indices);
               }
             });
+      });
+
+  FBGEMM_DISPATCH_INFO_TYPES(
+      infos.scalar_type(), "transpose_embedding_input_sort_1", [&] {
+        AT_DISPATCH_INDEX_TYPES(
+            linear_indices.scalar_type(),
+            "transpose_embedding_input_sort_2",
+            [&] {
+              sort_embedding_input_for_keys<index_t, info_t>(
+                  total_hash_size_bits,
+                  indices,
+                  nobag,
+                  weighted,
+                  is_index_select,
+                  pooled_fast,
+                  per_sample_weights,
+                  sorted_sample_weights,
+                  infos,
+                  infos_sorted,
+                  linear_indices,
+                  linear_indices_sorted,
+                  adaptive_meta_t,
+                  weighted_unpacked);
+            });
+      });
+
+  AT_DISPATCH_INDEX_TYPES(
+      linear_indices_sorted.scalar_type(),
+      "transpose_embedding_input_runs",
+      [&] {
+        extract_runs_for_keys<index_t>(
+            indices,
+            total_unique_indices,
+            pooled_fast,
+            linear_indices,
+            linear_indices_sorted,
+            adaptive_meta_t,
+            sorted_linear_indices_run,
+            sorted_linear_indices_run_lengths,
+            sorted_linear_indices_num_runs,
+            sorted_linear_indices_cumulative_run_lengths,
+            direct_cum_ready);
       });
 
   if (weighted && !weighted_unpacked) {
@@ -2791,7 +2714,7 @@ static TransposedEmbeddingInput transpose_embedding_input_impl(
   }
   if (!direct_cum_ready) {
     sorted_linear_indices_cumulative_run_lengths =
-        asynchronous_complete_cumsum(sorted_linear_indices_run_lengths);
+        asynchronous_complete_cumsum_int32(sorted_linear_indices_run_lengths);
   }
 
 #undef FBGEMM_DISPATCH_INFO_TYPES
