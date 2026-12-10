@@ -597,6 +597,35 @@ fh(__half& v_out, const __half& x, const __half& y0, const __half& y1, F f) {
   v_out = f(x, y0, y1);
 }
 
+#ifdef USE_ROCM
+// Launch geometry for the opt gather kernel on gfx1250: x threads cover the
+// row's 16-byte vectors (up to 16), 256 threads per block, and at most one
+// resident set of blocks (the kernel grid-strides over rows). Other GPUs keep
+// the default launch.
+inline void
+gfx1250_opt_gather_launch(dim3& threads, dim3& blocks, int64_t nnz, int64_t E) {
+  const auto* props = at::cuda::getCurrentDeviceProperties();
+  if (std::string(props->gcnArchName).rfind("gfx1250", 0) != 0) {
+    return;
+  }
+  unsigned vx = 1;
+  while (vx < 16 && static_cast<int64_t>(vx) * 8 < E) {
+    vx *= 2;
+  }
+  threads = dim3(vx, 256 / vx, 1);
+  const int64_t resident = static_cast<int64_t>(props->multiProcessorCount) *
+      (props->maxThreadsPerMultiProcessor / 256);
+  const int64_t want = (nnz + threads.y - 1) / threads.y;
+  blocks = dim3(
+      1,
+      static_cast<unsigned>(std::max<int64_t>(
+          1, std::min<int64_t>(std::min<int64_t>(want, resident), 65535))),
+      1);
+}
+#else
+inline void gfx1250_opt_gather_launch(dim3&, dim3&, int64_t, int64_t) {}
+#endif
+
 template <typename index_t, typename F>
 __global__ void jagged_dense_dense_elementwise_jagged_output_opt_gather_kernel_(
     pta::PackedTensorAccessor32<c10::Half, 2, at::RestrictPtrTraits> values,
@@ -999,6 +1028,7 @@ void jagged_dense_elementwise_jagged_output_opt_(
           if (blocks.y > 65535) {
             blocks.y = 65535;
           }
+          gfx1250_opt_gather_launch(threads, blocks, nnz, E);
           const auto ff =
               ([f] __device__(__half x, __half y0, __half) -> __half {
                 return f(x, y0);

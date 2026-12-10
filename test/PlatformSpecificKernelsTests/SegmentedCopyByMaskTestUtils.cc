@@ -73,7 +73,7 @@ SegmentedCopyByMaskTestUtils::test(
     std::span<const uint64_t> elements,
     std::span<const bool> mask,
     std::span<const int64_t> segmentLengths,
-    OutputOffsets outputOffsets,
+    const Allocate& allocate,
     std::source_location loc) const {
   FBGEMM_CHECK(
       std::ranges::all_of(
@@ -97,16 +97,27 @@ SegmentedCopyByMaskTestUtils::test(
       segmentLengths,
       expectedElements,
       expectedSegmentLengths));
+  const std::vector<uint64_t> inputElements(elements.begin(), elements.end());
+  const std::span<const uint8_t> maskBytes(
+      reinterpret_cast<const uint8_t*>(mask.data()), mask.size());
+  const std::vector<uint8_t> inputMask(maskBytes.begin(), maskBytes.end());
+  const std::vector<int64_t> inputSegmentLengths(
+      segmentLengths.begin(), segmentLengths.end());
 
-  std::vector<uint64_t> outElements;
-  std::vector<int64_t> outSegmentLengths;
+  TestAllocator::Allocation<uint64_t> outElements;
+  TestAllocator::Allocation<int64_t> outSegmentLengths;
   size_t elementsAllocations = 0;
   size_t segmentLengthsAllocations = 0;
+  size_t allocatedElements = 0;
+  size_t allocatedSegmentLengths = 0;
   for (const PlatformSpecificKernels* kernel : kernels) {
-    outElements.clear();
-    outSegmentLengths.clear();
+    outElements.reset();
+    outSegmentLengths.reset();
+    allocate.repoison();
     elementsAllocations = 0;
     segmentLengthsAllocations = 0;
+    allocatedElements = 0;
+    allocatedSegmentLengths = 0;
     const SegmentedCopyByMaskOutputSizes sizes = runSegmentedCopyByMaskKernel(
         *kernel,
         elements,
@@ -114,23 +125,40 @@ SegmentedCopyByMaskTestUtils::test(
         segmentLengths,
         abiCallback<uint64_t*(size_t)>([&](size_t size) {
           ++elementsAllocations;
-          outElements.assign(outputOffsets.elements + size, ~uint64_t{0});
-          outElements.shrink_to_fit();
-          return outElements.data() + outputOffsets.elements;
+          allocatedElements = size;
+          outElements = allocate.elements(size);
+          return outElements.get();
         }),
         abiCallback<int64_t*(size_t)>([&](size_t size) {
           ++segmentLengthsAllocations;
-          outSegmentLengths.assign(outputOffsets.segmentLengths + size, -1);
-          outSegmentLengths.shrink_to_fit();
-          return outSegmentLengths.data() + outputOffsets.segmentLengths;
+          allocatedSegmentLengths = size;
+          outSegmentLengths = allocate.segmentLengths(size);
+          return outSegmentLengths.get();
         }));
     const std::string name(kernel->name());
+    expectRangesEqual(elements, inputElements, name + " input elements", loc);
+    expectRangesEqual(maskBytes, inputMask, name + " input mask", loc);
+    expectRangesEqual(
+        segmentLengths,
+        inputSegmentLengths,
+        name + " input segmentLengths",
+        loc);
     expectEqual(
         elementsAllocations, size_t{1}, name + " elements allocations", loc);
     expectEqual(
         segmentLengthsAllocations,
         size_t{1},
         name + " segmentLengths allocations",
+        loc);
+    expectLessEqual(
+        sizes.elements,
+        allocatedElements,
+        name + " elements size vs allocation",
+        loc);
+    expectLessEqual(
+        sizes.segmentLengths,
+        allocatedSegmentLengths,
+        name + " segmentLengths size vs allocation",
         loc);
     expectEqual(
         sizes.elements, expectedElements.size(), name + " elements size", loc);
@@ -139,35 +167,13 @@ SegmentedCopyByMaskTestUtils::test(
         expectedSegmentLengths.size(),
         name + " segmentLengths size",
         loc);
-    expectEqual(
-        outputOffsets.elements + sizes.elements <= outElements.size(),
-        true,
-        name + " allocated enough elements",
-        loc);
-    expectEqual(
-        outputOffsets.segmentLengths + sizes.segmentLengths <=
-            outSegmentLengths.size(),
-        true,
-        name + " allocated enough segmentLengths",
-        loc);
     expectRangesEqual(
-        std::span(outElements).first(outputOffsets.elements),
-        std::vector(outputOffsets.elements, ~uint64_t{0}),
-        name + " before elements",
-        loc);
-    expectRangesEqual(
-        std::span(outSegmentLengths).first(outputOffsets.segmentLengths),
-        std::vector(outputOffsets.segmentLengths, int64_t{-1}),
-        name + " before segmentLengths",
-        loc);
-    expectRangesEqual(
-        std::span(outElements).subspan(outputOffsets.elements, sizes.elements),
+        std::span(outElements.get(), sizes.elements),
         expectedElements,
         name + " elements",
         loc);
     expectRangesEqual(
-        std::span(outSegmentLengths)
-            .subspan(outputOffsets.segmentLengths, sizes.segmentLengths),
+        std::span(outSegmentLengths.get(), sizes.segmentLengths),
         expectedSegmentLengths,
         name + " segmentLengths",
         loc);

@@ -197,16 +197,12 @@ class FbgemmGpuBuild:
 
         elif self.variant() == "rocm":
             if torch.version.hip is not None:
-                rocm_version = torch.version.hip.split(".")
-                # NOTE: Unlike CUDA-based releases, which ignores the minor patch version,
-                # ROCm-based releases may use the full version string.
-                # See https://download.pytorch.org/whl/nightly/torch/ for examples.
-                if len(rocm_version) > 2:
-                    pkg_vver = (
-                        f"+rocm{rocm_version[0]}.{rocm_version[1]}.{rocm_version[2]}"
-                    )
-                else:
-                    pkg_vver = f"+rocm{rocm_version[0]}.{rocm_version[1]}"
+                # NOTE: Label the package with the ROCm version that the build
+                # is configured for, which is also passed to the compiler, and
+                # not with torch.version.hip: since ROCm 10, the HIP version
+                # differs from the ROCm version (e.g. HIP 7.16 in ROCm 10.1),
+                # and PyTorch labels its ROCm packages by ROCm version.
+                pkg_vver = f"+rocm{RocmUtils.version()}"
             else:
                 sys.exit(
                     "[SETUP.PY] The installed PyTorch variant is not ROCm; cannot determine the ROCm version!"
@@ -410,16 +406,21 @@ class RocmUtils:
     """ROCm Utilities"""
 
     @classmethod
-    def version_int(cls) -> int:
+    def version(cls) -> str:
         version_string = os.environ.get("BUILD_ROCM_VERSION")
         if not version_string:
             raise ValueError("BUILD_ROCM_VERSION is not set in the environment!")
 
-        version_arr = version_string.split(".")
-        if len(version_arr) < 2:
-            raise ValueError("BUILD_ROCM_VERSION is not in X.Y format!")
+        if not re.fullmatch(r"\d+\.\d+(\.\d+)?", version_string):
+            raise ValueError(
+                f"BUILD_ROCM_VERSION is not in X.Y or X.Y.Z format: {version_string}"
+            )
 
-        major, minor = (int(component) for component in version_arr[:2])
+        return version_string
+
+    @classmethod
+    def version_int(cls) -> int:
+        major, minor = (int(component) for component in cls.version().split(".")[:2])
         return major * 10000 + minor * 100
 
 

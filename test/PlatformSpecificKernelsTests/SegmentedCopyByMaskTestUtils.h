@@ -10,19 +10,22 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <source_location>
 #include <span>
 #include <utility>
 #include <vector>
 
 #include "src/PlatformSpecificKernels.h" // @manual
+#include "test/TestAllocator.h" // @manual
 
 namespace fbgemm {
 
 struct SegmentedCopyByMaskTestUtils {
-  struct OutputOffsets {
-    size_t elements = 0;
-    size_t segmentLengths = 0;
+  struct Allocate {
+    std::function<TestAllocator::Allocation<uint64_t>(size_t)> elements;
+    std::function<TestAllocator::Allocation<int64_t>(size_t)> segmentLengths;
+    std::function<void()> repoison;
   };
 
   std::vector<const PlatformSpecificKernels*> kernels =
@@ -32,7 +35,7 @@ struct SegmentedCopyByMaskTestUtils {
       std::span<const uint64_t> elements,
       std::span<const bool> mask,
       std::span<const int64_t> segmentLengths,
-      OutputOffsets outputOffsets,
+      const Allocate& allocate,
       std::source_location loc = std::source_location::current()) const;
 };
 

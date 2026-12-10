@@ -7,6 +7,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -22,7 +23,7 @@
 namespace fbgemm {
 namespace {
 
-constexpr size_t kMaxOffset = 64;
+constexpr size_t kMaxOffset = 63;
 
 struct SegmentedInput {
   std::vector<int64_t> segmentLengths;
@@ -31,14 +32,81 @@ struct SegmentedInput {
 
 using Output = std::pair<std::vector<uint64_t>, std::vector<int64_t>>;
 
-template <std::integral T>
-std::span<T> offsetVectorAllocation(std::mt19937& gen, std::vector<T>* v) {
-  const size_t offset =
-      std::uniform_int_distribution<size_t>{0, kMaxOffset}(gen);
-  v->insert(v->begin(), offset, static_cast<T>(~T{}));
-  v->shrink_to_fit();
-  return std::span(*v).subspan(offset);
-}
+class RandomTestAllocator : public TestAllocator {
+ public:
+  explicit RandomTestAllocator(std::mt19937& gen)
+      : TestAllocator(randomByte(gen)), gen_(gen) {}
+
+  template <std::integral T>
+  Allocation<T> allocate(size_t size) {
+    const size_t offset =
+        std::uniform_int_distribution<size_t>{0, kMaxOffset / sizeof(T)}(gen_);
+    Allocation<T> res = [&] {
+      switch (std::uniform_int_distribution<int>{0, 2}(gen_)) {
+        case 0:
+          return allocateOnTheHeap<T>(offset, size);
+        case 1:
+          return allocateAtTheFront<T>(offset, size);
+        default:
+          return allocateAtTheBack<T>(offset, size);
+      }
+    }();
+    if (std::bernoulli_distribution{}(gen_)) {
+      std::fill_n(res.get(), size, static_cast<T>(~T{}));
+    }
+    if (std::bernoulli_distribution{}(gen_)) {
+      repoison();
+    }
+    return res;
+  }
+
+  void repoison() {
+    poisonFreeRegions(randomByte(gen_));
+  }
+
+ private:
+  template <std::integral T>
+  Allocation<T> allocateAtTheFront(size_t offset, size_t size) {
+    const size_t start = (front_ + sizeof(T) - 1) / sizeof(T) + offset;
+    if (start >= page().size() / sizeof(T)) {
+      return allocateOnTheHeap<T>(offset, size);
+    }
+    Allocation<T> res = allocateOnThePage<T>(start, size);
+    if (onThePage(res.get())) {
+      front_ = (start + size) * sizeof(T);
+    }
+    return res;
+  }
+
+  template <std::integral T>
+  Allocation<T> allocateAtTheBack(size_t offset, size_t size) {
+    const size_t end = back_ / sizeof(T);
+    if (end < offset + size) {
+      return allocateOnTheHeap<T>(offset, size);
+    }
+    const size_t start = end - offset - size;
+    Allocation<T> res = allocateOnThePage<T>(start, size);
+    if (onThePage(res.get())) {
+      back_ = start * sizeof(T);
+    }
+    return res;
+  }
+
+  static std::byte randomByte(std::mt19937& gen) {
+    return static_cast<std::byte>(
+        std::uniform_int_distribution<int>{0, 255}(gen));
+  }
+
+  bool onThePage(const void* p) const {
+    const auto address = reinterpret_cast<uintptr_t>(p);
+    const auto begin = reinterpret_cast<uintptr_t>(page().data());
+    return begin <= address && address < begin + page().size();
+  }
+
+  std::mt19937& gen_;
+  size_t front_ = 0;
+  size_t back_ = GuardedPage::size();
+};
 
 SegmentedInput
 randomSegmentedInput(std::mt19937& gen, size_t numSegments, int64_t maxLength) {
@@ -56,25 +124,38 @@ randomSegmentedInput(std::mt19937& gen, size_t numSegments, int64_t maxLength) {
   return res;
 }
 
+std::vector<uint8_t> generateRandomMask(std::mt19937& gen, size_t size) {
+  std::bernoulli_distribution keepDist{
+      std::uniform_real_distribution<double>{0, 1}(gen)};
+  std::vector<uint8_t> res(size);
+  std::ranges::generate(res, [&] { return keepDist(gen); });
+  return res;
+}
+
 Output testInput(
     const SegmentedCopyByMaskTestUtils& utils,
     std::mt19937& gen,
     SegmentedInput input,
     std::source_location loc = std::source_location::current()) {
-  std::vector<uint64_t> elementsBuffer(input.mask.size());
-  std::iota(elementsBuffer.begin(), elementsBuffer.end(), uint64_t{1});
-  const std::span<const uint64_t> elements =
-      offsetVectorAllocation(gen, &elementsBuffer);
-  const std::span<const uint8_t> mask =
-      offsetVectorAllocation(gen, &input.mask);
-  const std::span<const int64_t> segmentLengths =
-      offsetVectorAllocation(gen, &input.segmentLengths);
-  std::uniform_int_distribution<size_t> offsetDist{0, kMaxOffset};
+  RandomTestAllocator allocator{gen};
+  const size_t size = input.mask.size();
+  const TestAllocator::Allocation<uint64_t> elements =
+      allocator.allocate<uint64_t>(size);
+  std::iota(elements.get(), elements.get() + size, uint64_t{1});
+  const TestAllocator::Allocation<uint8_t> mask =
+      allocator.allocate<uint8_t>(size);
+  std::ranges::copy(input.mask, mask.get());
+  const TestAllocator::Allocation<int64_t> segmentLengths =
+      allocator.allocate<int64_t>(input.segmentLengths.size());
+  std::ranges::copy(input.segmentLengths, segmentLengths.get());
   return utils.test(
-      elements,
-      {reinterpret_cast<const bool*>(mask.data()), mask.size()},
-      segmentLengths,
-      {.elements = offsetDist(gen), .segmentLengths = offsetDist(gen)},
+      {elements.get(), size},
+      {reinterpret_cast<const bool*>(mask.get()), size},
+      {segmentLengths.get(), input.segmentLengths.size()},
+      {.elements = [&](size_t n) { return allocator.allocate<uint64_t>(n); },
+       .segmentLengths =
+           [&](size_t n) { return allocator.allocate<int64_t>(n); },
+       .repoison = [&] { allocator.repoison(); }},
       loc);
 }
 
@@ -82,21 +163,48 @@ void testRandomInputs(
     const SegmentedCopyByMaskTestUtils& utils,
     std::source_location loc = std::source_location::current()) {
   std::mt19937 gen{0};
-  for (const int64_t maxLength : {0, 1, 4, 33, 512, 2048}) {
-    for (const size_t numSegments : {0, 1, 32, 1024}) {
-      testInput(
-          utils, gen, randomSegmentedInput(gen, numSegments, maxLength), loc);
+  for (int i = 0; i != 8; ++i) {
+    for (const int64_t maxLength : {0, 1, 2, 4, 16, 33, 64, 100, 512}) {
+      for (const size_t numSegments : {0, 1, 2, 16, 32, 1024}) {
+        testInput(
+            utils, gen, randomSegmentedInput(gen, numSegments, maxLength), loc);
+      }
     }
   }
 }
 
-void testOffsets(
+void testSpecificInputs(
     const SegmentedCopyByMaskTestUtils& utils,
     std::source_location loc = std::source_location::current()) {
+  const std::vector<std::vector<int64_t>> inputs = {
+      {},
+      {0, 0},
+      {0, 3, 0, 0},
+      std::vector<int64_t>(40, 1),
+      {64, 64},
+      {2047},
+      {4095},
+      {8191},
+  };
   std::mt19937 gen{0};
-  for (int i = 0; i != 64; ++i) {
-    for (const int64_t maxLength : {4, 100}) {
-      testInput(utils, gen, randomSegmentedInput(gen, 16, maxLength), loc);
+  for (const std::vector<int64_t>& segmentLengths : inputs) {
+    const auto size = static_cast<size_t>(std::accumulate(
+        segmentLengths.begin(), segmentLengths.end(), int64_t{0}));
+    for (const uint8_t keep : {0, 1}) {
+      testInput(
+          utils,
+          gen,
+          {.segmentLengths = segmentLengths,
+           .mask = std::vector<uint8_t>(size, keep)},
+          loc);
+    }
+    for (int i = 0; i != 16; ++i) {
+      testInput(
+          utils,
+          gen,
+          {.segmentLengths = segmentLengths,
+           .mask = generateRandomMask(gen, size)},
+          loc);
     }
   }
 }
@@ -123,9 +231,9 @@ TEST(SegmentedCopyByMaskKernelsTest, MatchesControl) {
   EXPECT_NO_THROW(testRandomInputs(utils));
 }
 
-TEST(SegmentedCopyByMaskKernelsTest, Offsets) {
+TEST(SegmentedCopyByMaskKernelsTest, SpecificInputs) {
   const SegmentedCopyByMaskTestUtils utils;
-  EXPECT_NO_THROW(testOffsets(utils));
+  EXPECT_NO_THROW(testSpecificInputs(utils));
 }
 
 } // namespace

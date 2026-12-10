@@ -67,7 +67,8 @@ class KVTensorWrapper : public torch::jit::CustomClassHolder {
       const std::optional<c10::intrusive_ptr<RocksdbCheckpointHandleWrapper>>
           checkpoint_handle = std::nullopt,
       bool read_only = false,
-      bool only_load_weight = false);
+      bool only_load_weight = false,
+      bool is_plain_kv = false);
 
   explicit KVTensorWrapper(const std::string& serialized);
 
@@ -218,6 +219,7 @@ class KVTensorWrapper : public torch::jit::CustomClassHolder {
   std::string checkpoint_uuid;
   bool read_only_{};
   bool only_load_weight_{};
+  bool is_plain_kv_ = false;
 };
 
 void to_json(json& j, const KVTensorWrapper& kvt);

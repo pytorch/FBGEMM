@@ -649,13 +649,18 @@ KVTensorWrapper::KVTensorWrapper(
     const std::optional<c10::intrusive_ptr<RocksdbCheckpointHandleWrapper>>
         checkpoint_handle,
     bool read_only,
-    bool only_load_weight)
+    bool only_load_weight,
+    bool is_plain_kv)
     : db_(nullptr),
       shape_(std::move(shape)),
       row_offset_(row_offset),
       width_offset_(width_offset_),
       read_only_(read_only),
-      only_load_weight_(only_load_weight) {
+      only_load_weight_(only_load_weight),
+      is_plain_kv_(is_plain_kv) {
+  TORCH_CHECK(
+      !is_plain_kv_ || !sorted_indices.has_value(),
+      "A plain-KV checkpoint view cannot have a sparse ID mapping");
   CHECK_GE(width_offset_, 0);
   CHECK_EQ(shape_.size(), 2) << "Only 2D emb tensors are supported";
   options_ = at::TensorOptions()
@@ -754,6 +759,9 @@ std::vector<std::string> KVTensorWrapper::get_kvtensor_serializable_metadata()
   metadata.push_back(
       std::to_string(static_cast<int64_t>(options_.dtype().toScalarType())));
   metadata.push_back(checkpoint_uuid_str);
+  if (is_plain_kv_) {
+    metadata.emplace_back("plain_kv");
+  }
   return metadata;
 }
 
@@ -1221,6 +1229,9 @@ void to_json(ssd::json& j, const KVTensorWrapper& kvt) {
       {"dtype", static_cast<int64_t>(kvt.options_.dtype().toScalarType())},
       {"checkpoint_uuid", checkpoint_uuid_str},
       {"width_offset", kvt.width_offset_}};
+  if (kvt.is_plain_kv_) {
+    j["is_plain_kv"] = true;
+  }
 }
 
 void from_json(const ssd::json& j, KVTensorWrapper& kvt) {
@@ -1238,6 +1249,8 @@ void from_json(const ssd::json& j, KVTensorWrapper& kvt) {
   j.at("max_D").get_to(max_D);
   j.at("dtype").get_to(dtype);
   j.at("width_offset").get_to(width_offset);
+  // Legacy payloads do not distinguish dense rows from sparse ID views.
+  kvt.is_plain_kv_ = j.value("is_plain_kv", false);
 
   // initialize ro rdb during KV tensor deserialization
   // one rdb checkpoint is related to # tables of KVT, this way each KVT will
@@ -1246,7 +1259,13 @@ void from_json(const ssd::json& j, KVTensorWrapper& kvt) {
   // has been opened during ro rdb init, OS will not delete the file until all
   // file handles are closed
   kvt.readonly_db_ = std::make_shared<ReadOnlyEmbeddingKVDB>(
-      rdb_shard_checkpoint_paths, tbe_uuid, num_shards, num_threads, max_D);
+      rdb_shard_checkpoint_paths,
+      tbe_uuid,
+      num_shards,
+      num_threads,
+      max_D,
+      /*cache_size=*/0,
+      kvt.is_plain_kv_);
   j.at("checkpoint_uuid").get_to(kvt.checkpoint_uuid);
   j.at("row_offset").get_to(kvt.row_offset_);
   j.at("shape").get_to(kvt.shape_);
@@ -2214,6 +2233,7 @@ auto kv_tensor_wrapper =
                 std::optional<
                     c10::intrusive_ptr<RocksdbCheckpointHandleWrapper>>,
                 bool,
+                bool,
                 bool>(),
             "",
             {torch::arg("shape"),
@@ -2226,7 +2246,8 @@ auto kv_tensor_wrapper =
              torch::arg("width_offset") = 0,
              torch::arg("checkpoint_handle") = std::nullopt,
              torch::arg("read_only") = false,
-             torch::arg("only_load_weight") = false})
+             torch::arg("only_load_weight") = false,
+             torch::arg("is_plain_kv") = false})
         .def(
             "set_embedding_rocks_dp_wrapper",
             &KVTensorWrapper::set_embedding_rocks_dp_wrapper,
