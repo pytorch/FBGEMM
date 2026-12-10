@@ -6,6 +6,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <type_traits>
+
 #include "common.cuh"
 
 using Tensor = at::Tensor;
@@ -63,12 +65,15 @@ __global__ __launch_bounds__(kMaxThreads) void jagged_jagged_bmm_kernel(
 
         if (length > 0) {
           static_assert(
-              (BLOCK_TILE_K & (BLOCK_TILE_K - 1)) == 0,
-              "BLOCK_TILE_K must be a power of 2");
-          __shared__ scalar_t As[BLOCK_TILE_M][BLOCK_TILE_K];
+              BLOCK_TILE_K >= 2 && (BLOCK_TILE_K & (BLOCK_TILE_K - 1)) == 0,
+              "BLOCK_TILE_K must be a power of 2 >= 2");
+          alignas(16) __shared__ scalar_t As[BLOCK_TILE_M][BLOCK_TILE_K];
           __shared__ scalar_t Bs[BLOCK_TILE_K][BLOCK_TILE_N];
+          // XOR-swizzle bits [log2(BLOCK_TILE_K)-1 : 1] so row-strided loads
+          // across a warp hit distinct SMEM banks while keeping even/odd K
+          // pairs contiguous and 8-byte aligned for LDS.64 vectorization.
           auto swizzle_a_col = [](int row, int col) {
-            return col ^ ((row >> 1) & (BLOCK_TILE_K - 1));
+            return col ^ (((row >> 2) & ((BLOCK_TILE_K >> 1) - 1)) << 1);
           };
 
           const auto NUM_K_BLOCKS = (length + BLOCK_TILE_K - 1) / BLOCK_TILE_K;
@@ -129,26 +134,61 @@ __global__ __launch_bounds__(kMaxThreads) void jagged_jagged_bmm_kernel(
             __syncthreads();
 
             // Calculate the results per thread
+            if constexpr (std::is_same_v<scalar_t, float>) {
 #pragma unroll
-            for (auto k = 0; k < BLOCK_TILE_K; k++) {
-              // Load values from shared memory to registers for x_values
-              for (auto row = 0; row < THREAD_TILE_M; row++) {
-                const auto a_row = thread_row * THREAD_TILE_M + row;
-                fragment_a[row] = As[a_row][swizzle_a_col(a_row, k)];
-              }
-
-              // Load values from shared memory to registers for y
+              for (auto k = 0; k < BLOCK_TILE_K; k += 2) {
+                float2 fragment_a2[THREAD_TILE_M];
 #pragma unroll
-              for (auto col = 0; col < THREAD_TILE_N; col++) {
-                fragment_b[col] = Bs[k][thread_col * THREAD_TILE_N + col];
-              }
-
-              // Each thread calcualtes THREAD_TILE_M * THREAD_TILE_N elements
-#pragma unroll
-              for (auto row = 0; row < THREAD_TILE_M; row++) {
+                for (auto row = 0; row < THREAD_TILE_M; row++) {
+                  const auto a_row = thread_row * THREAD_TILE_M + row;
+                  fragment_a2[row] = *reinterpret_cast<const float2*>(
+                      &As[a_row][swizzle_a_col(a_row, k)]);
+                }
 #pragma unroll
                 for (auto col = 0; col < THREAD_TILE_N; col++) {
-                  accum[row][col] += fragment_a[row] * fragment_b[col];
+                  fragment_b[col] = Bs[k][thread_col * THREAD_TILE_N + col];
+                }
+#pragma unroll
+                for (auto row = 0; row < THREAD_TILE_M; row++) {
+#pragma unroll
+                  for (auto col = 0; col < THREAD_TILE_N; col++) {
+                    accum[row][col] += fragment_a2[row].x * fragment_b[col];
+                  }
+                }
+#pragma unroll
+                for (auto col = 0; col < THREAD_TILE_N; col++) {
+                  fragment_b[col] = Bs[k + 1][thread_col * THREAD_TILE_N + col];
+                }
+#pragma unroll
+                for (auto row = 0; row < THREAD_TILE_M; row++) {
+#pragma unroll
+                  for (auto col = 0; col < THREAD_TILE_N; col++) {
+                    accum[row][col] += fragment_a2[row].y * fragment_b[col];
+                  }
+                }
+              }
+            } else {
+#pragma unroll
+              for (auto k = 0; k < BLOCK_TILE_K; k++) {
+                // Load values from shared memory to registers for x_values
+                for (auto row = 0; row < THREAD_TILE_M; row++) {
+                  const auto a_row = thread_row * THREAD_TILE_M + row;
+                  fragment_a[row] = As[a_row][swizzle_a_col(a_row, k)];
+                }
+
+                // Load values from shared memory to registers for y
+#pragma unroll
+                for (auto col = 0; col < THREAD_TILE_N; col++) {
+                  fragment_b[col] = Bs[k][thread_col * THREAD_TILE_N + col];
+                }
+
+                // Each thread calcualtes THREAD_TILE_M * THREAD_TILE_N elements
+#pragma unroll
+                for (auto row = 0; row < THREAD_TILE_M; row++) {
+#pragma unroll
+                  for (auto col = 0; col < THREAD_TILE_N; col++) {
+                    accum[row][col] += fragment_a[row] * fragment_b[col];
+                  }
                 }
               }
             }
