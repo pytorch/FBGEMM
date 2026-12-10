@@ -658,7 +658,7 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
                     {% endif %}
                     normalize_by_lengths,
                     {% if has_asmjit %}
-                    /*prefetch=*/16,
+                    /*prefetch=*/fbgemm_gpu::get_tbe_cpu_prefetch_distance(),
                     {% endif %}
                     /*is_weight_positional=*/false,
                     /*use_offsets=*/true,
