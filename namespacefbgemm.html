@@ -2785,7 +2785,7 @@ requires ( std::is_same_v&lt;T, std::int8_t&gt; || std::is_same_v&lt;T, std::uin
 <p>The scale must be finite and positive. Precision ranges from 1 to the output bit width.</p>
 <p>The 8-bit AVX2 path widens input in registers without an intermediate FP32 buffer. FP16 additionally requires F16C; unsupported CPUs use a portable fallback. The 16-bit output paths use portable scalar code.</p>
 <p>NaNs saturate to the upper quantization bound in every path, including arithmetic NaNs for nonzero BF16 subnormals under DAZ. Exact zero is classified from input bits, independently of the floating environment, and maps to clamped zero_point even when the reciprocal overflows.</p>
-<p>FP32 uses the same NaN and exact-zero policies. AVX2 retains int32 zero-point addition for non-NaN inputs, including wraparound for scaled inputs outside the int32 range. </p>
+<p>FP32 uses the same NaN and exact-zero policies. The 8-bit paths add zero_point exactly after FP32 rounding and saturate without intermediate conversion/add overflow. Wider scalar outputs retain FP32 zero-point addition. </p>
 
 </div>
 </div>
