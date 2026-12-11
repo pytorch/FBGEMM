@@ -60,13 +60,35 @@ FP8_EXPONENT_BITS: int = 4
 FP8_EXPONENT_BIAS: int = 7
 
 
+def quantized_output_to_host(output: torch.Tensor) -> torch.Tensor:
+    """Copy a TBE output tensor to the host, sub-byte dtypes included.
+
+    ``Tensor.cpu()`` on a quantised tensor needs a real quantizer, and the one
+    ``at::empty`` gives these outputs is an UnknownQuantizer, so the device copy
+    asserts. The payload is plain bytes -- rowwise scale and bias live inside it
+    -- so move the storage instead.
+    """
+    if output.device.type == "cpu" or not output.is_quantized:
+        return output.cpu()
+
+    def as_bytes(t: torch.Tensor) -> torch.Tensor:
+        flat = torch.empty(0, dtype=torch.uint8, device=t.device)
+        flat.set_(t.untyped_storage(), 0, (t.untyped_storage().nbytes(),))
+        return flat
+
+    host = torch.empty(output.shape, dtype=output.dtype, device="cpu")
+    as_bytes(host).copy_(as_bytes(output))
+    return host
+
+
 def nbit_output_to_float(output: torch.Tensor) -> torch.Tensor:
     """Bring a TBE output tensor into a dtype that compares elementwise."""
+    host = quantized_output_to_host(output)
     if output.dtype == torch.quint4x2:
         return torch.ops.fbgemm.FusedNBitRowwiseQuantizedSBHalfFrontToFloatOrHalf(
-            output.cpu(), bit_rate=4, output_dtype=0
+            host, bit_rate=4, output_dtype=0
         )
-    return output.cpu().float()
+    return host.float()
 
 
 class NBitFowardTestCommon(unittest.TestCase):
@@ -357,14 +379,7 @@ class NBitFowardTestCommon(unittest.TestCase):
         else:
             f = torch.cat(fs, dim=0).view(-1, D)
 
-        if fc2.dtype == torch.quint4x2:
-            fc2_float = (
-                torch.ops.fbgemm.FusedNBitRowwiseQuantizedSBHalfFrontToFloatOrHalf(
-                    fc2.cpu(), bit_rate=4, output_dtype=0
-                )
-            )
-        else:
-            fc2_float = fc2.float()
+        fc2_float = nbit_output_to_float(fc2)
 
         torch.testing.assert_close(
             fc2_float.cpu(),
