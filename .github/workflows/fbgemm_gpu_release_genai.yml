@@ -34,8 +34,8 @@ on:
         description: CUDA Version to Use for Building Artifact
         type: choice
         required: false
-        options: [ "12.6.3", "13.0.2" ]
-        default: "13.0.2"
+        options: [ "13.2.2", "13.4.3", "13.5.0" ]
+        default: "13.2.2"
       publish-to-pypi:
         description: Publish Artifact to PyPI
         type: boolean
@@ -71,8 +71,8 @@ jobs:
         host-machine: [
           { arch: x86, instance: "mt-l-x86iavx512-48-384" },
         ]
-        python-version: [ "3.10", "3.11", "3.12", "3.13", "3.14" ]
-        cuda-version: [ "12.6.3", "13.0.2" ]
+        python-version: [ "3.11", "3.12", "3.13", "3.14", "3.15" ]
+        cuda-version: [ "13.2.2", "13.4.3", "13.5.0" ]
 
     steps:
     - name: Setup Build Container
@@ -145,8 +145,8 @@ jobs:
         host-machine: [
           { arch: x86, instance: "mt-l-x86aavx2-11-41-a10g" },
         ]
-        python-version: [ "3.10", "3.11", "3.12", "3.13", "3.14" ]
-        cuda-version: [ "12.6.3", "13.0.2" ]
+        python-version: [ "3.11", "3.12", "3.13", "3.14", "3.15" ]
+        cuda-version: [ "13.2.2", "13.4.3", "13.5.0" ]
     needs: build_artifact
 
     steps:
