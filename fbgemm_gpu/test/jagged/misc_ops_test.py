@@ -181,6 +181,32 @@ class JaggedTensorOpsTest(unittest.TestCase):
                 True,
             )
 
+    def test_masked_select_jagged_1d_invalid_lengths(
+        self,
+    ) -> None:
+        values = torch.arange(6, dtype=torch.long, device="cpu")
+        mask = torch.ones(6, dtype=torch.bool, device="cpu")
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"lengths add up to 5, but there are 6 elements",
+        ):
+            torch.ops.fbgemm.masked_select_jagged_1d(
+                values,
+                torch.tensor([2, 3], device="cpu"),
+                mask,
+            )
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"lengths\[1\] = 3 ends past the last of 6 elements",
+        ):
+            torch.ops.fbgemm.masked_select_jagged_1d(
+                values,
+                torch.tensor([4, 3], device="cpu"),
+                mask,
+            )
+
     @given(
         B=st.integers(1, 512),
         max_L=st.integers(1, 1000),
