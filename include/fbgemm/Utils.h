@@ -11,6 +11,7 @@
 #include "./Assert.h" // @manual
 #include "./FbgemmBuild.h" // @manual
 #include "./UtilsAvx2.h" // @manual
+#include "./UtilsSve.h" // @manual
 
 #include <algorithm>
 #include <array>

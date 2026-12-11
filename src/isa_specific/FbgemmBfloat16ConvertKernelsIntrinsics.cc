@@ -129,6 +129,7 @@ RegisterBF16 convertF32ToBF16(RegisterF32Pair x) {
 #if FBGEMM_SIMD_IN(avx2, avx512, neon)
 void Kernels::Float32ToBFloat16(const float* src, bfloat16* dst, size_t size)
     const noexcept {
+  PlatformGuard _;
   size_t i = 0;
   for (; i + kBF16s <= size; i += kBF16s) {
     store(

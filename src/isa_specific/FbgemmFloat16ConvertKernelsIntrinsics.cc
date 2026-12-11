@@ -125,6 +125,7 @@ RegisterF32 clampf32(RegisterF32 x, float lo, float hi) {
 #if FBGEMM_SIMD_IN(avx2, avx512, neon)
 void Kernels::Float16ToFloat32(const float16* src, float* dst, size_t size)
     const noexcept {
+  PlatformGuard _;
   size_t i = 0;
   for (; i + kF16s <= size; i += kF16s) {
     const auto [lo, hi] = convertF16ToF32(load<RegisterF16>(src + i));
@@ -140,6 +141,7 @@ void Kernels::Float16ToFloat32(const float16* src, float* dst, size_t size)
 #if FBGEMM_SIMD_IN(avx2, avx512, neon)
 void Kernels::Float32ToFloat16(const float* src, float16* dst, size_t size)
     const noexcept {
+  PlatformGuard _;
   size_t i = 0;
   for (; i + kF16s <= size; i += kF16s) {
     store(dst + i, convertF32ToF16(load<RegisterF32>(src + i)));
@@ -156,6 +158,7 @@ void Kernels::Float32ToFloat16Clipping(
     const float* src,
     float16* dst,
     size_t size) const noexcept {
+  PlatformGuard _;
   constexpr float kFloat16Max = 65504.f;
   size_t i = 0;
   for (; i + kF16s <= size; i += kF16s) {

@@ -107,10 +107,11 @@ TEST(TestAllocatorTest, PageOffsetOutsideThePageThrows) {
   EXPECT_ANY_THROW(allocator.allocateOnThePage<uint64_t>(size_t{1} << 61, 1));
 }
 
-TEST(TestAllocatorTest, EmptyBlockGoesToTheHeap) {
+TEST(TestAllocatorTest, EmptyBlockIsNull) {
   TestAllocator allocator{kPoison};
   const auto empty = allocator.allocateOnThePage<uint64_t>(8, 0);
-  EXPECT_FALSE(onThePage(allocator, empty.get()));
+  EXPECT_EQ(empty.get(), nullptr);
+  EXPECT_EQ(allocator.allocateOnTheHeap<uint64_t>(3, 0).get(), nullptr);
   EXPECT_TRUE(
       onThePage(allocator, allocator.allocateOnThePage<uint64_t>(8, 4).get()));
 }
