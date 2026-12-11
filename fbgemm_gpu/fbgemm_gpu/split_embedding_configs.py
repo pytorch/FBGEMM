@@ -281,10 +281,11 @@ class EmbOptimType(enum.Enum):
         embedding_specs: list[tuple[int, int]],  # Tuple of (rows, dims)
         optimizer_state_dtypes: dict[str, "SparseType"] = {},  # noqa: B006
         enable_optimizer_offloading: bool = False,
-        use_uvm_for_elementwise_optimizer_state: bool = False,
         # pyrefly: ignore [not-a-type]
     ) -> list[tuple[SplitState, str, torch.dtype]]:
-        """Plan SSD optimizer states; non-offloaded states default to device memory."""
+        """
+        Returns the split planning for the optimizer states
+        """
         rows, _ = zip(*embedding_specs)
         T_ = len(embedding_specs)
 
@@ -296,56 +297,40 @@ class EmbOptimType(enum.Enum):
         )
 
         if self == EmbOptimType.EXACT_ROWWISE_ADAGRAD:
-            params = {"momentum1": (row_count_cumsum, True)}
+            params = {"momentum1": row_count_cumsum}
         elif self == EmbOptimType.ROWWISE_RMSPROP_AR:
             params = {
-                "momentum1": (row_count_cumsum, True),
-                "prev_iter": (row_count_cumsum, True),
+                "momentum1": row_count_cumsum,
+                "prev_iter": row_count_cumsum,
             }
         elif self == EmbOptimType.PARTIAL_ROWWISE_ADAM:
-            params = {
-                "momentum1": (table_size_cumsum, False),
-                "momentum2": (row_count_cumsum, True),
-            }
+            params = {"momentum1": table_size_cumsum, "momentum2": row_count_cumsum}
         elif self == EmbOptimType.ADAM:
             params = {
-                "momentum1": (table_size_cumsum, False),
-                "momentum2": (table_size_cumsum, False),
-                "row_counter": (row_count_cumsum, True),
+                "momentum1": table_size_cumsum,
+                "momentum2": table_size_cumsum,
+                "row_counter": row_count_cumsum,
             }
         else:
             params = {}
 
-        splits = []
-        for name, (cumsum_table, rowwise) in params.items():
-            size = 0 if enable_optimizer_offloading else cumsum_table[-1]
-            use_uvm = (
-                use_uvm_for_elementwise_optimizer_state
-                and not rowwise
-                and not enable_optimizer_offloading
-            )
-            splits.append(
-                (
-                    # pyrefly: ignore [not-callable]
-                    SplitState(
-                        dev_size=0 if use_uvm else size,
-                        host_size=0,
-                        uvm_size=size if use_uvm else 0,
-                        placements=[
-                            (
-                                EmbeddingLocation.MANAGED
-                                if use_uvm
-                                else EmbeddingLocation.DEVICE
-                            )
-                        ]
-                        * T_,
-                        offsets=cumsum_table[:-1],
+        return [
+            (
+                # pyrefly: ignore [not-callable]
+                SplitState(
+                    dev_size=(
+                        cumsum_table[-1] if not enable_optimizer_offloading else 0
                     ),
-                    name,
-                    self._extract_dtype(optimizer_state_dtypes, name),
-                )
+                    host_size=0,
+                    uvm_size=0,
+                    placements=[EmbeddingLocation.DEVICE for _ in range(T_)],
+                    offsets=cumsum_table[:-1],
+                ),
+                name,
+                self._extract_dtype(optimizer_state_dtypes, name),
             )
-        return splits
+            for (name, cumsum_table) in params.items()
+        ]
 
 
 # Base class for quantization configuration (in case other numeric types have

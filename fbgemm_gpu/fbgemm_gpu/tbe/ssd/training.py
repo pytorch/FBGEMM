@@ -1864,8 +1864,6 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         device: torch.device | int | None = None,
         max_physical_l1_cache_size_mb: int | None = None,
         ssd_rocksdb_stats_dump_period_sec: int | None = None,
-        # Opt in to UVM for element-wise optimizer state on plain RocksDB tables.
-        use_uvm_for_elementwise_optimizer_state: bool = False,
     ) -> None:
         super().__init__()
         if ssd_rocksdb_stats_dump_period_sec is not None:
@@ -3128,11 +3126,6 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             self.embedding_specs,
             self.optimizer_state_dtypes,
             self.enable_optimizer_offloading,
-            use_uvm_for_elementwise_optimizer_state=(
-                use_uvm_for_elementwise_optimizer_state
-                and self.kv_zch_params is None
-                and self.backend_type == BackendType.SSD
-            ),
         ):
             # pyre-fixme[6]: For 3rd argument expected `type[dtype]` but got `dtype`.
             self._apply_split(*template)
@@ -3662,7 +3655,6 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             enforce_hbm,
             make_dev_param,
             dev_reshape,
-            uvm_host_mapped=self.uvm_host_mapped,
         )
 
     def to_pinned_cpu(self, t: torch.Tensor) -> torch.Tensor:
@@ -5500,18 +5492,6 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             )
 
     @torch.jit.ignore
-    def _optimizer_state_tensor(self, prefix: str) -> Tensor:
-        """
-        Returns the device or UVM tensor holding the given optimizer state,
-        following the placement decided in ssd_state_splits (rowwise states
-        on device, element-wise states on UVM).
-        """
-        placements = getattr(self, f"{prefix}_physical_placements")
-        if placements and placements[0] == EmbeddingLocation.MANAGED:
-            return getattr(self, f"{prefix}_uvm")
-        return getattr(self, f"{prefix}_dev")
-
-    @torch.jit.ignore
     def _split_optimizer_states_non_kv_zch(
         self,
     ) -> list[list[torch.Tensor]]:
@@ -5527,8 +5507,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
             (1) `EXACT_ROWWISE_ADAGRAD`: `momentum1` (rowwise)
 
-            (1) `PARTIAL_ROWWISE_ADAM`: `momentum1` (element-wise),
-                `momentum2` (rowwise)
+            (1) `PARTIAL_ROWWISE_ADAM`: `momentum1`, `momentum2` (rowwise)
         """
 
         # Row count per table
@@ -5559,29 +5538,15 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
         if self.optimizer == OptimType.EXACT_ROWWISE_ADAGRAD:
             return [
-                [
-                    _slice(
-                        self._optimizer_state_tensor("momentum1"),
-                        t,
-                        rowwise=True,
-                    )
-                ]
+                [_slice(self.momentum1_dev, t, rowwise=True)]
                 for t, _ in enumerate(rows)
             ]
         elif self.optimizer == OptimType.PARTIAL_ROWWISE_ADAM:
             return [
                 [
-                    _slice(
-                        self._optimizer_state_tensor("momentum1"),
-                        t,
-                        rowwise=False,
-                    ),
+                    _slice(self.momentum1_dev, t, rowwise=False),
                     # pyre-ignore[6]
-                    _slice(
-                        self._optimizer_state_tensor("momentum2"),
-                        t,
-                        rowwise=True,
-                    ),
+                    _slice(self.momentum2_dev, t, rowwise=True),
                 ]
                 for t, _ in enumerate(rows)
             ]
@@ -5589,17 +5554,9 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         elif self.optimizer == OptimType.ADAM:
             return [
                 [
-                    _slice(
-                        self._optimizer_state_tensor("momentum1"),
-                        t,
-                        rowwise=False,
-                    ),
+                    _slice(self.momentum1_dev, t, rowwise=False),
                     # pyre-ignore[6]
-                    _slice(
-                        self._optimizer_state_tensor("momentum2"),
-                        t,
-                        rowwise=False,
-                    ),
+                    _slice(self.momentum2_dev, t, rowwise=False),
                 ]
                 for t, _ in enumerate(rows)
             ]
@@ -5669,33 +5626,16 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
         if self.optimizer == OptimType.EXACT_ROWWISE_ADAGRAD:
             return [
-                [
-                    _slice(
-                        "momentum1",
-                        self._optimizer_state_tensor("momentum1"),
-                        t,
-                        rowwise=True,
-                    )
-                ]
+                [_slice("momentum1", self.momentum1_dev, t, rowwise=True)]
                 for t, _ in enumerate(rows)
             ]
 
         elif self.optimizer == OptimType.PARTIAL_ROWWISE_ADAM:
             return [
                 [
-                    _slice(
-                        "momentum1",
-                        self._optimizer_state_tensor("momentum1"),
-                        t,
-                        rowwise=False,
-                    ),
+                    _slice("momentum1", self.momentum1_dev, t, rowwise=False),
                     # pyre-ignore[6]
-                    _slice(
-                        "momentum2",
-                        self._optimizer_state_tensor("momentum2"),
-                        t,
-                        rowwise=True,
-                    ),
+                    _slice("momentum2", self.momentum2_dev, t, rowwise=True),
                 ]
                 for t, _ in enumerate(rows)
             ]
@@ -5703,19 +5643,9 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         elif self.optimizer == OptimType.ADAM:
             return [
                 [
-                    _slice(
-                        "momentum1",
-                        self._optimizer_state_tensor("momentum1"),
-                        t,
-                        rowwise=False,
-                    ),
+                    _slice("momentum1", self.momentum1_dev, t, rowwise=False),
                     # pyre-ignore[6]
-                    _slice(
-                        "momentum2",
-                        self._optimizer_state_tensor("momentum2"),
-                        t,
-                        rowwise=False,
-                    ),
+                    _slice("momentum2", self.momentum2_dev, t, rowwise=False),
                 ]
                 for t, _ in enumerate(rows)
             ]
@@ -6674,11 +6604,11 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
             # Set up the plan for copying optimizer states over
             if self.optimizer == OptimType.EXACT_ROWWISE_ADAGRAD:
-                mapping = [(opt_states[0], self._optimizer_state_tensor("momentum1"))]
+                mapping = [(opt_states[0], self.momentum1_dev)]
             elif self.optimizer in [OptimType.PARTIAL_ROWWISE_ADAM, OptimType.ADAM]:
                 mapping = [
-                    (opt_states[0], self._optimizer_state_tensor("momentum1")),
-                    (opt_states[1], self._optimizer_state_tensor("momentum2")),
+                    (opt_states[0], self.momentum1_dev),
+                    (opt_states[1], self.momentum2_dev),
                 ]
             else:
                 mapping = []
