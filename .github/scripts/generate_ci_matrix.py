@@ -42,8 +42,6 @@ REFS_MAIN = "refs/heads/main"
 EVENT_NAME_PUSH = "push"
 
 ROCM_BASE_IMAGE = "ubuntu:22.04"
-# Fallback when callers do not pass --rocm-versions (e.g. older workflows).
-# Prefer versions from pytorch/test-infra generate_binary_build_matrix.
 ROCM_CONTAINER_IMAGES = {
     "10.0": ROCM_BASE_IMAGE,
     "10.1": ROCM_BASE_IMAGE,
@@ -205,8 +203,6 @@ class BuildConfigScheme:
         )
         parser.add_argument(
             "--targets",
-            "--target",
-            dest="targets",
             required=True,
             type=str,
             help=f"Comma-separated build targets: {', '.join(ALL_TARGETS)}",
@@ -229,26 +225,6 @@ class BuildConfigScheme:
             choices=[REPO_OWNER_PYTORCH, REPO_OWNER_FACEBOOKRESEARCH],
             default=REPO_OWNER_PYTORCH,
             help=f"Repository owner: {', '.join(ALL_REPO_OWNERS)}",
-        )
-        parser.add_argument(
-            "--rocm-versions",
-            required=False,
-            default="",
-            type=str,
-            help=(
-                "Optional comma-separated ROCm versions from test-infra "
-                "generate_binary_build_matrix (overrides ROCM_CONTAINER_IMAGES keys)."
-            ),
-        )
-        parser.add_argument(
-            "--python-versions",
-            required=False,
-            default="",
-            type=str,
-            help=(
-                "Optional comma-separated Python versions from test-infra "
-                "generate_binary_build_matrix (overrides default Python selection)."
-            ),
         )
         return parser
 
@@ -273,16 +249,9 @@ class BuildConfigScheme:
                     f"Invalid target: '{t}'. Allowed: {ALL_TARGETS}"
                 )
 
-        rocm_override = tuple(
-            v.strip() for v in args.rocm_versions.split(",") if v.strip()
-        )
-        python_override = tuple(
-            v.strip() for v in args.python_versions.split(",") if v.strip()
-        )
         rocm_from_matrix = _rocm_rows_from_env()
-        if rocm_from_matrix:
-            rocm_override = tuple(row[0] for row in rocm_from_matrix)
-            python_override = tuple(dict.fromkeys(row[1] for row in rocm_from_matrix))
+        rocm_override = tuple(row[0] for row in rocm_from_matrix)
+        python_override = tuple(dict.fromkeys(row[1] for row in rocm_from_matrix))
 
         return [
             cls(
@@ -395,10 +364,7 @@ class BuildConfigScheme:
                 self.rocm_versions_override,
                 key=lambda v: tuple(map(int, v.split("."))),
             )
-        versions = sorted(
-            ROCM_CONTAINER_IMAGES,
-            key=lambda v: tuple(map(int, v.split("."))),
-        )
+        versions = list(ROCM_CONTAINER_IMAGES)
         if GitRepo.ref() == REFS_MAIN and GitRepo.event_name() == EVENT_NAME_PUSH:
             return versions[-1:]
         if self.jobtype != JOBTYPE_BUILD:
