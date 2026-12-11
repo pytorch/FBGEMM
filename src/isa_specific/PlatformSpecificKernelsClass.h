@@ -52,14 +52,9 @@ struct Kernels : FBGEMM_SIMD_BASE {
   size_t CountTrue(const bool* mask, size_t size) const noexcept override;
 #endif
 
-#if FBGEMM_SIMD_IN(ref)
+#if FBGEMM_EVE_OVERRIDE_IN(avx2, avx512, neon, sve128)
   SegmentedCopyByMaskOutputSizes SegmentedCopyByMask(
       const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const override;
-#endif
-
-#if FBGEMM_EVE_OVERRIDE_IN(avx2, avx2_bmi, avx512_256, avx512, neon, sve128)
-  size_t RemoveZeroesTestKernel(int32_t* data, size_t size)
-      const noexcept override;
 #endif
 
  protected:

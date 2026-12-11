@@ -20,8 +20,9 @@
 namespace fbgemm {
 
 struct SegmentedCopyByMaskOutputSizes {
-  size_t elements;
-  size_t segmentLengths;
+  size_t elements = 0;
+  size_t segmentLengths = 0;
+  bool invalidInput = false;
 };
 
 struct PlatformSpecificKernels {
@@ -66,9 +67,6 @@ struct PlatformSpecificKernels {
 
   virtual SegmentedCopyByMaskOutputSizes SegmentedCopyByMask(
       const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const = 0;
-
-  virtual size_t RemoveZeroesTestKernel(int32_t* data, size_t size)
-      const noexcept = 0;
 
  protected:
   constexpr PlatformSpecificKernels() = default;

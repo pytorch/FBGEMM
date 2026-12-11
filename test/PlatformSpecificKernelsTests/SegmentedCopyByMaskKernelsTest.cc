@@ -11,13 +11,16 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <source_location>
 #include <span>
 #include <utility>
 #include <vector>
 
+#include "test/PlatformSpecificKernelsTests/PlatformSpecificKernelsTestUtils.h" // @manual
 #include "test/PlatformSpecificKernelsTests/SegmentedCopyByMaskTestUtils.h" // @manual
 
 namespace fbgemm {
@@ -132,7 +135,7 @@ std::vector<uint8_t> generateRandomMask(std::mt19937& gen, size_t size) {
   return res;
 }
 
-Output testInput(
+std::optional<Output> testInput(
     const SegmentedCopyByMaskTestUtils& utils,
     std::mt19937& gen,
     SegmentedInput input,
@@ -166,8 +169,12 @@ void testRandomInputs(
   for (int i = 0; i != 8; ++i) {
     for (const int64_t maxLength : {0, 1, 2, 4, 16, 33, 64, 100, 512}) {
       for (const size_t numSegments : {0, 1, 2, 16, 32, 1024}) {
-        testInput(
-            utils, gen, randomSegmentedInput(gen, numSegments, maxLength), loc);
+        EXPECT_TRUE(testInput(
+                        utils,
+                        gen,
+                        randomSegmentedInput(gen, numSegments, maxLength),
+                        loc)
+                        .has_value());
       }
     }
   }
@@ -191,22 +198,54 @@ void testSpecificInputs(
     const auto size = static_cast<size_t>(std::accumulate(
         segmentLengths.begin(), segmentLengths.end(), int64_t{0}));
     for (const uint8_t keep : {0, 1}) {
-      testInput(
-          utils,
-          gen,
-          {.segmentLengths = segmentLengths,
-           .mask = std::vector<uint8_t>(size, keep)},
-          loc);
+      EXPECT_TRUE(testInput(
+                      utils,
+                      gen,
+                      {.segmentLengths = segmentLengths,
+                       .mask = std::vector<uint8_t>(size, keep)},
+                      loc)
+                      .has_value());
     }
     for (int i = 0; i != 16; ++i) {
-      testInput(
-          utils,
-          gen,
-          {.segmentLengths = segmentLengths,
-           .mask = generateRandomMask(gen, size)},
-          loc);
+      EXPECT_TRUE(testInput(
+                      utils,
+                      gen,
+                      {.segmentLengths = segmentLengths,
+                       .mask = generateRandomMask(gen, size)},
+                      loc)
+                      .has_value());
     }
   }
+}
+
+bool runArbitraryInputTest(
+    const SegmentedCopyByMaskTestUtils& utils,
+    std::mt19937& gen,
+    size_t numElements,
+    std::span<const int64_t> segmentLengths,
+    std::source_location loc = std::source_location::current()) {
+  std::optional<bool> valid;
+  for (const std::vector<uint8_t>& mask :
+       {std::vector<uint8_t>(numElements, 1),
+        std::vector<uint8_t>(numElements, 0),
+        generateRandomMask(gen, numElements),
+        generateRandomMask(gen, numElements),
+        generateRandomMask(gen, numElements)}) {
+    const bool maskValid =
+        testInput(
+            utils,
+            gen,
+            {.segmentLengths = {segmentLengths.begin(), segmentLengths.end()},
+             .mask = mask},
+            loc)
+            .has_value();
+    if (valid) {
+      // sanity check
+      expectEqual(maskValid, *valid, "valid", loc);
+    }
+    valid = maskValid;
+  }
+  return *valid;
 }
 
 TEST(SegmentedCopyByMaskKernelsTest, SmokeTest) {
@@ -234,6 +273,94 @@ TEST(SegmentedCopyByMaskKernelsTest, MatchesControl) {
 TEST(SegmentedCopyByMaskKernelsTest, SpecificInputs) {
   const SegmentedCopyByMaskTestUtils utils;
   EXPECT_NO_THROW(testSpecificInputs(utils));
+}
+
+TEST(SegmentedCopyByMaskKernelsTest, InvalidInputs) {
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  const std::vector<std::pair<size_t, std::vector<int64_t>>> inputs = {
+      {0, {1}},
+      {0, {-1}},
+      {0, {0, 1}},
+      {3, {}},
+      {3, {0, 0}},
+      {3, {1, 1}},
+      {3, {2, 2}},
+      {3, {-1, 4}},
+      {3, {4, -1}},
+      {3, {4, 3}},
+      {3, {3, -1}},
+      {3, {2, -1, 2}},
+      {3, {kMin}},
+      {3, {kMax}},
+      {3, {kMin, kMin, 3}},
+      {3, {kMax, kMax, 5}},
+      {3, {1, kMax, 2}},
+      {3, {1, kMax, kMax, 4}},
+      {3, {3, int64_t{1} << 32}},
+      {3, {(int64_t{1} << 32) + 3}},
+      {1000, {999}},
+      {1000, {999, 0, 0}},
+      {1000, {500, 501}},
+      {1000, {600, -100, 500}},
+      {1000, {kMax, kMax, 1002}},
+      {1000, std::vector<int64_t>(999, 1)},
+      {1000, std::vector<int64_t>(1001, 1)},
+      {10000, {5000, 5001}},
+  };
+  const SegmentedCopyByMaskTestUtils utils;
+  std::mt19937 gen{0};
+  for (const auto& [numElements, segmentLengths] : inputs) {
+    EXPECT_FALSE(
+        runArbitraryInputTest(utils, gen, numElements, segmentLengths));
+  }
+}
+
+// special case that doesn't get hit by random inputs
+TEST(SegmentedCopyByMaskKernelsTest, InvalidInputMaskAtThePageEnd) {
+  const SegmentedCopyByMaskTestUtils utils;
+  constexpr size_t kSize = 64;
+  TestAllocator allocator{std::byte{0xFF}};
+  const TestAllocator::Allocation<uint64_t> elements =
+      allocator.allocateOnTheHeap<uint64_t>(0, kSize);
+  std::iota(elements.get(), elements.get() + kSize, uint64_t{1});
+  const TestAllocator::Allocation<uint8_t> mask =
+      allocator.allocateOnThePage<uint8_t>(GuardedPage::size() - kSize, kSize);
+  std::fill_n(mask.get(), kSize, uint8_t{1});
+  for (const std::vector<int64_t>& segmentLengths :
+       {std::vector<int64_t>{kSize, 1},
+        std::vector<int64_t>{kSize / 2, kSize / 2, 1}}) {
+    EXPECT_FALSE(
+        utils
+            .test(
+                {elements.get(), kSize},
+                {reinterpret_cast<const bool*>(mask.get()), kSize},
+                segmentLengths,
+                {.elements =
+                     [&](size_t n) {
+                       return allocator.allocateOnTheHeap<uint64_t>(0, n);
+                     },
+                 .segmentLengths =
+                     [&](size_t n) {
+                       return allocator.allocateOnTheHeap<int64_t>(0, n);
+                     },
+                 .repoison = [] {}})
+            .has_value());
+  }
+}
+
+TEST(SegmentedCopyByMaskKernelsTest, RandomMostlyInvalidInputs) {
+  const SegmentedCopyByMaskTestUtils utils;
+  std::mt19937 gen{0};
+  std::uniform_int_distribution<size_t> numElementsDist{0, 512};
+  std::uniform_int_distribution<size_t> numSegmentsDist{0, 64};
+  std::uniform_int_distribution<int64_t> lengthDist{-2, 32};
+  for (int i = 0; i != 256; ++i) {
+    std::vector<int64_t> segmentLengths(numSegmentsDist(gen));
+    std::ranges::generate(segmentLengths, [&] { return lengthDist(gen); });
+    const size_t numElements = numElementsDist(gen);
+    (void)runArbitraryInputTest(utils, gen, numElements, segmentLengths);
+  }
 }
 
 } // namespace
