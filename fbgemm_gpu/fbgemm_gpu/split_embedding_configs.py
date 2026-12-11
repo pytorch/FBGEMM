@@ -297,39 +297,58 @@ class EmbOptimType(enum.Enum):
         )
 
         if self == EmbOptimType.EXACT_ROWWISE_ADAGRAD:
-            params = {"momentum1": row_count_cumsum}
+            params = {"momentum1": (row_count_cumsum, True)}
         elif self == EmbOptimType.ROWWISE_RMSPROP_AR:
             params = {
-                "momentum1": row_count_cumsum,
-                "prev_iter": row_count_cumsum,
+                "momentum1": (row_count_cumsum, True),
+                "prev_iter": (row_count_cumsum, True),
             }
         elif self == EmbOptimType.PARTIAL_ROWWISE_ADAM:
-            params = {"momentum1": table_size_cumsum, "momentum2": row_count_cumsum}
+            params = {
+                "momentum1": (table_size_cumsum, False),
+                "momentum2": (row_count_cumsum, True),
+            }
         elif self == EmbOptimType.ADAM:
             params = {
-                "momentum1": table_size_cumsum,
-                "momentum2": table_size_cumsum,
-                "row_counter": row_count_cumsum,
+                "momentum1": (table_size_cumsum, False),
+                "momentum2": (table_size_cumsum, False),
+                "row_counter": (row_count_cumsum, True),
             }
         else:
             params = {}
 
+        # Mirror the UVM TBE rule (construct_split_state): rowwise states stay
+        # on device, element-wise states live on UVM (host). Element-wise
+        # states scale with rows * dims and would otherwise exhaust HBM.
         return [
             (
                 # pyrefly: ignore [not-callable]
                 SplitState(
                     dev_size=(
-                        cumsum_table[-1] if not enable_optimizer_offloading else 0
+                        cumsum_table[-1]
+                        if (rowwise and not enable_optimizer_offloading)
+                        else 0
                     ),
                     host_size=0,
-                    uvm_size=0,
-                    placements=[EmbeddingLocation.DEVICE for _ in range(T_)],
+                    uvm_size=(
+                        cumsum_table[-1]
+                        if (not rowwise and not enable_optimizer_offloading)
+                        else 0
+                    ),
+                    placements=[
+                        (
+                            EmbeddingLocation.DEVICE
+                            if (rowwise or enable_optimizer_offloading)
+                            else EmbeddingLocation.MANAGED
+                        )
+                        for _ in range(T_)
+                    ],
                     offsets=cumsum_table[:-1],
                 ),
                 name,
                 self._extract_dtype(optimizer_state_dtypes, name),
             )
-            for (name, cumsum_table) in params.items()
+            for (name, (cumsum_table, rowwise)) in params.items()
         ]
 
 
