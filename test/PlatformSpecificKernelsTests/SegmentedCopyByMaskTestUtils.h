@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <source_location>
 #include <span>
 #include <utility>
@@ -22,6 +23,8 @@
 namespace fbgemm {
 
 struct SegmentedCopyByMaskTestUtils {
+  using Output = std::pair<std::vector<uint64_t>, std::vector<int64_t>>;
+
   struct Allocate {
     std::function<TestAllocator::Allocation<uint64_t>(size_t)> elements;
     std::function<TestAllocator::Allocation<int64_t>(size_t)> segmentLengths;
@@ -31,7 +34,7 @@ struct SegmentedCopyByMaskTestUtils {
   std::vector<const PlatformSpecificKernels*> kernels =
       supportedPlatformKernels();
 
-  std::pair<std::vector<uint64_t>, std::vector<int64_t>> test(
+  std::optional<Output> test(
       std::span<const uint64_t> elements,
       std::span<const bool> mask,
       std::span<const int64_t> segmentLengths,

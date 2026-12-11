@@ -181,6 +181,69 @@ class JaggedTensorOpsTest(unittest.TestCase):
                 True,
             )
 
+    def test_masked_select_jagged_1d_invalid_lengths(
+        self,
+    ) -> None:
+        values = torch.arange(6, dtype=torch.long, device="cpu")
+        mask = torch.ones(6, dtype=torch.bool, device="cpu")
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"lengths add up to 5, but there are 6 elements",
+        ):
+            torch.ops.fbgemm.masked_select_jagged_1d(
+                values,
+                torch.tensor([2, 3], device="cpu"),
+                mask,
+                True,
+            )
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"lengths\[1\] = 3 ends past the last of 6 elements",
+        ):
+            torch.ops.fbgemm.masked_select_jagged_1d(
+                values,
+                torch.tensor([4, 3], device="cpu"),
+                mask,
+                True,
+            )
+
+    def test_masked_select_jagged_1d_invalid_lengths_unchecked(
+        self,
+    ) -> None:
+        values = torch.arange(6, dtype=torch.long, device="cpu")
+
+        warn_always = torch.is_warn_always_enabled()
+        torch.set_warn_always(True)
+        try:
+            for lengths, mask_size, expected_values, expected_lengths in [
+                ([2, 3], 6, [0, 1, 2, 3, 4], [2, 3]),
+                ([4, 3, 1], 6, [0, 1, 2, 3, 4, 5], [4, 2, 0]),
+                ([2, -1, 4], 6, [0, 1, 2, 3, 4, 5], [2, 0, 4]),
+                ([6], 8, [0, 1, 2, 3, 4, 5], [6]),
+                ([2, 4], 3, [0, 1, 2], [2, 1]),
+                ([6], 0, [], [0]),
+            ]:
+                with self.assertWarnsRegex(
+                    UserWarning, r"masked_select_jagged_1d got invalid input"
+                ):
+                    masked_values, masked_lengths = (
+                        torch.ops.fbgemm.masked_select_jagged_1d(
+                            values,
+                            torch.tensor(lengths, device="cpu"),
+                            torch.ones(mask_size, dtype=torch.bool, device="cpu"),
+                        )
+                    )
+                torch.testing.assert_close(
+                    masked_values, torch.tensor(expected_values, dtype=torch.long)
+                )
+                torch.testing.assert_close(
+                    masked_lengths, torch.tensor(expected_lengths)
+                )
+        finally:
+            torch.set_warn_always(warn_always)
+
     @given(
         B=st.integers(1, 512),
         max_L=st.integers(1, 1000),

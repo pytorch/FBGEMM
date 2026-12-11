@@ -95,6 +95,18 @@ template <std::size_t N>
   requires(N == 1 || N == 2 || N == 4 || N == 8)
 using uint_n_t = decltype(detail::uintOfSize<N>());
 
+inline namespace FBGEMM_ABI_NAMESPACE {
+
+// 0 <= length <= maxLength
+template <std::integral Length>
+constexpr bool isValidLength(Length length, std::size_t maxLength) {
+  static_assert(sizeof(Length) <= sizeof(std::size_t));
+  static_assert(sizeof(std::ptrdiff_t) <= sizeof(std::size_t));
+  return static_cast<std::size_t>(length) <= maxLength;
+}
+
+} // namespace FBGEMM_ABI_NAMESPACE
+
 /**
  * @brief Typed enum to specify matrix operations.
  */
