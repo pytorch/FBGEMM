@@ -293,6 +293,24 @@ class MiscOpsTest(unittest.TestCase):
 
         torch.testing.assert_close(output_gpu.cpu(), output_cpu)
 
+    @unittest.skipIf(*gpu_unavailable)
+    def test_segment_sum_csr_integer(self) -> None:
+        device = torch.device(torch.accelerator.current_accelerator() or "cuda")
+        torch.manual_seed(0)
+        # Long segments, empty segments, and one shorter than a block.
+        segment_rows = [300_000, 0, 7, 1, 0, 123_457, 2_000]
+        batch_size = 3
+        csr_seg = torch.cumsum(torch.tensor([0] + segment_rows), 0).to(torch.int32)
+        num_values = int(csr_seg[-1]) * batch_size
+        for dtype in (torch.int32, torch.int64):
+            values = torch.randint(-1000, 1000, (num_values,), dtype=dtype)
+            expected = torch.ops.fbgemm.segment_sum_csr(batch_size, csr_seg, values)
+            actual = torch.ops.fbgemm.segment_sum_csr(
+                batch_size, csr_seg.to(device), values.to(device)
+            )
+            self.assertEqual(actual.dtype, dtype)
+            self.assertTrue(torch.equal(actual.cpu(), expected))
+
     @given(
         batch_size=st.just(2),
         m=st.just(3),
