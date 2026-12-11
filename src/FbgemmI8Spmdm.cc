@@ -85,12 +85,8 @@ void CompressedSparseColumn::SpMDM(
     // The cost of transpose is O(K*N) and we do O(NNZ*N) multiplications.
     // If NNZ/K is small, it's not worth doing transpose so we just use this
     // scalar loop.
-#ifdef _MSC_VER
     auto C_temp_owner = makeAlignedUniquePtr<int32_t>(64, block.row_size);
     int32_t* C_temp = C_temp_owner.get();
-#else
-    int32_t C_temp[block.row_size];
-#endif
     if (accumulation) {
       for (int j = 0; j < block.col_size; ++j) {
         int k = colptr_[block.col_start + j];
