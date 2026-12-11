@@ -3074,6 +3074,18 @@ class SplitTableBatchedEmbeddingBagsCodegen(nn.Module):
 
     @torch.jit.ignore
     def _report_io_size_count(self, event: str, data: Tensor) -> Tensor:
+        # Each forward returns its lookup output through here. Without grad, no
+        # backward runs _update_cache_counter_and_locations for this batch, so
+        # release the cache lines its prefetch locked here, after the lookup.
+        if (
+            event == "fwd_output"
+            and self.prefetch_pipeline
+            and not (torch.is_grad_enabled() and data.requires_grad)
+            and self.lxu_cache_locations.numel() > 0
+        ):
+            torch.ops.fbgemm.lxu_cache_locking_counter_decrement(
+                self.lxu_cache_locking_counter, self.lxu_cache_locations
+            )
         if self.stats_reporter is None:
             return data
         stats_reporter: TBEStatsReporter = self.stats_reporter
