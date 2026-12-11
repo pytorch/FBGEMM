@@ -289,8 +289,6 @@ class BuildConfigScheme:
             return ["3.14"]
         if self.variant == VARIANT_ROCM and self.jobtype != JOBTYPE_INSTALL:
             return ["3.14"]
-        if self.variant == VARIANT_CUDA and self.jobtype != JOBTYPE_INSTALL:
-            return ["3.11", "3.12", "3.13", "3.14"]
         return ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     def compilers(self) -> list[str]:
@@ -305,17 +303,17 @@ class BuildConfigScheme:
 
     def cuda_versions(self) -> list[str]:
         if GitRepo.ref() == REFS_MAIN and GitRepo.event_name() == EVENT_NAME_PUSH:
-            return ["12.8.1"]
+            return ["13.2.2"]
         if self.repo_owner != REPO_OWNER_PYTORCH:
-            return ["12.8.1"]
+            return ["13.2.2"]
         if self.target == TARGET_HSTU:
             # FBGEMM HSTU is expensive, so conserve CI resources
-            return ["12.8.1"]
+            return ["13.2.2"]
         elif self.target == TARGET_GENAI:
-            return ["12.6.3", "12.8.1", "13.0.2"]
+            return ["13.2.2", "13.4.3", "13.5.0"]
         else:
             # GenAI is unable to support 11.8.0 anymore as of https://github.com/pytorch/FBGEMM/pull/4138
-            return ["12.6.3", "12.8.1", "13.0.2"]
+            return ["13.2.2", "13.4.3", "13.5.0"]
 
     def rocm_versions(self) -> list[str]:
         versions = list(ROCM_CONTAINER_IMAGES)
@@ -393,14 +391,7 @@ class BuildConfigScheme:
             table |= {"rocm-version": self.rocm_versions()}
 
         # Generate the Cartesian product matrix from the table
-        return [
-            entry
-            for entry in self._dict_cartesian_product(table)
-            if not (
-                entry["python-version"] == "3.15"
-                and entry.get("cuda-version") == "12.8.1"
-            )
-        ]
+        return self._dict_cartesian_product(table)
 
 
 def main():
