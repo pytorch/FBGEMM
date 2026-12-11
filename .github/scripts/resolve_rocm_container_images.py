@@ -48,6 +48,10 @@ def main() -> None:
         if row["rocm-version"] == "latest":
             row["rocm-version"] = latest
 
+        # Keep an image already supplied by the test-infra matrix.
+        if row.get("container-image"):
+            continue
+
         row["container-image"] = ROCM_CONTAINER_IMAGES.get(
             row["rocm-version"], ROCM_BASE_IMAGE
         )

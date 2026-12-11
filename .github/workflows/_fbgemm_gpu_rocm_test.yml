@@ -88,10 +88,18 @@ jobs:
     steps:
     - name: Setup Build Container
       run: |
-        apt update -y
-        # g++ supplies the host libstdc++ headers. ROCm's clang looks for them
-        # on the system; the plain Ubuntu image does not install them.
-        apt install -y g++ git jq pciutils sudo wget
+        # Nightly rows use the manylinux image from the test-infra matrix
+        # (dnf/yum). Rows without an image stay on Ubuntu (apt).
+        if command -v apt-get >/dev/null 2>&1; then
+          apt update -y
+          # g++ supplies the host libstdc++ headers. ROCm's clang looks for
+          # them on the system; the plain Ubuntu image does not install them.
+          apt install -y g++ git jq pciutils sudo wget
+        elif command -v dnf >/dev/null 2>&1; then
+          dnf install -y gcc-c++ git jq pciutils sudo wget
+        elif command -v yum >/dev/null 2>&1; then
+          yum install -y gcc-c++ git jq pciutils sudo wget
+        fi
         git config --global --add safe.directory '*'
 
     - name: Merge Extra Environment Variables
@@ -134,9 +142,16 @@ jobs:
       # NOTE: Need to install build tools to set up libtbb
       run: . $PRELUDE; install_build_tools $BUILD_ENV
 
-    # Torch pulls the ROCm runtime for this channel. The devel install below
-    # pins rocm[devel] to that same patch.
+    # Torch install command comes from the test-infra matrix when this row
+    # was built from it. Otherwise keep the versioned pip helper.
+    - name: Install PyTorch from test-infra
+      if: ${{ matrix.installation }}
+      run: |
+        . $PRELUDE
+        conda run --no-capture-output -n "$BUILD_ENV" ${{ matrix.installation }}
+
     - name: Install PyTorch-ROCm (${{ inputs.pytorch-channel-version }})
+      if: ${{ !matrix.installation }}
       run: . $PRELUDE; install_pytorch_pip $BUILD_ENV ${{ inputs.pytorch-channel-version }} rocm/${{ matrix.rocm-version }}
 
     - name: Install ROCm (${{ matrix.rocm-version }})

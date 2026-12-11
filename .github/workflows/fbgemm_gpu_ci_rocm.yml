@@ -79,11 +79,9 @@ jobs:
         fi
         echo "run-sll-tests=${run_sll_tests}" >> "$GITHUB_OUTPUT"
 
-  # Same call as pytorch/ao: nightly ROCm wheels, one oldest Python, every
-  # ROCm version in the test-infra list. FBGEMM still builds its own matrix
-  # (default and genai targets) from those versions. The container stays
-  # ubuntu:22.04 because this CI installs ROCm with pip rather than using
-  # matrix.container_image.
+  # Nightly ROCm wheels from pytorch/test-infra. Docker image, GPU arch,
+  # Python, and the torch install command are copied off that matrix. The
+  # ROCm GPU runner stays hardcoded in generate_ci_matrix.py.
   generate-rocm-binary-matrix:
     if: ${{ github.repository_owner == 'pytorch' }}
     uses: pytorch/test-infra/.github/workflows/generate_binary_build_matrix.yml@main
@@ -100,30 +98,9 @@ jobs:
       # Single oldest Python from test-infra's channel list (auto-bumps).
       build-python-only: "enable"
 
-  filter-rocm-versions:
-    if: ${{ github.repository_owner == 'pytorch' }}
-    needs: generate-rocm-binary-matrix
-    runs-on: ubuntu-latest
-    outputs:
-      rocm-versions: ${{ steps.filter.outputs.rocm-versions }}
-      python-versions: ${{ steps.filter.outputs.python-versions }}
-    steps:
-      - id: filter
-        run: |
-          set -euo pipefail
-          # Unique ROCm versions; Python already limited by build-python-only.
-          rocm_versions=$(echo '${{ needs.generate-rocm-binary-matrix.outputs.matrix }}' \
-            | jq -r '[.include[].gpu_arch_version] | unique | sort_by(split(".") | map(tonumber)) | join(",")')
-          python_versions=$(echo '${{ needs.generate-rocm-binary-matrix.outputs.matrix }}' \
-            | jq -r '[.include[].python_version] | unique | join(",")')
-          echo "rocm-versions=${rocm_versions}" >> "$GITHUB_OUTPUT"
-          echo "python-versions=${python_versions}" >> "$GITHUB_OUTPUT"
-          echo "ROCm versions: ${rocm_versions}"
-          echo "Python versions: ${python_versions}"
-
   generate-build-matrix:
     if: ${{ github.repository_owner == 'pytorch' }}
-    needs: filter-rocm-versions
+    needs: generate-rocm-binary-matrix
     uses: ./.github/workflows/_fbgemm_gpu_generate_ci_matrix.yml
     with:
       repo-owner: ${{ github.repository_owner }}
@@ -131,8 +108,7 @@ jobs:
       targets: default,genai
       variant: rocm
       jobtype: build
-      rocm-versions: ${{ needs.filter-rocm-versions.outputs.rocm-versions }}
-      python-versions: ${{ needs.filter-rocm-versions.outputs.python-versions }}
+      rocm-binary-matrix: ${{ needs.generate-rocm-binary-matrix.outputs.matrix }}
 
   build:
     needs: generate-build-matrix
@@ -143,7 +119,7 @@ jobs:
       pytorch-channel-version: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.pytorch-channel-version) || 'nightly' }}
 
   generate-test-matrix:
-    needs: [build, filter-rocm-versions]
+    needs: [build, generate-rocm-binary-matrix]
     uses: ./.github/workflows/_fbgemm_gpu_generate_ci_matrix.yml
     with:
       repo-owner: ${{ github.repository_owner }}
@@ -151,8 +127,7 @@ jobs:
       targets: default,genai
       variant: rocm
       jobtype: test
-      rocm-versions: ${{ needs.filter-rocm-versions.outputs.rocm-versions }}
-      python-versions: ${{ needs.filter-rocm-versions.outputs.python-versions }}
+      rocm-binary-matrix: ${{ needs.generate-rocm-binary-matrix.outputs.matrix }}
 
   test:
     needs: [detect-sll-changes, generate-test-matrix]

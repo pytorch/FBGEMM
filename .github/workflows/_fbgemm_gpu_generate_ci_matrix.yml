@@ -45,6 +45,11 @@ on:
         type: string
         required: false
         default: ""
+      rocm-binary-matrix:
+        description: Optional generate_binary_build_matrix JSON. Supplies the docker image, GPU arch, Python, and torch install command.
+        type: string
+        required: false
+        default: ""
     outputs:
       matrix:
         value: ${{ jobs.generate_ci_matrix.outputs.matrix }}
@@ -61,6 +66,7 @@ jobs:
       GEN_REPO_OWNER: ${{ inputs.repo-owner }}
       GEN_ROCM_VERSIONS: ${{ inputs.rocm-versions }}
       GEN_PYTHON_VERSIONS: ${{ inputs.python-versions }}
+      ROCM_BINARY_MATRIX: ${{ inputs.rocm-binary-matrix }}
     steps:
       - name: Checkout the Repository
         uses: actions/checkout@v6
