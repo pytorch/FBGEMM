@@ -64,6 +64,8 @@ template <int SPATIAL_DIM>
   }
 }
 
+#if defined(__x86_64__) || defined(__i386__) || \
+    (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
 template <int SPATIAL_DIM = 2>
 static kernel_sig_t getKernelSig(
     const conv_param_t<SPATIAL_DIM>& conv_param,
@@ -177,6 +179,7 @@ static jit_conv_kernel_fp getOrCreateConvKernel(
   }
   return nullptr;
 }
+#endif
 
 template <int SPATIAL_DIM, inst_set_t INST_SET>
 jit_conv_kernel_fp GenConvKernel<SPATIAL_DIM, INST_SET>::getOrCreate() {

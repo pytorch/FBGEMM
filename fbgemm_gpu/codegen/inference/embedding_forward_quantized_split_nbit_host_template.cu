@@ -23,10 +23,11 @@ using Tensor = at::Tensor;
 
 namespace nbit {
 
-{% if is_rocm and nobag and not weighted %}
-__launch_bounds__(4 * 64)
+{% if nobag and not weighted %}
+{% for long_l_type, long_l_dim in [("INT4", 64), ("INT8", 128)] %}
+__launch_bounds__(4 * {{ 64 if is_rocm else 32 }})
 __global__ void
-INT4_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d64_gfx942(
+{{ long_l_type }}_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d{{ long_l_dim }}{{ "_gfx942" if is_rocm and long_l_type == "INT4" else "" }}(
     const pta::PackedTensorAccessor64<uint8_t, 1, at::RestrictPtrTraits>
         dev_weights,
     const pta::PackedTensorAccessor32<int64_t, 1, at::RestrictPtrTraits>
@@ -41,22 +42,7 @@ INT4_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d64_gfx942(
         offsets,
     pta::PackedTensorAccessor32<at::Half, 2, at::RestrictPtrTraits> output);
 
-__launch_bounds__(4 * 64)
-__global__ void
-INT8_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d128(
-    const pta::PackedTensorAccessor64<uint8_t, 1, at::RestrictPtrTraits>
-        dev_weights,
-    const pta::PackedTensorAccessor32<int64_t, 1, at::RestrictPtrTraits>
-        weights_offsets,
-    const pta::PackedTensorAccessor32<uint8_t, 1, at::RestrictPtrTraits>
-        weights_tys,
-    const int32_t B,
-    const int32_t total_L,
-    const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits>
-        indices,
-    const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits>
-        offsets,
-    pta::PackedTensorAccessor32<at::Half, 2, at::RestrictPtrTraits> output);
+{% endfor %}
 {% endif %}
 
 /*
@@ -148,6 +134,51 @@ __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_no
         PTA_B(lxu_cache_weights, uint8_t, 2, 64), \
         PTA_B(lxu_cache_locations, int32_t, 1, 32) \
       );
+{%- endmacro %}
+
+{%- macro launch_cuda_long_l(weight_type, dimension, lanes_per_row, blocks_per_sm) %}
+        if constexpr (
+            std::is_same_v<index_t, int32_t> &&
+            std::is_same_v<output_t, at::Half>) {
+          constexpr int32_t kLongLMinRowsPerBag = 8;
+          constexpr int32_t kLongLMaxBags = 4096;
+          constexpr int32_t kLongLTargetBlocksPerSm = {{ blocks_per_sm }};
+          constexpr int32_t kLongLRowsPerBlock =
+              kWarpsPerBlock * 32 / {{ lanes_per_row }};
+          const int64_t num_bags = static_cast<int64_t>(T) * B;
+          if (device_only && D == {{ dimension }} && row_alignment == 16 &&
+              num_bags > 0 && num_bags <= kLongLMaxBags &&
+              total_L >= num_bags * kLongLMinRowsPerBag &&
+              fbgemm_gpu::config::is_feature_enabled(
+                  fbgemm_gpu::config::FeatureGateName::
+                      TBE_CUDA_INFERENCE_NOBAG_LONG_L)) {
+            const auto* device_properties =
+                at::cuda::getCurrentDeviceProperties();
+            const int64_t requested_blocks_per_table =
+                nbit::div_round_up(
+                    total_L, static_cast<int64_t>(T) * kLongLRowsPerBlock);
+            const int64_t target_blocks_per_table =
+                nbit::div_round_up(
+                    static_cast<int64_t>(device_properties->multiProcessorCount) *
+                        kLongLTargetBlocksPerSm,
+                    T);
+            FBGEMM_LAUNCH_KERNEL(
+                (nbit::{{ weight_type }}_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d{{ dimension }}),
+                dim3(std::min(requested_blocks_per_table, target_blocks_per_table), T),
+                dim3(32, kWarpsPerBlock),
+                0,
+                at::cuda::getCurrentCUDAStream(),
+                PTA_B(dev_weights, uint8_t, 1, 64),
+                PTA_B(weights_offsets, int64_t, 1, 32),
+                PTA_B(weights_tys, uint8_t, 1, 32),
+                B,
+                total_L,
+                PTA_B(indices, int32_t, 1, 32),
+                PTA_B(offsets, int32_t, 1, 32),
+                PTA_B(output, at::Half, 2, 32));
+            return;
+          }
+        }
 {%- endmacro %}
 
 {%- macro construct_and_return_output_tensor() %}
@@ -420,6 +451,9 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
           }
         }
         {%- endif %}
+        {%- if nobag and not weighted and not is_rocm %}
+        {{- launch_cuda_long_l("INT4", 64, 8, 32) }}
+        {%- endif %}
         if(use_rocm_packed_bag_mode) {
           if (max_int4_128b_rows > 0) {
             Y(2, 4, 0, 2);
@@ -524,6 +558,9 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
             return;
           }
         }
+        {%- endif %}
+        {%- if nobag and not weighted and not is_rocm %}
+        {{- launch_cuda_long_l("INT8", 128, 32, 64) }}
         {%- endif %}
         if(use_rocm_packed_bag_mode) {
           if (max_int8_128b_rows > 0) {

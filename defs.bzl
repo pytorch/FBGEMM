@@ -20,6 +20,8 @@ def default_compiler_flags():
             "-Wignored-qualifiers",
             "-Wdeprecated-copy-with-dtor",
             "-Wduplicate-enum",
+            "-Werror=conditional-uninitialized",
+            "-Werror=constant-conversion",
             "-Wunused-lambda-capture",
             "-Wunreachable-code-break",
             "-Wunreachable-code-loop-increment",
@@ -46,6 +48,8 @@ def oss_ci_compiler_flags():
     # The CMake warning policy is in cmake/modules/CppLibrary.cmake.
     # Use mode/dev-nosan for cmake and mode/opt-clang for bazel; the build-mode
     # static/shared constraint controls the FBGEMM_STATIC definition.
+    # Set fbgemm.oss_ci_arm_sve=true with a compiler that has the SVE bridge;
+    # disable header units when overriding the C++ dialect and target ISA.
     # Exercise OSS cache and autovec paths consistently in libraries and tests.
     return select({
         "DEFAULT": [],
@@ -164,6 +168,16 @@ def oss_ci_compiler_flags():
                 "DEFAULT": [],
                 # Match the portable ARM build; GCC 11 lacks the SVE bridge.
                 "ovr_config//cpu:arm64": ["-march=armv8-a", "-mtune=generic"],
+            }),
+        })
+        + select({
+            "DEFAULT": [],
+            "fbsource//xplat/deeplearning/fbgemm/constraints:oss_ci_arm_sve": select({
+                "DEFAULT": [],
+                "ovr_config//cpu:arm64": [
+                    "-march=armv8.5-a+sve2",
+                    "-msve-vector-bits=128",
+                ],
             }),
         })
         + select({
