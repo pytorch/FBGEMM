@@ -355,12 +355,18 @@ class BuildConfigScheme:
             return ["12.6.3", "12.8.1", "13.0.2"]
 
     def rocm_versions(self) -> list[str]:
+        # Versions from pytorch/test-infra are the nightly list. Keep every
+        # one, for build and test, the same way pytorch/ao does. Do not slice
+        # to the latest.
         if self.rocm_versions_override:
-            versions = list(self.rocm_versions_override)
-        else:
-            versions = list(ROCM_CONTAINER_IMAGES)
-        # Keep numeric ascending order so "latest" slicing stays meaningful.
-        versions = sorted(versions, key=lambda v: tuple(map(int, v.split("."))))
+            return sorted(
+                self.rocm_versions_override,
+                key=lambda v: tuple(map(int, v.split("."))),
+            )
+        versions = sorted(
+            ROCM_CONTAINER_IMAGES,
+            key=lambda v: tuple(map(int, v.split("."))),
+        )
         if GitRepo.ref() == REFS_MAIN and GitRepo.event_name() == EVENT_NAME_PUSH:
             return versions[-1:]
         if self.jobtype != JOBTYPE_BUILD:
