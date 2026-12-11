@@ -71,7 +71,8 @@ namespace fbgemm_gpu::config {
   X(TBE_NOBAG_ROW_PARALLELISM)              \
   X(BOUNDS_CHECK_THREAD_PER_BAG)            \
   X(TBE_ROCM_INFERENCE_NOBAG_LONG_L)        \
-  X(TBE_ROCM_INFERENCE_NOBAG_LONG_L_INT8)
+  X(TBE_ROCM_INFERENCE_NOBAG_LONG_L_INT8)   \
+  X(TBE_CUDA_INFERENCE_NOBAG_LONG_L)
 // X(EXAMPLE_FEATURE_FLAG)
 
 /// @ingroup fbgemm-gpu-config

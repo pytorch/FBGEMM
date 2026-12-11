@@ -1914,8 +1914,8 @@ class NBitFowardTest(NBitFowardTestCommon):
 # check: any other configuration runs the generic kernels, so none is rejected.
 LONG_L_MAX_BAGS = 4096
 LONG_L_MIN_ROWS_PER_BAG = 8
-# The specialization also needs the TBE_ROCM_INFERENCE_NOBAG_LONG_L gate.
-LONG_L_KERNEL_NAME = "long_L_d64_gfx942"
+# Long-L dispatch also requires its backend-specific feature gate.
+LONG_L_KERNEL_NAME = "long_L_d64"
 # The INT8 counterpart takes the same configuration with INT8 tables and
 # D == 128, on gfx942 or gfx950, behind TBE_ROCM_INFERENCE_NOBAG_LONG_L_INT8.
 LONG_L_INT8_KERNEL_NAME = "long_L_d128"
@@ -1966,15 +1966,8 @@ def long_l_mixed_weights_tys(
 
 
 class NBitLongLNobagTest(unittest.TestCase):
-    # Runs on every GPU and checks every output row against the reference. On
-    # gfx942 the supported configuration takes the long-L D64 specialization
-    # only while the TBE_ROCM_INFERENCE_NOBAG_LONG_L gate is on (in fbcode the
-    # JustKnob, in OSS the FBGEMM_ env var, off when unset); otherwise, and on
-    # every other GPU, the generic kernels run. Here the gate is whatever the
-    # environment says. nbit_forward_long_l_gate_test.py turns it on in its own
-    # process (the gate is read once per process) and sets
-    # assert_long_l_dispatch, so on gfx942 each case also asserts which path
-    # ran.
+    # Feature gates are cached: CUDA uses the target environment, while AMD
+    # gate-on subclasses run in separate processes. Both check dispatch.
     assert_long_l_dispatch: bool = False
     # Set by nbit_forward_long_l_int8_gate_test.py, which turns on
     # TBE_ROCM_INFERENCE_NOBAG_LONG_L_INT8: on gfx942 and gfx950 each case then
@@ -2108,8 +2101,14 @@ class NBitLongLNobagTest(unittest.TestCase):
             device=device, dtype=indices_dtype
         )
         lookup_offsets = offsets.to(device=device, dtype=indices_dtype)
-        check_int4 = self.assert_long_l_dispatch and is_gfx942(device)
-        check_int8 = self.assert_long_l_int8_dispatch and is_long_l_int8_arch(device)
+        check_cuda = (
+            not TEST_WITH_ROCM
+            and os.environ.get("FBGEMM_TBE_CUDA_INFERENCE_NOBAG_LONG_L") == "1"
+        )
+        check_int4 = check_cuda or (self.assert_long_l_dispatch and is_gfx942(device))
+        check_int8 = check_cuda or (
+            self.assert_long_l_int8_dispatch and is_long_l_int8_arch(device)
+        )
         if check_int4 or check_int8:
             # With a gate on, ``expect_long_l`` (INT4) or ``expect_long_l_int8``
             # says whether this case is inside that specialization's guard.
