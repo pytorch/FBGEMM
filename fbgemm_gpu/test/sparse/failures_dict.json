@@ -68,12 +68,6 @@
         "status": "skip"
       }
     },
-    "fbgemm::permute_2D_sparse_preallocated_out": {
-      "PermuteIndicesTest.test_aot_dispatch_dynamic__test_permute_indices_with_preallocated_output": {
-        "comment": "Functionalization (AOTAutograd / torch.compile) does not support custom ops whose outputs carry alias annotations; here the returned tensors alias the pre-allocated input buffers (Tensor(a!)/(b!)/(c!)). This op targets the eager input-distribution path, not torch.compile, consistent with other fbgemm ops that xfail test_aot_dispatch_dynamic.",
-        "status": "xfail"
-      }
-    },
     "fbgemm::permute_sequence_embeddings": {},
     "fbgemm::populate_bucketized_permute": {},
     "fbgemm::reorder_batched_ad_indices": {},
