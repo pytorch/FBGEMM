@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 #include "fbgemm/Utils.h"
@@ -31,6 +32,22 @@ TEST(UtilsTest, UintN) {
   static_assert(std::is_same_v<uint_n_t<8>, std::uint64_t>);
   static_assert(!HasUintN<3>);
   static_assert(!HasUintN<16>);
+}
+
+TEST(UtilsTest, IsValidLength) {
+  constexpr auto kMaxLength =
+      static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max());
+  static_assert(isValidLength(0, 0));
+  static_assert(isValidLength(3, 3));
+  static_assert(!isValidLength(4, 3));
+  static_assert(!isValidLength(-1, 3));
+  static_assert(isValidLength(std::numeric_limits<int64_t>::max(), kMaxLength));
+  static_assert(
+      !isValidLength(std::numeric_limits<int64_t>::min(), kMaxLength));
+  static_assert(
+      !isValidLength(std::numeric_limits<int32_t>::min(), kMaxLength));
+  static_assert(isValidLength(uint32_t{3}, 3));
+  static_assert(!isValidLength(uint32_t{4}, 3));
 }
 
 } // namespace

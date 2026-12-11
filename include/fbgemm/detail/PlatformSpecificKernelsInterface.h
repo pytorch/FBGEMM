@@ -20,8 +20,9 @@
 namespace fbgemm {
 
 struct SegmentedCopyByMaskOutputSizes {
-  size_t elements;
-  size_t segmentLengths;
+  size_t elements = 0;
+  size_t segmentLengths = 0;
+  bool invalidInput = false;
 };
 
 struct PlatformSpecificKernels {

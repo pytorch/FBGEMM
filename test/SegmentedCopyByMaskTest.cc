@@ -10,8 +10,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <string>
+#include <string_view>
 #include <vector>
 
+#include "fbgemm/Assert.h"
 #include "fbgemm/FbgemmSegmentedCopyByMask.h"
 
 namespace fbgemm {
@@ -88,6 +92,98 @@ void testCases() {
         std::vector<Index>(
             c.expectedSegmentLengths.begin(), c.expectedSegmentLengths.end()));
   }
+}
+
+template <typename T, typename Index>
+void testInvalidInputMessages() {
+  constexpr Index kMax = std::numeric_limits<Index>::max();
+  const struct TestCase {
+    std::vector<Index> segmentLengths;
+    size_t numElements;
+    std::string expectedMessage;
+  } testCases[] = {
+      {
+          .segmentLengths = {1, -2},
+          .numElements = 3,
+          .expectedMessage = "lengths[1] is negative: -2",
+      },
+      {
+          .segmentLengths = {2, 2},
+          .numElements = 3,
+          .expectedMessage = "lengths[1] = 2 ends past the last of 3 elements",
+      },
+      {
+          .segmentLengths = {kMax, kMax, 5},
+          .numElements = 3,
+          .expectedMessage =
+              str("lengths[0] = ", kMax, " ends past the last of 3 elements"),
+      },
+      {
+          .segmentLengths = {1},
+          .numElements = 0,
+          .expectedMessage = "lengths[0] = 1 ends past the last of 0 elements",
+      },
+      {
+          .segmentLengths = {1, 1},
+          .numElements = 3,
+          .expectedMessage = "lengths add up to 2, but there are 3 elements",
+      },
+      {
+          .segmentLengths = {},
+          .numElements = 3,
+          .expectedMessage = "lengths add up to 0, but there are 3 elements",
+      },
+  };
+
+  for (const TestCase& testCase : testCases) {
+    const std::vector<T> elements(testCase.numElements);
+    const std::vector<uint8_t> mask(testCase.numElements, 1);
+    std::vector<T> outElements;
+    std::vector<Index> outSegmentLengths;
+    try {
+      segmentedCopyByMask<T, Index>(
+          elements,
+          {reinterpret_cast<const bool*>(mask.data()), mask.size()},
+          testCase.segmentLengths,
+          [&](size_t n) {
+            outElements.resize(n);
+            return outElements.data();
+          },
+          [&](size_t n) {
+            outSegmentLengths.resize(n);
+            return outSegmentLengths.data();
+          });
+      FAIL() << "no error, expected: " << testCase.expectedMessage;
+    } catch (const Error& e) {
+      EXPECT_TRUE(
+          std::string_view(e.what()).ends_with(testCase.expectedMessage))
+          << e.what();
+    }
+  }
+}
+
+TEST(SegmentedCopyByMaskTest, InvalidInputMessages) {
+  testInvalidInputMessages<int16_t, int32_t>();
+  testInvalidInputMessages<int16_t, int64_t>();
+  testInvalidInputMessages<float, int32_t>();
+  testInvalidInputMessages<float, int64_t>();
+  testInvalidInputMessages<int64_t, int32_t>();
+  testInvalidInputMessages<int64_t, int64_t>();
+}
+
+TEST(SegmentedCopyByMaskTest, InvalidSizes) {
+  const std::vector<int64_t> elements(3);
+  const std::vector<uint8_t> mask(3, 1);
+  const std::vector<int64_t> segmentLengths = {3};
+  const auto call = [&](size_t numElements, size_t maskSize) {
+    segmentedCopyByMask<int64_t, int64_t>(
+        {elements.data(), numElements},
+        {reinterpret_cast<const bool*>(mask.data()), maskSize},
+        segmentLengths,
+        [](size_t) -> int64_t* { return nullptr; },
+        [](size_t) -> int64_t* { return nullptr; });
+  };
+  EXPECT_THROW(call(3, 2), Error);
 }
 
 TEST(SegmentedCopyByMaskTest, Int16) {
