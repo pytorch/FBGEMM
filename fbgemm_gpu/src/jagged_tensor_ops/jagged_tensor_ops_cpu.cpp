@@ -16,13 +16,16 @@
 #include <cstddef>
 #include <functional>
 #include <span>
+#include <string>
 #include "ATen/Parallel.h"
 
 #include "common.h"
+#include "fbgemm/Assert.h"
 #include "fbgemm/FbgemmSegmentedCopyByMask.h"
 #include "fbgemm_gpu/sparse_ops.h"
 #include "fbgemm_gpu/utils/binary_search_range.h"
 #include "fbgemm_gpu/utils/dispatch_macros.h"
+#include "fbgemm_gpu/utils/masked_select_jagged_1d_ignoring_contract_violations.h"
 #include "fbgemm_gpu/utils/ops_utils.h"
 #include "fbgemm_gpu/utils/tensor_accessor_builder.h"
 #include "fbgemm_gpu/utils/tensor_utils.h"
@@ -1009,6 +1012,31 @@ at::Tensor jagged_to_padded_dense_forward_cpu(
       values, offsets, max_lengths, padding_value);
 }
 
+namespace {
+
+template <
+    typename T,
+    typename Index,
+    typename AllocateValues,
+    typename AllocateLengths>
+void masked_select_jagged_1d_invalid_input(
+    const std::string& reason,
+    std::span<const T> values,
+    std::span<const bool> mask,
+    std::span<const Index> lengths,
+    const AllocateValues& allocate_values,
+    const AllocateLengths& allocate_lengths) {
+  TORCH_WARN_ONCE(
+      "fbgemm::masked_select_jagged_1d got invalid input: ",
+      reason,
+      ". Rows are cut at the end of the shorter of values and mask, and "
+      "negative lengths count as 0. Pass check_length=True to raise instead.");
+  utils::masked_select_jagged_1d_ignoring_contract_violations(
+      values, mask, lengths, allocate_values, allocate_lengths);
+}
+
+} // namespace
+
 std::tuple<Tensor, Tensor> masked_select_jagged_1d(
     const Tensor& values,
     const Tensor& lengths,
@@ -1042,39 +1070,64 @@ std::tuple<Tensor, Tensor> masked_select_jagged_1d(
       lengths.scalar_type(), "mask_select_jagged_1d_kernel1", [&] {
         FBGEMM_DISPATCH_ALL_TYPES(
             values.scalar_type(), "mask_select_jagged_1d_kernel2", [&] {
-              // values.numel() and mask.numel() have to match: check_length
-              // above checks it and should be enabled in the future. When this
-              // was introduced we didn't want to add extra input validation,
-              // so we take the min.
-              const auto size =
-                  static_cast<size_t>(std::min(values.numel(), mask.numel()));
               const auto num_segments = static_cast<size_t>(B);
 
               const std::span elements(
-                  values_contiguous->const_data_ptr<scalar_t>(), size);
+                  values_contiguous->const_data_ptr<scalar_t>(),
+                  static_cast<size_t>(values.numel()));
               const std::span mask_span(
-                  mask_contiguous->const_data_ptr<bool>(), size);
+                  mask_contiguous->const_data_ptr<bool>(),
+                  static_cast<size_t>(mask.numel()));
               const std::span segment_lengths(
                   lengths_contiguous->const_data_ptr<index_t>(), num_segments);
-              const auto output_sizes = fbgemm::segmentedCopyByMask(
-                  elements,
-                  mask_span,
-                  segment_lengths,
-                  [&](size_t out_size) {
-                    masked_values = at::empty(
-                        {static_cast<int64_t>(out_size)}, values.options());
-                    return masked_values.mutable_data_ptr<scalar_t>();
-                  },
-                  [&](size_t out_size) {
-                    masked_lengths = at::empty(
-                        {static_cast<int64_t>(out_size)}, lengths.options());
-                    return masked_lengths.mutable_data_ptr<index_t>();
-                  });
+              const auto allocate_values = [&](size_t out_size) {
+                masked_values = at::empty(
+                    {static_cast<int64_t>(out_size)}, values.options());
+                return masked_values.mutable_data_ptr<scalar_t>();
+              };
+              const auto allocate_lengths = [&](size_t out_size) {
+                masked_lengths = at::empty(
+                    {static_cast<int64_t>(out_size)}, lengths.options());
+                return masked_lengths.mutable_data_ptr<index_t>();
+              };
+              if (elements.size() != mask_span.size()) {
+                masked_select_jagged_1d_invalid_input(
+                    c10::str(
+                        "values have ",
+                        values.numel(),
+                        " elements, but mask has ",
+                        mask.numel()),
+                    elements,
+                    mask_span,
+                    segment_lengths,
+                    allocate_values,
+                    allocate_lengths);
+                return;
+              }
+              try {
+                const auto output_sizes = fbgemm::segmentedCopyByMask(
+                    elements,
+                    mask_span,
+                    segment_lengths,
+                    allocate_values,
+                    allocate_lengths);
 
-              masked_values.unsafeGetTensorImpl()->set_sizes_contiguous(
-                  {static_cast<int64_t>(output_sizes.elements)});
-              masked_lengths.unsafeGetTensorImpl()->set_sizes_contiguous(
-                  {static_cast<int64_t>(output_sizes.segmentLengths)});
+                masked_values.unsafeGetTensorImpl()->set_sizes_contiguous(
+                    {static_cast<int64_t>(output_sizes.elements)});
+                masked_lengths.unsafeGetTensorImpl()->set_sizes_contiguous(
+                    {static_cast<int64_t>(output_sizes.segmentLengths)});
+              } catch (const fbgemm::Error& e) {
+                if (check_length.value_or(false)) {
+                  throw;
+                }
+                masked_select_jagged_1d_invalid_input(
+                    e.what(),
+                    elements,
+                    mask_span,
+                    segment_lengths,
+                    allocate_values,
+                    allocate_lengths);
+              }
             });
       });
 
