@@ -97,9 +97,15 @@ SM90_OR_LATER = evaluate_cuda_platform_version(9)
 
 SUPPORTS_NVFP4 = evaluate_platform_supports_nvfp4()
 
-# torch.ops.fbgemm.scaled_fp4_quant is only built for the SM100 family (10.x).
-SUPPORTS_CUDA_NVFP4_QUANT = (
-    SUPPORTS_NVFP4 and torch.cuda.get_device_capability()[0] == 10
+# torch.ops.fbgemm.scaled_fp4_quant is only built for the SM100 (10.x) and
+# SM120 (12.x) families.
+SUPPORTS_CUDA_NVFP4_QUANT = SUPPORTS_NVFP4 and (
+    torch.cuda.get_device_capability()[0] in (10, 12)
+)
+
+# The CUTLASS f4f4bf16 GEMM needs tcgen05, which only the SM100 family has.
+SUPPORTS_CUDA_NVFP4_QUANT_GEMM = (
+    SUPPORTS_CUDA_NVFP4_QUANT and torch.cuda.get_device_capability()[0] == 10
 )
 
 SUPPORTS_MXFP4 = evaluate_platform_supports_mxfp4()
@@ -3430,11 +3436,12 @@ class FastGemvTests(unittest.TestCase):
 class ScaledFP4QuantTests(unittest.TestCase):
     def test_unsupported_gpu(self) -> None:
         major, minor = torch.cuda.get_device_capability()
-        if major == 10:
-            self.skipTest("SM100-family GPUs support scaled_fp4_quant")
+        if major in (10, 12):
+            self.skipTest("SM100- and SM120-family GPUs support scaled_fp4_quant")
         device = torch.accelerator.current_accelerator()
         expected_error = (
-            f"scaled_fp4_quant requires an SM100-family GPU.*got sm_{major}{minor}"
+            "scaled_fp4_quant requires an SM100- or SM120-family GPU.*"
+            f"got sm_{major}{minor}"
         )
         if torch.version.cuda is not None and tuple(
             int(part) for part in torch.version.cuda.split(".")[:2]
@@ -3535,8 +3542,8 @@ class NVFP4Tests(unittest.TestCase):
         self._test_gemm(M, N, K, torch.bfloat16, use_cuda_quantizer=False)
 
     @unittest.skipIf(
-        not SUPPORTS_CUDA_NVFP4_QUANT,
-        "scaled_fp4_quant is only supported on SM100-family GPUs",
+        not SUPPORTS_CUDA_NVFP4_QUANT_GEMM,
+        "scaled_fp4_quant with f4f4bf16 is only supported on SM100-family GPUs",
     )
     @settings(deadline=None)
     @given(
@@ -3579,7 +3586,34 @@ class NVFP4Tests(unittest.TestCase):
 
     @unittest.skipIf(
         not SUPPORTS_CUDA_NVFP4_QUANT,
-        "scaled_fp4_quant is only supported on SM100-family GPUs",
+        "scaled_fp4_quant is only supported on SM100- and SM120-family GPUs",
+    )
+    def test_scaled_fp4_quant_matches_triton(self) -> None:
+        torch.manual_seed(0)
+        for dtype in (torch.float16, torch.bfloat16):
+            for M, K in ((128, 64), (256, 256), (512, 1024)):
+                with self.subTest(dtype=dtype, M=M, K=K):
+                    x = torch.randn((M, K), dtype=dtype, device=self.device)
+                    _, x_global_scales, _ = get_nvfp4_global_scales_naive([x], [x])
+                    expected_q, expected_scales = quantize_nvfp4_naive(
+                        [x], x_global_scales
+                    )
+                    xq, scales = quantize_nvfp4_cuda(x, x_global_scales[0])
+                    # The CUDA kernel uses rcp.approx where the Triton kernel
+                    # divides, so a scale or a value can round to the
+                    # neighbouring code: require near-exact agreement.
+                    got = scales.view(torch.uint8).flatten().int()
+                    ref = expected_scales[0].view(torch.uint8).flatten().int()
+                    self.assertLessEqual((got - ref).abs().max().item(), 1)
+                    self.assertLess((got != ref).float().mean().item(), 1e-3)
+                    agreement = (
+                        (xq == expected_q[0].view(torch.uint8)).float().mean().item()
+                    )
+                    self.assertGreaterEqual(agreement, 0.99)
+
+    @unittest.skipIf(
+        not SUPPORTS_CUDA_NVFP4_QUANT,
+        "scaled_fp4_quant is only supported on SM100- and SM120-family GPUs",
     )
     def test_scaled_fp4_quant_current_stream(self) -> None:
         for dtype in (torch.float16, torch.bfloat16):

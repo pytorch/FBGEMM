@@ -2099,16 +2099,21 @@ std::vector<at::Tensor> quantize_fp8_per_col(
 }
 
 #if defined(CUDA_VERSION) && (CUDA_VERSION >= 12080)
-// cvt.rn.satfinite.e2m1x2.f32 is available on sm_100a and sm_103a, and on the
-// SM100 family targets (sm_100f, sm_103f). Family targets such as the 10.0f
-// used by the CUDA 13 builds define __CUDA_ARCH_FAMILY_SPECIFIC__ but not
-// __CUDA_ARCH_FEAT_SM100_ALL, so checking only the latter compiles the NVFP4
-// quantize kernel to an empty body there.
-#if defined(__CUDA_ARCH__) &&                   \
-    (defined(__CUDA_ARCH_FEAT_SM100_ALL) ||     \
-     (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && \
-      __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000 &&  \
-      __CUDA_ARCH_FAMILY_SPECIFIC__ < 1100))
+// cvt.rn.satfinite.e2m1x2.f32 is available on sm_100a, sm_103a, sm_120a and
+// sm_121a, and on the SM100 and SM120 family targets (sm_100f, sm_120f).
+// Family targets such as the 10.0f used by the CUDA 13 builds define
+// __CUDA_ARCH_FAMILY_SPECIFIC__ but not the __CUDA_ARCH_FEAT_SM1xx_ALL
+// macros, so checking only the latter compiles the NVFP4 quantize kernel to
+// an empty body there.
+#if defined(__CUDA_ARCH__) &&                    \
+    (defined(__CUDA_ARCH_FEAT_SM100_ALL) ||      \
+     defined(__CUDA_ARCH_FEAT_SM120_ALL) ||      \
+     defined(__CUDA_ARCH_FEAT_SM121_ALL) ||      \
+     (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) &&  \
+      ((__CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000 && \
+        __CUDA_ARCH_FAMILY_SPECIFIC__ < 1100) || \
+       (__CUDA_ARCH_FAMILY_SPECIFIC__ >= 1200 && \
+        __CUDA_ARCH_FAMILY_SPECIFIC__ < 1300))))
 #define FBGEMM_NVFP4_CVT_ENABLED
 #endif
 
@@ -2367,6 +2372,11 @@ cvt_fp16_to_fp4(
           cvt_warp_fp16_to_fp4<Type, UE8M0_SF>(in_vec, SFScaleVal, sf_out);
     }
   }
+#elif defined(__CUDA_ARCH__)
+  // Built for a target without cvt.rn.satfinite.e2m1x2.f32, such as plain
+  // sm_100 or sm_120 rather than sm_100a/f or sm_120a/f: fail instead of
+  // returning without writing the output.
+  __trap();
 #endif
 }
 
@@ -2862,12 +2872,13 @@ void scaled_fp4_quant(
   int32_t n = input.size(1);
 
   TORCH_CHECK(n % 16 == 0, "The N dimension must be multiple of 16.");
-  // The kernel body is only compiled for the SM100 family (see
-  // FBGEMM_NVFP4_CVT_ENABLED); on other GPUs it would return without writing.
+  // The kernel body is only compiled for the SM100 and SM120 families (see
+  // FBGEMM_NVFP4_CVT_ENABLED); on other GPUs it would trap.
   const auto* prop = at::cuda::getDeviceProperties(input.get_device());
   TORCH_CHECK(
-      prop->major == 10,
-      "scaled_fp4_quant requires an SM100-family GPU (sm_10x), got sm_",
+      prop->major == 10 || prop->major == 12,
+      "scaled_fp4_quant requires an SM100- or SM120-family GPU (sm_10x or "
+      "sm_12x), got sm_",
       prop->major,
       prop->minor);
 
