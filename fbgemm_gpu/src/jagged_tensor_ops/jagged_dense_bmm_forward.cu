@@ -6,6 +6,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <type_traits>
+
 #include "common.cuh"
 
 using Tensor = at::Tensor;
@@ -46,8 +48,21 @@ __global__ __launch_bounds__(kMaxThreads) void jagged_dense_bmm_kernel(
   const int32_t thread_col = thread_idx % THREADS_X_PER_BLOCK;
   const auto NUM_K_BLOCKS = (K + BLOCK_TILE_K - 1) / BLOCK_TILE_K;
 
-  __shared__ scalar_t As[BLOCK_TILE_M][BLOCK_TILE_K];
+  __shared__ alignas(16) scalar_t As[BLOCK_TILE_M][BLOCK_TILE_K];
   __shared__ scalar_t Bs[BLOCK_TILE_K][BLOCK_TILE_N];
+
+  // Pair-preserving XOR swizzle on As (M=3 / 8-byte granularity for float)
+  // eliminates 4-way shared-memory bank conflicts across rows while keeping
+  // adjacent (k, k+1) pairs contiguous for 64-bit LDS.64 loads.
+  constexpr bool kSwizzleA =
+      (BLOCK_TILE_K >= 2) && ((BLOCK_TILE_K & (BLOCK_TILE_K - 1)) == 0);
+  auto swizzle_col_a = [](int32_t row, int32_t col) -> int32_t {
+    if constexpr (kSwizzleA) {
+      return col ^ (((row >> 2) & ((BLOCK_TILE_K >> 1) - 1)) << 1);
+    } else {
+      return col;
+    }
+  };
 
   // Grid-stride over (block_col, block_row, b) so a capped grid (used on
   // ROCm to avoid the 2^32 launch-side limit) still covers every output
@@ -92,11 +107,13 @@ __global__ __launch_bounds__(kMaxThreads) void jagged_dense_bmm_kernel(
                offset += A_TILE_ROW_STRIDE) {
             auto x_row_offset = block_row * BLOCK_TILE_M + inner_row_a + offset;
             auto x_col_offset = block * BLOCK_TILE_K + inner_col_a;
+            const int32_t row_a = inner_row_a + offset;
+            const int32_t col_a = swizzle_col_a(row_a, inner_col_a);
             if ((x_row_offset < length) && (x_col_offset < K)) {
-              As[inner_row_a + offset][inner_col_a] =
+              As[row_a][col_a] =
                   x_values[row_start + x_row_offset][x_col_offset];
             } else {
-              As[inner_row_a + offset][inner_col_a] = 0;
+              As[row_a][col_a] = 0;
             }
           }
 
@@ -118,25 +135,57 @@ __global__ __launch_bounds__(kMaxThreads) void jagged_dense_bmm_kernel(
           __syncthreads();
 
 // calculate the results per thread
+          if constexpr (
+              kSwizzleA && std::is_same_v<scalar_t, float> &&
+              (BLOCK_TILE_K % 2 == 0)) {
 #pragma unroll
-          for (auto k = 0; k < BLOCK_TILE_K; k++) {
-            // load values from shared memory to registers for x_values
-            for (auto row = 0; row < THREAD_TILE_M; row++) {
-              fragment_a[row] = As[thread_row * THREAD_TILE_M + row][k];
+            for (auto k = 0; k < BLOCK_TILE_K; k += 2) {
+              float2 fragment_a2[THREAD_TILE_M];
+#pragma unroll
+              for (auto row = 0; row < THREAD_TILE_M; row++) {
+                const int32_t r = thread_row * THREAD_TILE_M + row;
+                fragment_a2[row] = *reinterpret_cast<const float2*>(
+                    &As[r][swizzle_col_a(r, k)]);
+              }
+#pragma unroll
+              for (int kp = 0; kp < 2; kp++) {
+#pragma unroll
+                for (auto col = 0; col < THREAD_TILE_N; col++) {
+                  fragment_b[col] = Bs[k + kp][thread_col * THREAD_TILE_N + col];
+                }
+#pragma unroll
+                for (auto row = 0; row < THREAD_TILE_M; row++) {
+                  const float a_val =
+                      (kp == 0) ? fragment_a2[row].x : fragment_a2[row].y;
+#pragma unroll
+                  for (auto col = 0; col < THREAD_TILE_N; col++) {
+                    accum[row][col] += a_val * fragment_b[col];
+                  }
+                }
+              }
             }
+          } else {
+#pragma unroll
+            for (auto k = 0; k < BLOCK_TILE_K; k++) {
+              // load values from shared memory to registers for x_values
+              for (auto row = 0; row < THREAD_TILE_M; row++) {
+                const int32_t r = thread_row * THREAD_TILE_M + row;
+                fragment_a[row] = As[r][swizzle_col_a(r, k)];
+              }
 
 // load values from shared memory to registers for y
 #pragma unroll
-            for (auto col = 0; col < THREAD_TILE_N; col++) {
-              fragment_b[col] = Bs[k][thread_col * THREAD_TILE_N + col];
-            }
+              for (auto col = 0; col < THREAD_TILE_N; col++) {
+                fragment_b[col] = Bs[k][thread_col * THREAD_TILE_N + col];
+              }
 
 // each thread calcualtes THREAD_TILE_M * THREAD_TILE_N elements
 #pragma unroll
-            for (auto row = 0; row < THREAD_TILE_M; row++) {
+              for (auto row = 0; row < THREAD_TILE_M; row++) {
 #pragma unroll
-              for (auto col = 0; col < THREAD_TILE_N; col++) {
-                accum[row][col] += fragment_a[row] * fragment_b[col];
+                for (auto col = 0; col < THREAD_TILE_N; col++) {
+                  accum[row][col] += fragment_a[row] * fragment_b[col];
+                }
               }
             }
           }
