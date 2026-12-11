@@ -93,5 +93,3 @@ jobs:
         {
           "ENFORCE_CUDA_DEVICE": 1
         }
-    secrets:
-      PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
