@@ -2357,12 +2357,26 @@ void flush_kv_lookup_coverage() {
 
 at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings(
     const at::Tensor& indices) {
+  return get_embeddings_impl(indices);
+}
+
+std::tuple<at::Tensor, at::Tensor>
+DramKVEmbeddingInferenceWrapper::get_embeddings_with_hits(
+    const at::Tensor& indices) {
+  at::Tensor hits;
+  auto rows = get_embeddings_impl(indices, &hits);
+  return {std::move(rows), std::move(hits)};
+}
+
+at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_impl(
+    const at::Tensor& indices,
+    at::Tensor* hits) {
   const auto binding = backend_binding();
   // Only KV-ZCH GPU serving tables, which have a planned HBM cache, report.
   const bool report = planned_hbm_cache_.load(std::memory_order_relaxed);
   KVLookupCoverage coverage{.keys = indices.numel()};
   if (!indices.is_cuda()) {
-    auto rows = get_embeddings_cpu(indices, /*for_cuda=*/false, binding);
+    auto rows = get_embeddings_cpu(indices, /*for_cuda=*/false, binding, hits);
     if (report) {
       coverage.backend_keys = coverage.keys;
       coverage.zero_rows =
@@ -2379,8 +2393,8 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings(
           (coverage_calls_.fetch_add(1, std::memory_order_relaxed) + 1) %
                   coverage_sample_every().load(std::memory_order_relaxed) ==
               0};
-  auto rows =
-      get_embeddings_cuda(indices, binding, report ? &cuda_coverage : nullptr);
+  auto rows = get_embeddings_cuda(
+      indices, binding, report ? &cuda_coverage : nullptr, hits);
   if (report) {
     export_kv_lookup_coverage(indices.device(), cuda_coverage.host);
   }
@@ -2400,7 +2414,8 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings(
 at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cpu(
     const at::Tensor& indices,
     bool for_cuda,
-    const BackendBinding& binding) {
+    const BackendBinding& binding,
+    at::Tensor* hits) {
   const auto count = at::tensor({indices.numel()}, at::ScalarType::Long);
   const auto options =
       at::TensorOptions().dtype(at::kByte).pinned_memory(for_cuda);
@@ -2408,21 +2423,27 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cpu(
   auto weights =
       for_cuda ? at::zeros(shape, options) : at::empty(shape, options);
 
-  folly::coro::blockingWait(
-      binding.backend->get_kv_db_async(indices, weights, count));
+  if (hits != nullptr) {
+    *hits = at::empty({indices.numel()}, options.dtype(at::kBool));
+    binding.backend->get_kv_db_with_hits(indices, weights, count, *hits);
+  } else {
+    folly::coro::blockingWait(
+        binding.backend->get_kv_db_async(indices, weights, count));
+  }
   return weights;
 }
 
 at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
     const at::Tensor& indices,
     const BackendBinding& binding,
-    CudaLookupCoverage* coverage) {
+    CudaLookupCoverage* coverage,
+    at::Tensor* hits) {
   const auto keys = indices.to(at::kLong).contiguous();
   const auto uncached = [&] {
     if (coverage != nullptr) {
       coverage->host.backend_keys = keys.numel();
     }
-    return get_embeddings_cuda_uncached(keys, binding);
+    return get_embeddings_cuda_uncached(keys, binding, hits);
   };
   const auto cache = hbm_cache_for(keys, binding);
   if (cache == nullptr) {
@@ -2436,14 +2457,30 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
     if (auto direct = cache->lookup_direct(
             keys, lookup_max_row_bytes_, fused_lookup && fused_admission)) {
       if (direct->miss_keys.numel() > 0) {
-        auto packed_rows =
-            get_embeddings_cpu(
-                direct->miss_keys_cpu, /*for_cuda=*/true, binding)
-                .to(keys.device(), /*non_blocking=*/true);
+        at::Tensor dram_hits;
+        auto packed_rows = get_embeddings_cpu(
+                               direct->miss_keys_cpu,
+                               /*for_cuda=*/true,
+                               binding,
+                               hits != nullptr ? &dram_hits : nullptr)
+                               .to(keys.device(), /*non_blocking=*/true);
+        if (hits != nullptr) {
+          const auto slots = direct->miss_slots;
+          const auto ranks =
+              direct->miss_rank
+                  .index_select(0, slots.clamp_min(0).to(at::kLong))
+                  .clamp(0, direct->miss_keys.numel() - 1)
+                  .to(at::kLong);
+          *hits = slots.lt(0).logical_or(
+              dram_hits.to(keys.device(), /*non_blocking=*/true)
+                  .index_select(0, ranks));
+        }
         cache->admit_direct(
             *direct,
             packed_rows,
             hbm_cache_fused_admission_.load(std::memory_order_relaxed));
+      } else if (hits != nullptr) {
+        *hits = at::ones({keys.numel()}, keys.options().dtype(at::kBool));
       }
       if (coverage != nullptr) {
         coverage->host.backend_keys = direct->miss_keys.numel();
@@ -2455,14 +2492,27 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
   if (!lookup) {
     return uncached();
   }
+  auto unique_hits = hits != nullptr
+      ? at::ones({lookup->rows.size(0)}, keys.options().dtype(at::kBool))
+      : at::Tensor();
   if (lookup->miss_keys.numel() > 0) {
+    at::Tensor dram_hits;
     auto miss_rows = at::zeros(
         {lookup->miss_keys.numel(), cache->row_bytes()},
         lookup->rows.options());
     miss_rows.narrow(1, 0, lookup_max_row_bytes_)
         .copy_(get_embeddings_cpu(
-                   lookup->miss_keys_cpu, /*for_cuda=*/true, binding)
+                   lookup->miss_keys_cpu,
+                   /*for_cuda=*/true,
+                   binding,
+                   hits != nullptr ? &dram_hits : nullptr)
                    .to(keys.device(), /*non_blocking=*/true));
+    if (hits != nullptr) {
+      unique_hits.index_copy_(
+          0,
+          lookup->miss_positions,
+          dram_hits.to(keys.device(), /*non_blocking=*/true));
+    }
     lookup->rows.index_copy_(0, lookup->miss_positions, miss_rows);
     cache->admit(
         lookup->miss_keys,
@@ -2471,6 +2521,9 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
         lookup->generation);
   }
   auto rows = lookup->rows.index_select(0, lookup->inverse);
+  if (hits != nullptr) {
+    *hits = unique_hits.index_select(0, lookup->inverse);
+  }
   if (coverage != nullptr) {
     const auto unique_keys = lookup->rows.size(0);
     if (coverage->device_counts) {
@@ -2488,16 +2541,25 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
 
 at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda_uncached(
     const at::Tensor& keys,
-    const BackendBinding& binding) {
+    const BackendBinding& binding,
+    at::Tensor* hits) {
   // Batches repeat ids, so each distinct id is read from the backend once.
   const auto [unique_keys, inverse, counts] =
       at::_unique2(keys, /*sorted=*/false, /*return_inverse=*/true);
   auto rows = at::zeros(
       {unique_keys.numel(), get_cuda_row_bytes()},
       keys.options().dtype(at::kByte));
+  at::Tensor unique_hits;
   rows.narrow(1, 0, lookup_max_row_bytes_)
       .copy_(get_embeddings_cpu(
-          unique_keys.to(at::kCPU), /*for_cuda=*/true, binding));
+          unique_keys.to(at::kCPU),
+          /*for_cuda=*/true,
+          binding,
+          hits != nullptr ? &unique_hits : nullptr));
+  if (hits != nullptr) {
+    *hits = unique_hits.to(keys.device(), /*non_blocking=*/true)
+                .index_select(0, inverse.reshape({-1}));
+  }
   return rows.index_select(0, inverse.reshape({-1}));
 }
 
@@ -2987,6 +3049,10 @@ static auto dram_kv_embedding_inference_wrapper =
         .def(
             "get_embeddings",
             &fbgemm_gpu::DramKVEmbeddingInferenceWrapper::get_embeddings)
+        .def(
+            "get_embeddings_with_hits",
+            &fbgemm_gpu::DramKVEmbeddingInferenceWrapper::
+                get_embeddings_with_hits)
         .def(
             "get_max_row_bytes",
             &fbgemm_gpu::DramKVEmbeddingInferenceWrapper::get_max_row_bytes)

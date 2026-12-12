@@ -415,7 +415,8 @@ class DramKVInferenceEmbedding
       const at::Tensor& weights,
       const at::Tensor& count,
       int64_t width_offset = 0,
-      std::optional<int64_t> width_length = std::nullopt) {
+      std::optional<int64_t> width_length = std::nullopt,
+      const at::Tensor& cache_hits = {}) {
     // assuming get is called once each iteration and only by train
     // iteration(excluding state_dict)
     auto start_ts = facebook::WallClockUtil::NowInUsecFast();
@@ -441,7 +442,8 @@ class DramKVInferenceEmbedding
                           &indices,
                           &weights,
                           width_offset,
-                          row_width](folly::Unit) {
+                          row_width,
+                          cache_hits](folly::Unit) {
                 int64_t local_read_cache_hit_copy_total_duration = 0;
                 int64_t local_read_fill_row_storage_total_duration = 0;
                 int64_t local_read_lookup_cache_total_duration = 0;
@@ -458,6 +460,7 @@ class DramKVInferenceEmbedding
                      &weights,
                      width_offset,
                      row_width,
+                     &cache_hits,
                      &local_read_cache_hit_copy_total_duration,
                      &local_read_fill_row_storage_total_duration,
                      &local_read_lookup_cache_total_duration,
@@ -472,6 +475,9 @@ class DramKVInferenceEmbedding
                       weight_type* row_storage_data_ptr = nullptr;
                       auto indices_data_ptr = indices.data_ptr<index_t>();
                       auto weights_data_ptr = weights.data_ptr<weight_type>();
+                      auto* hit_data = cache_hits.defined()
+                          ? cache_hits.data_ptr<bool>()
+                          : nullptr;
                       auto before_read_lock_ts =
                           facebook::WallClockUtil::NowInUsecFast();
                       auto wlmap = kv_store_.by(shard_id).rlock();
@@ -526,6 +532,9 @@ class DramKVInferenceEmbedding
                                 facebook::WallClockUtil::NowInUsecFast() -
                                 before_fill_from_row_storage_ts;
                             continue;
+                          }
+                          if (hit_data != nullptr) {
+                            hit_data[weights_row_index] = true;
                           }
                           // use mempool
                           const auto* data_ptr =
@@ -632,6 +641,17 @@ class DramKVInferenceEmbedding
       const at::Tensor& count) override {
     current_iter_++;
     return get_kv_db_async_impl(indices, weights, count);
+  }
+
+  void get_kv_db_with_hits(
+      const at::Tensor& indices,
+      const at::Tensor& weights,
+      const at::Tensor& count,
+      const at::Tensor& hits) override {
+    hits.zero_();
+    current_iter_++;
+    folly::coro::blockingWait(
+        get_kv_db_async_impl(indices, weights, count, 0, std::nullopt, hits));
   }
 
   void compact() override {}
