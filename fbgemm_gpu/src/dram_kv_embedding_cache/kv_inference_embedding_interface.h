@@ -120,6 +120,16 @@ class KVInferenceEmbeddingInterface {
       const at::Tensor& weights,
       const at::Tensor& count) = 0;
 
+  // Read through normally and fill the CPU bool tensor with per-index hits.
+  virtual void get_kv_db_with_hits(
+      const at::Tensor& /* indices */,
+      const at::Tensor& /* weights */,
+      const at::Tensor& /* count */,
+      const at::Tensor& /* hits */) {
+    TORCH_CHECK(
+        false, "This KV backend does not support lookup with cache hits");
+  }
+
   /// Whether each key of the 1D CPU index tensor has a row, as a bool tensor,
   /// answered without reading rows. nullopt when the backend cannot do that.
   virtual std::optional<at::Tensor> contains_keys(

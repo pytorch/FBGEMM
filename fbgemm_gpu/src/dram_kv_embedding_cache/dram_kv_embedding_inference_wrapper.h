@@ -174,6 +174,8 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
       std::optional<int64_t> inplace_update_ts_opt);
 
   at::Tensor get_embeddings(const at::Tensor& indices);
+  std::tuple<at::Tensor, at::Tensor> get_embeddings_with_hits(
+      const at::Tensor& indices);
 
   int64_t get_cuda_row_bytes() const;
 
@@ -313,12 +315,16 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   };
   BackendBinding backend_binding(bool owned = false) const;
   bool recover_hbm_caches(const BackendBinding& binding);
+  at::Tensor get_embeddings_impl(
+      const at::Tensor& indices,
+      at::Tensor* hits = nullptr);
   // for_cuda: pinned rows, zeroed first because the backend skips negative
   // keys and the rows are copied to the GPU and may be cached there.
   at::Tensor get_embeddings_cpu(
       const at::Tensor& indices,
       bool for_cuda,
-      const BackendBinding& binding);
+      const BackendBinding& binding,
+      at::Tensor* hits = nullptr);
   struct CudaLookupCoverage {
     KVLookupCoverage host;
     bool device_counts = false; // Whether to compute device_backend_keys.
@@ -327,10 +333,12 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   at::Tensor get_embeddings_cuda(
       const at::Tensor& indices,
       const BackendBinding& binding,
-      CudaLookupCoverage* coverage);
+      CudaLookupCoverage* coverage,
+      at::Tensor* hits);
   at::Tensor get_embeddings_cuda_uncached(
       const at::Tensor& keys,
-      const BackendBinding& binding);
+      const BackendBinding& binding,
+      at::Tensor* hits);
   // Requires hbm_cache_mutex_.
   void own_hbm_cache_locked(const std::shared_ptr<KVHbmRowCache>& cache);
   std::shared_ptr<KVHbmRowCache> hbm_cache_for(
