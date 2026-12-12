@@ -10,6 +10,8 @@
 
 #if FBGEMM_SIMD_IN(ref)
 
+#include "fbgemm/Utils.h"
+
 namespace fbgemm::FBGEMM_SIMD_NAMESPACE {
 
 SegmentedCopyByMaskOutputSizes Kernels::SegmentedCopyByMask(
@@ -21,7 +23,11 @@ SegmentedCopyByMaskOutputSizes Kernels::SegmentedCopyByMask(
   size_t in = 0;
   size_t kept = 0;
   for (size_t b = 0; b != args.numSegments; ++b) {
-    const size_t segmentEnd = in + static_cast<size_t>(args.segmentLengths[b]);
+    const int64_t length = args.segmentLengths[b];
+    if (!isValidLength(length, args.numElements - in)) [[unlikely]] {
+      return {.invalidInput = true};
+    }
+    const size_t segmentEnd = in + static_cast<size_t>(length);
     const size_t segmentStart = kept;
     for (; in != segmentEnd; ++in) {
       if (args.mask[in]) {
@@ -30,6 +36,9 @@ SegmentedCopyByMaskOutputSizes Kernels::SegmentedCopyByMask(
       }
     }
     outSegmentLengths[b] = static_cast<int64_t>(kept - segmentStart);
+  }
+  if (in != args.numElements) [[unlikely]] {
+    return {.invalidInput = true};
   }
   return {.elements = kept, .segmentLengths = args.numSegments};
 }

@@ -41,13 +41,8 @@ inline double pgHorner(double x, double m, const std::array<double, N>& p) {
 
 // Helper: Hurwitz zeta function \zeta(s, q) = \sum_{k=0}^\infty (k+q)^{-s}
 double hurwitzZeta(double s, double q) {
-  // Special case: q = 1 may be handled by zeta.
-  if (q == 1) {
-    return std::riemann_zeta(s);
-  }
-
-  // Otherwise we follow https://github.com/JuliaLang/julia/issues/7228 for the
-  // analytic continuation.
+  // We follow https://github.com/JuliaLang/julia/issues/7228 for the analytic
+  // continuation.
   double z = q;
   double x = q;
   double m = s - 1;
