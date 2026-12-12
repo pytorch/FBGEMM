@@ -833,7 +833,9 @@ class PT2ArgsSet:
                     split_variables.append(
                         f"ret.push_back(Variable()); // {s.name}_offsets"
                     )
-                    split_variables.append("if (" + name + "_host.sym_numel() == 0) {")
+                    # The CUDA and MTIA-with-UVM layouts pack a uvm slot;
+                    # MTIA keeps that layout's slot 0 in _host.
+                    split_variables.append("if (" + name + "_uvm.defined()) {")
                     split_variables.append(
                         f"ret.push_back(Variable()); // {s.name}_uvm"
                     )
