@@ -29,7 +29,7 @@ from fbgemm_gpu.tbe.config.embedding_config import (
     EmbeddingLocation,
     PoolingMode,
 )
-from hypothesis import assume, given, settings, Verbosity
+from hypothesis import assume, example, given, settings, Verbosity
 
 from .. import common  # noqa E402
 from ..common import MAX_EXAMPLES, open_source
@@ -77,6 +77,47 @@ def gen_inputs(
     offsets = torch.tensor(offsets, dtype=torch.int64)
 
     return indices, offsets
+
+
+def mixed_bounds_check_ids(
+    indices: torch.Tensor,
+    offsets: torch.Tensor,
+    rows_per_table: torch.Tensor,
+    bag_tables: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """
+    Replaces each in-bag ID with a valid nonzero ID, -1 (pruned), the smallest
+    table's row count (invalid in that table, valid in larger ones), a too-large
+    ID or a negative ID. Returns the mixed IDs, the expected bounds check output
+    (computed from each ID's own table) and the number of invalid IDs.
+    """
+    num_in_bag = int(offsets[-1].item())
+    index_tables = torch.repeat_interleave(
+        bag_tables, (offsets[1:] - offsets[:-1]).long()
+    )
+    rows = rows_per_table[index_tables]
+    device = indices.device
+    candidates = torch.stack(
+        [
+            torch.where(
+                rows > 1,
+                1 + (torch.rand(num_in_bag, device=device) * (rows - 1)).long(),
+                0,
+            ),
+            torch.full_like(rows, -1),
+            torch.full_like(rows, int(rows_per_table.min().item())),
+            rows + torch.randint(0, 1000, (num_in_bag,), device=device),
+            torch.full_like(rows, -2),
+        ]
+    )
+    kind = torch.randint(0, candidates.size(0), (1, num_in_bag), device=device)
+    mixed = indices.clone()
+    mixed[:num_in_bag] = candidates.gather(0, kind).squeeze(0).to(indices.dtype)
+    in_bag = mixed[:num_in_bag]
+    keep = (in_bag == -1) | ((in_bag >= 0) & (in_bag < rows))
+    expected = mixed.clone()
+    expected[:num_in_bag] = torch.where(keep, in_bag, torch.zeros_like(in_bag))
+    return mixed, expected, int((~keep).sum().item())
 
 
 def transpose_embedding_input_ref(
@@ -138,6 +179,28 @@ def transpose_embedding_input_ref(
 
 
 class SplitEmbeddingsUtilsTest(unittest.TestCase):
+    def assert_warning_count(
+        self,
+        warning: torch.Tensor,
+        num_invalid: int,
+        use_cpu: bool,
+        bounds_check_version: int,
+    ) -> None:
+        if IS_ROCM and not use_cpu and bounds_check_version == 2:
+            # The ROCm V2 kernel deliberately does not tally every bad
+            # index: summing them needed a block-wide reduction that
+            # dominated the kernel's runtime. It only claims the single
+            # warning slot, so warning[0] counts the threads that raced
+            # for that claim and carries no more information than
+            # "a warning was raised".
+            if num_invalid == 0:
+                self.assertEqual(warning.item(), 0)
+            else:
+                self.assertGreater(warning.item(), 0)
+                self.assertLessEqual(warning.item(), num_invalid)
+        else:
+            self.assertEqual(warning.item(), num_invalid)
+
     def test_training_rejects_trailing_mode(self) -> None:
         with self.assertRaises(NotImplementedError):
             SplitTableBatchedEmbeddingBagsCodegen(
@@ -155,9 +218,10 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
         use_cpu=use_cpu_strategy(),
         dtype=st.sampled_from([torch.int32, torch.int64]),
         bounds_check_version=st.sampled_from((1, 2)),
+        prefetch_pipeline=st.booleans(),
     )
     @settings(verbosity=VERBOSITY, max_examples=MAX_EXAMPLES, deadline=None)
-    def test_bounds_check_allows_trailing_indices(
+    def test_bounds_check_allows_trailing_indices(  # noqa C901
         self,
         T: int,
         B: int,
@@ -166,7 +230,14 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
         use_cpu: bool,
         dtype: torch.dtype,
         bounds_check_version: int,
+        prefetch_pipeline: bool,
     ) -> None:
+        # The CUDA V1 bounds check rejects prefetch_pipeline=True.
+        assume(use_cpu or bounds_check_version == 2 or not prefetch_pipeline)
+        # CUDA V2 prefetch uses four lanes per bag only when indices.numel(),
+        # trailing indices included, is at most 4 * total_B.
+        if prefetch_pipeline:
+            max_L = min(max_L, 4)
         device = torch.device("cpu" if use_cpu else "cuda")
         rows_per_table_values = np.random.randint(low=1, high=1000, size=(T,))
         rows_per_table = torch.tensor(
@@ -174,6 +245,9 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
         )
         lengths = np.random.randint(low=0, high=max_L, size=(T * B,))
         lengths[0] = max_L
+        if prefetch_pipeline:
+            trailing_size = min(trailing_size, 4 * T * B - int(lengths.sum()))
+            assume(trailing_size >= 1)
         offsets = torch.tensor(
             [0] + np.cumsum(lengths).tolist(), device=device, dtype=dtype
         )
@@ -206,6 +280,7 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
             kernel_mode,
             warning,
             bounds_check_version=bounds_check_version,
+            prefetch_pipeline=prefetch_pipeline,
         )
 
         torch.testing.assert_close(indices[: valid_indices.numel()], valid_indices)
@@ -216,6 +291,34 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
         torch.testing.assert_close(offsets, original_offsets)
         self.assertEqual(warning.item(), 0)
 
+        # Trailing IDs are out of range for every table, so checking them by
+        # mistake would zero them.
+        invalid_trailing = torch.full(
+            (trailing_size,),
+            int(rows_per_table_values.max()),
+            device=device,
+            dtype=dtype,
+        )
+        mixed, expected, num_invalid = mixed_bounds_check_ids(
+            torch.cat((valid_indices, invalid_trailing)),
+            offsets,
+            rows_per_table,
+            torch.arange(T, device=device).repeat_interleave(B),
+        )
+        torch.ops.fbgemm.bounds_check_indices(
+            rows_per_table,
+            mixed,
+            offsets,
+            kernel_mode,
+            warning,
+            bounds_check_version=bounds_check_version,
+            prefetch_pipeline=prefetch_pipeline,
+        )
+        torch.testing.assert_close(mixed, expected)
+        torch.testing.assert_close(mixed[valid_indices.numel() :], invalid_trailing)
+        torch.testing.assert_close(offsets, original_offsets)
+        self.assert_warning_count(warning, num_invalid, use_cpu, bounds_check_version)
+
         invalid_indices = indices.clone()
         invalid_indices[0] = rows_per_table[0]
         torch.ops.fbgemm.bounds_check_indices(
@@ -225,6 +328,7 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
             kernel_mode,
             warning,
             bounds_check_version=bounds_check_version,
+            prefetch_pipeline=prefetch_pipeline,
         )
         self.assertEqual(invalid_indices[0].item(), 0)
         torch.testing.assert_close(
@@ -242,6 +346,7 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
                 BoundsCheckMode.WARNING.value,
                 warning,
                 bounds_check_version=bounds_check_version,
+                prefetch_pipeline=prefetch_pipeline,
             )
             self.assertEqual(regular_offsets[-1].item(), indices.numel())
             self.assertGreater(warning.item(), 0)
@@ -255,6 +360,7 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
                 kernel_mode,
                 warning,
                 bounds_check_version=bounds_check_version,
+                prefetch_pipeline=prefetch_pipeline,
             )
             self.assertEqual(oversized_offsets[-1].item(), indices.numel())
             self.assertGreater(warning.item(), 0)
@@ -364,6 +470,24 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
         mixed_B=st.booleans(),
         bounds_check_version=st.sampled_from((1, 2)),
         prefetch_pipeline=st.booleans(),
+        long_bag_L=st.sampled_from((0, 5, 40)),
+    )
+    # CUDA V2 prefetch WARNING with short bags launches four lanes per bag, so
+    # one grid-stride step covers 8 blocks * 64 bags = 512 bags. The last of
+    # these 640 bags (b_t = 639) is in the second step, and its 40 indices take
+    # both the in-bag stride and the whole-warp path for long bags.
+    @example(
+        T=16,
+        B=40,
+        max_L=4,
+        bounds_check_mode=BoundsCheckMode.WARNING,
+        use_cpu=False,
+        weighted=False,
+        dtype=torch.int32,
+        mixed_B=False,
+        bounds_check_version=2,
+        prefetch_pipeline=True,
+        long_bag_L=40,
     )
     @settings(verbosity=VERBOSITY, max_examples=MAX_EXAMPLES, deadline=None)
     def test_bounds_check(  # noqa C901
@@ -378,9 +502,20 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
         mixed_B: bool,
         bounds_check_version: int,
         prefetch_pipeline: bool,
+        long_bag_L: int,
     ) -> None:
+        assume(use_cpu or not gpu_unavailable[0])
         # The CUDA V1 bounds check rejects prefetch_pipeline=True.
         assume(use_cpu or bounds_check_version == 2 or not prefetch_pipeline)
+        # CUDA V2 non-VBE prefetch WARNING uses four lanes per bag only when
+        # indices.numel() <= 4 * total_B, so keep those inputs within it.
+        short_bags = (
+            prefetch_pipeline
+            and not mixed_B
+            and bounds_check_mode == BoundsCheckMode.WARNING
+        )
+        if short_bags:
+            max_L = min(max_L, 4)
         rows_per_table = torch.tensor(
             np.random.randint(low=1, high=1000, size=(T,))
         ).long()
@@ -395,6 +530,12 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
                 Bs = [np.random.randint(low=low, high=high) for _ in range(T)]
         B_offsets = [0] + list(accumulate(Bs))
         Ls = np.random.randint(low=0, high=max_L, size=(B_offsets[-1],))
+        if long_bag_L > 0:
+            Ls[-1] = (
+                min(long_bag_L, 4 * Ls.size - int(Ls[:-1].sum()))
+                if short_bags
+                else long_bag_L
+            )
         indices = [
             np.random.randint(
                 low=0,
@@ -488,6 +629,31 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
         )
         # we don't modify when we are in-bounds.
         torch.testing.assert_close(indices_copy, indices)
+        if bounds_check_mode != BoundsCheckMode.FATAL:
+            bag_tables = torch.repeat_interleave(
+                torch.arange(T, device=rows_per_table.device),
+                torch.tensor(Bs, device=rows_per_table.device),
+            )
+            mixed, expected, num_invalid = mixed_bounds_check_ids(
+                indices_copy, offsets_copy, rows_per_table, bag_tables
+            )
+            torch.ops.fbgemm.bounds_check_indices(
+                rows_per_table,
+                mixed,
+                offsets,
+                bounds_check_mode,
+                warning,
+                weights,
+                bounds_check_version=bounds_check_version,
+                prefetch_pipeline=prefetch_pipeline,
+                **vbe_args,
+            )
+            torch.testing.assert_close(mixed, expected)
+            torch.testing.assert_close(offsets, offsets_copy)
+            if bounds_check_mode == BoundsCheckMode.WARNING:
+                self.assert_warning_count(
+                    warning, num_invalid, use_cpu, bounds_check_version
+                )
         indices[:] = torch.iinfo(dtype).max
         if bounds_check_mode != BoundsCheckMode.FATAL:
             torch.ops.fbgemm.bounds_check_indices(
@@ -503,20 +669,9 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
             )
             torch.testing.assert_close(indices, torch.zeros_like(indices))
             if bounds_check_mode == BoundsCheckMode.WARNING:
-                if IS_ROCM and not use_cpu and bounds_check_version == 2:
-                    # The ROCm V2 kernel deliberately does not tally every bad
-                    # index: summing them needed a block-wide reduction that
-                    # dominated the kernel's runtime. It only claims the single
-                    # warning slot, so warning[0] counts the threads that raced
-                    # for that claim and carries no more information than
-                    # "a warning was raised".
-                    if indices.numel() == 0:
-                        self.assertEqual(warning.item(), 0)
-                    else:
-                        self.assertGreater(warning.item(), 0)
-                        self.assertLessEqual(warning.item(), indices.numel())
-                else:
-                    self.assertEqual(warning.item(), indices.numel())
+                self.assert_warning_count(
+                    warning, indices.numel(), use_cpu, bounds_check_version
+                )
         else:
             if use_cpu and indices.numel():
                 with self.assertRaises(RuntimeError):

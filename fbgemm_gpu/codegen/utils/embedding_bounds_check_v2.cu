@@ -85,6 +85,76 @@ __global__ __launch_bounds__(kMaxThreads) void bounds_check_indices_kernel_v2(
   // check, with nothing to catch it at compile or run time.
   const auto index_stride = static_cast<index_t>(blockDim.x);
 
+#ifndef USE_ROCM
+  // Bags longer than this are walked by the whole warp when groups are narrower
+  // than a warp. On H100, 16, 32 and 64 tie except on bags of 17-32 indices,
+  // where 16 is 2.7x faster.
+  constexpr index_t kWarpAssistMinL = 16;
+#endif
+
+  // Checks indices [start + first, end) of one bag, stepping by stride.
+  auto check_bag = [&]([[maybe_unused]] const int32_t bag_b,
+                       [[maybe_unused]] const int32_t bag_t,
+                       const int64_t bag_b_t,
+                       const int64_t bag_rows,
+                       const index_t start,
+                       const index_t end,
+                       const index_t first,
+                       const index_t stride) {
+    for (index_t i = first; i < end - start; i += stride) {
+      const auto idx = indices[start + i];
+      if (idx == -1) {
+        // -1 indicates pruned rows.
+        continue;
+      }
+      if (bounds_check_mode == BoundsCheckMode::FATAL) {
+        CUDA_KERNEL_ASSERT(
+            idx >= 0 && "Failed idx >= 0 in bounds_check_indices");
+        CUDA_KERNEL_ASSERT(
+            idx < bag_rows && "Failed idx < num_rows in bounds_check_indices");
+      } else if (is_warning_mode) {
+        if (idx < 0 || idx >= bag_rows) {
+#ifdef USE_ROCM
+          // Record only; the print slot is claimed once per block after the
+          // loop. Printing here would let every wavefront race for it.
+          invalid_i = i;
+          invalid_idx = idx;
+          invalid_b_t = bag_b_t;
+          warning_inc += 1;
+#else
+          // The fused increment-and-test is what limits this to one print per
+          // launch: only the thread that observes 0 may print.
+          if (gpuAtomicIncrement(&warning[0]) == 0) {
+            const int32_t B_print =
+                vbe ? (B_offsets[bag_t + 1] - B_offsets[bag_t]) : (total_B / T);
+            printf(
+                "EmbeddingBoundsCheck (VBE %s): (at least one) Out of bounds access for "
+                "batch: %d, table: %d, bag element: %lld, idx: %lld, num_rows: %lld, "
+                "indices_start: %lld, indices_end: %lld, T: %d, B: %d, b_t: %d. "
+                "Setting idx to zero.\n",
+                vbe ? "true" : "false",
+                bag_b,
+                bag_t,
+                static_cast<int64_t>(i),
+                static_cast<int64_t>(idx),
+                bag_rows,
+                static_cast<int64_t>(start),
+                static_cast<int64_t>(end),
+                T,
+                B_print,
+                static_cast<int32_t>(bag_b_t));
+          }
+#endif
+          indices[start + i] = 0;
+        }
+      } else if (bounds_check_mode == BoundsCheckMode::IGNORE) {
+        if (idx < 0 || idx >= bag_rows) {
+          indices[start + i] = 0;
+        }
+      }
+    }
+  };
+
   for (int64_t b_t =
            static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
        b_t < total_B;
@@ -143,60 +213,57 @@ __global__ __launch_bounds__(kMaxThreads) void bounds_check_indices_kernel_v2(
       }
     }
 
-    const auto L = indices_end - indices_start;
-    for (index_t i = static_cast<index_t>(threadIdx.x); i < L;
-         i += index_stride) {
-      const auto idx = indices[indices_start + i];
-      if (idx == -1) {
-        // -1 indicates pruned rows.
-        continue;
-      }
-      if (bounds_check_mode == BoundsCheckMode::FATAL) {
-        CUDA_KERNEL_ASSERT(
-            idx >= 0 && "Failed idx >= 0 in bounds_check_indices");
-        CUDA_KERNEL_ASSERT(
-            idx < num_rows && "Failed idx < num_rows in bounds_check_indices");
-      } else if (is_warning_mode) {
-        if (idx < 0 || idx >= num_rows) {
 #ifdef USE_ROCM
-          // Record only; the print slot is claimed once per block after the
-          // loop. Printing here would let every wavefront race for it.
-          invalid_i = i;
-          invalid_idx = idx;
-          invalid_b_t = b_t;
-          warning_inc += 1;
+    check_bag(
+        b,
+        t,
+        b_t,
+        num_rows,
+        indices_start,
+        indices_end,
+        static_cast<index_t>(threadIdx.x),
+        index_stride);
 #else
-          // The fused increment-and-test is what limits this to one print per
-          // launch: only the thread that observes 0 may print.
-          if (gpuAtomicIncrement(&warning[0]) == 0) {
-            const int32_t B_print =
-                vbe ? (B_offsets[t + 1] - B_offsets[t]) : (total_B / T);
-            printf(
-                "EmbeddingBoundsCheck (VBE %s): (at least one) Out of bounds access for "
-                "batch: %d, table: %d, bag element: %lld, idx: %lld, num_rows: %lld, "
-                "indices_start: %lld, indices_end: %lld, T: %d, B: %d, b_t: %d. "
-                "Setting idx to zero.\n",
-                vbe ? "true" : "false",
-                b,
-                t,
-                static_cast<int64_t>(i),
-                static_cast<int64_t>(idx),
-                rows_per_table[t],
-                static_cast<int64_t>(indices_start),
-                static_cast<int64_t>(indices_end),
-                T,
-                B_print,
-                b_t);
-          }
-#endif
-          indices[indices_start + i] = 0;
-        }
-      } else if (bounds_check_mode == BoundsCheckMode::IGNORE) {
-        if (idx < 0 || idx >= num_rows) {
-          indices[indices_start + i] = 0;
-        }
+    // Groups narrower than a warp share it. A bag longer than
+    // kWarpAssistMinL is walked by the whole warp, so one long bag does not
+    // serialize on a few lanes while the rest of the warp idles.
+    const auto L = indices_end - indices_start;
+    const bool narrow = blockDim.x < kWarpSize;
+    const bool warp_assist = narrow && L > kWarpAssistMinL;
+    if (narrow) {
+      const unsigned active = __activemask();
+      unsigned pending = __ballot_sync(active, warp_assist && threadIdx.x == 0);
+      const unsigned lane =
+          (threadIdx.y * blockDim.x + threadIdx.x) % kWarpSize;
+      const auto rank =
+          static_cast<index_t>(__popc(active & ((1u << lane) - 1)));
+      const auto width = static_cast<index_t>(__popc(active));
+      while (pending != 0) {
+        const int src = __ffs(pending) - 1;
+        pending &= pending - 1;
+        check_bag(
+            __shfl_sync(active, b, src),
+            __shfl_sync(active, t, src),
+            __shfl_sync(active, b_t, src),
+            __shfl_sync(active, num_rows, src),
+            __shfl_sync(active, indices_start, src),
+            __shfl_sync(active, indices_end, src),
+            rank,
+            width);
       }
     }
+    if (!warp_assist) {
+      check_bag(
+          b,
+          t,
+          b_t,
+          num_rows,
+          indices_start,
+          indices_end,
+          static_cast<index_t>(threadIdx.x),
+          index_stride);
+    }
+#endif
   } // for b_t
 
 #ifdef USE_ROCM
@@ -527,6 +594,16 @@ void _bounds_check_indices_cuda_v2(
         thread_group_size = std::max(thread_group_size, 4);
       }
     }
+  }
+#else
+  // The prefetch launch is capped at eight blocks, so with warp-wide groups
+  // most lanes idle on short bags. Four lanes per bag keeps up to 8x more bags
+  // in flight while one group still covers a mean bag length of four; the
+  // kernel hands longer bags to the whole warp (kWarpAssistMinL), so a skewed
+  // batch does not serialize on four lanes.
+  if (prefetch_pipeline && !vbe && is_warning_mode &&
+      indices.numel() <= 4 * total_B) {
+    thread_group_size = 4;
   }
 #endif
   auto grid_dim = fbgemm_gpu::utils::cuda::cap_grid_dim_x(
