@@ -201,9 +201,10 @@ class DramSsdKVEmbeddingCacheWrapper : public torch::jit::CustomClassHolder {
       const int64_t start,
       const int64_t length) {
     impl_->set_range_to_storage(weights, start, length);
+    const auto& impl = *impl_;
     XLOG(INFO) << "DramSsdKVEmbeddingCacheWrapper::set_range_to_storage()"
                << " start=" << start << " length=" << length
-               << " impl_type=" << typeid(*impl_).name();
+               << " impl_type=" << typeid(impl).name();
   }
 
   at::Tensor get_keys_in_range_by_snapshot(
