@@ -58,6 +58,11 @@ kv_hbm_cache_lookup_direct_cuda(
     const Tensor& lru,
     int64_t tick);
 
+Tensor kv_hbm_cache_merge_direct_hits_cuda(
+    const Tensor& miss_slots,
+    const Tensor& miss_rank,
+    const Tensor& backend_hits);
+
 Tensor kv_hbm_cache_pad_output_cuda(
     const Tensor& input_rows,
     const Tensor& miss_slots,
