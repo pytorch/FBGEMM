@@ -16,6 +16,18 @@
 
 namespace kv_mem {
 
+inline void validate_cache_hits_buffer(
+    const at::Tensor& hits,
+    int64_t num_lookups) {
+  TORCH_CHECK(
+      hits.defined() && hits.device().is_cpu() &&
+          hits.scalar_type() == at::kBool && hits.dim() == 1 &&
+          hits.is_contiguous() && hits.numel() >= num_lookups,
+      "Cache hits must be a contiguous 1D CPU bool tensor with capacity for ",
+      num_lookups,
+      " lookups");
+}
+
 /// @ingroup KVMemEmbedding
 ///
 /// @brief Interface for KV Inference Embedding implementations
@@ -119,6 +131,16 @@ class KVInferenceEmbeddingInterface {
       const at::Tensor& indices,
       const at::Tensor& weights,
       const at::Tensor& count) = 0;
+
+  // Read through normally and fill the CPU bool tensor with per-index hits.
+  virtual void get_kv_db_with_hits(
+      const at::Tensor& /* indices */,
+      const at::Tensor& /* weights */,
+      const at::Tensor& /* count */,
+      const at::Tensor& /* hits */) {
+    TORCH_CHECK(
+        false, "This KV backend does not support lookup with cache hits");
+  }
 
   /// Whether each key of the 1D CPU index tensor has a row, as a bool tensor,
   /// answered without reading rows. nullopt when the backend cannot do that.
