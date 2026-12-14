@@ -6,7 +6,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <algorithm>
 #include <limits>
+#include <type_traits>
+
+#include <ATen/cuda/Atomic.cuh>
 
 #include "common.cuh"
 
@@ -35,6 +39,33 @@ __global__ __launch_bounds__(kMaxThreads) void _segment_sum_csr_cuda_kernel(
     // truncation.
     int64_t seg_start = csr_seg_data[seg] * batch_size;
     int64_t seg_end = csr_seg_data[seg + 1] * batch_size;
+
+    // Integer sums do not depend on the order, so the gridDim.y blocks of a
+    // segment each accumulate a strided slice and add their block sum into
+    // output_data[seg] (zeroed by the host when gridDim.y > 1). Floating-point
+    // types are launched with gridDim.y == 1 and keep the reduce-per-tile
+    // order below.
+    if constexpr (std::is_integral_v<values_t>) {
+      values_t thread_sum = 0;
+      const int64_t stride = static_cast<int64_t>(gridDim.y) * blockDim.x;
+      for (int64_t i = seg_start +
+               static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+           i < seg_end;
+           i += stride) {
+        thread_sum += values_data[i];
+      }
+      const values_t aggregate = BlockReduce(temp_storage).Sum(thread_sum);
+      if (threadIdx.x == 0) {
+        if (gridDim.y == 1) {
+          output_data[seg] = aggregate;
+        } else {
+          gpuAtomicAdd(&output_data[seg], aggregate);
+        }
+      }
+      __syncthreads();
+      continue;
+    }
+
     values_t sum = 0;
 
     for (int64_t i = seg_start; i < seg_end; i += blockDim.x) {
@@ -76,14 +107,34 @@ DLL_PUBLIC Tensor segment_sum_csr_cuda(
 
   TORCH_CHECK(csr_seg.numel() >= 1, "The csr_seg tensor should not be empty")
 
-  auto output = at::empty(csr_seg.numel() - 1, values.options());
+  const int64_t num_segments = csr_seg.numel() - 1;
+  constexpr uint32_t threads_per_block = 256;
 
-  if (csr_seg.numel() == 1) {
+  // Integer values let several blocks share a segment (see the kernel). Size
+  // the split from the mean segment length so a few long segments still fill
+  // the GPU: about 16 values per thread, and at most ~4K blocks in total.
+  int64_t blocks_per_segment = 1;
+  if (at::isIntegralType(values.scalar_type(), /*includeBool=*/false) &&
+      num_segments > 0) {
+    constexpr int64_t kValuesPerBlock = 16 * threads_per_block;
+    constexpr int64_t kMaxBlocks = 4096;
+    const int64_t mean_values = values.numel() / num_segments;
+    blocks_per_segment = std::clamp<int64_t>(
+        std::min(
+            (mean_values + kValuesPerBlock - 1) / kValuesPerBlock,
+            kMaxBlocks / num_segments),
+        1,
+        utils::cuda::kMaxGridDimY);
+  }
+
+  auto output = blocks_per_segment > 1
+      ? at::zeros(num_segments, values.options())
+      : at::empty(num_segments, values.options());
+
+  if (num_segments == 0) {
     return output;
   }
 
-  constexpr uint32_t threads_per_block = 256;
-  const int64_t num_segments = csr_seg.numel() - 1;
   TORCH_CHECK(
       num_segments <= std::numeric_limits<int32_t>::max(),
       "segment_sum_csr: number of segments (",
@@ -93,8 +144,13 @@ DLL_PUBLIC Tensor segment_sum_csr_cuda(
   // which silently wraps). _segment_sum_csr_cuda_kernel grid-strides over
   // segments, so capping the launch grid is correctness-preserving.
   // See: https://github.com/ROCm/hip/issues/2253
-  const uint32_t num_blocks = utils::cuda::cap_grid_dim_x(
-      num_segments, threads_per_block, at::cuda::getCurrentCUDAStream());
+  const dim3 num_blocks(
+      utils::cuda::cap_grid_dim_x_with_yz_blocks(
+          num_segments,
+          threads_per_block,
+          blocks_per_segment,
+          at::cuda::getCurrentCUDAStream()),
+      static_cast<uint32_t>(blocks_per_segment));
 
   FBGEMM_DISPATCH_ALL_TYPES(
       values.scalar_type(), "_segment_sum_csr_cuda_1", [&] {
