@@ -108,6 +108,9 @@ function(fbgemm_get_warning_flags)
     -Wduplicate-enum
     -Wconditional-uninitialized
     -Wconstant-conversion
+    # Clang enables this by default; _cc_common's -Werror already makes it
+    # fatal. Buck needs -Werror= to override fbcode's global demotion.
+    -Wpotentially-evaluated-expression
     -Wundefined-var-template
     # This flag finds code that only clang accepts. It protects the gcc
     # builds.
