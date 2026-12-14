@@ -88,7 +88,7 @@ jobs:
       repo-ref: ${{ (github.event_name == 'schedule' && 'nightly') || github.ref }}
       pytorch-channel-version: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.pytorch-channel-version) || 'nightly' }}
       publish-to-pypi: ${{ (github.event_name == 'schedule') || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish-to-pypi == 'true') }}
-      cuda-version-publish: 13.0.2
+      cuda-version-publish: 13.2.2
       extra-env: >-
         {
           "ENFORCE_CUDA_DEVICE": 1
