@@ -691,6 +691,20 @@ std::string KVTensorWrapper::serialize() const {
   return json_serialized.dump();
 }
 
+bool KVTensorWrapper::has_stable_checkpoint_snapshot() const {
+  // Hard-link views retain the copy path: staging owns their directory
+  // cleanup, which can be later than the uploader's lifetime.
+  if (readonly_db_ || !snapshot_handle_ || !snapshot_handle_->handle ||
+      checkpoint_handle_ || sorted_indices_.has_value() || row_offset_ < 0) {
+    return false;
+  }
+  const auto* db = rocksdb_for_serialization_
+      ? rocksdb_for_serialization_.get()
+      : dynamic_cast<const EmbeddingRocksDB*>(db_.get());
+  return db != nullptr && db == snapshot_handle_->db.get() &&
+      db->has_deterministic_cold_rows();
+}
+
 void KVTensorWrapper::delete_rocksdb_checkpoint_dir() const {
   std::scoped_lock lock(mtx);
   if (readonly_db_ != nullptr) {

@@ -134,6 +134,10 @@ std::vector<std::string> KVTensorWrapper::get_kvtensor_serializable_metadata()
   FBEXCEPTION("Not implemented");
 }
 
+bool KVTensorWrapper::has_stable_checkpoint_snapshot() const {
+  return false;
+}
+
 void KVTensorWrapper::delete_rocksdb_checkpoint_dir() const {
   FBEXCEPTION("Not implemented");
 }

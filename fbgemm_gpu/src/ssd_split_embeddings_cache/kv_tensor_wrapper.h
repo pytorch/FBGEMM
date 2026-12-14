@@ -162,6 +162,10 @@ class KVTensorWrapper : public torch::jit::CustomClassHolder {
   void deserialize(const std::string& serialized);
 
   std::vector<std::string> get_kvtensor_serializable_metadata() const;
+  // A retained DB snapshot is usable without a local copy only when its
+  // row mapping is fixed and missing rows are deterministic.
+  bool has_stable_checkpoint_snapshot() const;
+
   void delete_rocksdb_checkpoint_dir() const;
   friend void to_json(json& j, const KVTensorWrapper& kvt);
   friend void from_json(const json& j, KVTensorWrapper& kvt);
