@@ -841,6 +841,60 @@ class KVEmbeddingCudaTest(TestCase):
     num_embeddings = 100
     dim = 128
 
+    def test_get_embeddings_with_hits_on_cuda(self) -> None:
+        modes = [(0, False), (256, False)]
+        if not _ROCM:
+            modes.append((256, True))
+        device = torch.accelerator.current_accelerator()
+        for hbm_rows, direct in modes:
+            with self.subTest(hbm_rows=hbm_rows, direct=direct):
+                cache = torch.classes.fbgemm.DramKVEmbeddingInferenceWrapper(
+                    1, 0.0, 0.0, True
+                )
+                cache.init(
+                    [(16, 128, SparseType.INT4.as_int())],
+                    8,
+                    4,
+                    torch.tensor([0, 16], dtype=torch.int64),
+                )
+                cache.set_hbm_cache_rows(hbm_rows)
+                cache.set_hbm_cache_fused_lookup(direct)
+                cache.set_hbm_cache_fused_admission(direct)
+                cache.set_hbm_cache_direct_output(direct)
+                row_bytes = cache.get_lookup_row_bytes()
+                keys = torch.tensor([1, 2], dtype=torch.int64)
+                stored = torch.tensor([21, 42], dtype=torch.uint8).unsqueeze(1)
+                cache.set_embeddings(keys, stored.expand(-1, row_bytes).contiguous())
+                if hbm_rows:
+                    cache.get_embeddings(keys[:1].to(device))
+
+                mixed = torch.tensor([1, 3, 2, 3, 1], dtype=torch.int64, device=device)
+                before = cache.get_hbm_cache_direct_output_stats()[0]
+                rows, hits = cache.get_embeddings_with_hits(mixed)
+                self.assertEqual(
+                    cache.get_hbm_cache_direct_output_stats()[0] - before, int(direct)
+                )
+                torch.testing.assert_close(
+                    hits, torch.tensor([True, False, True, False, True], device=device)
+                )
+                torch.testing.assert_close(rows, cache.get_embeddings(mixed))
+                torch.testing.assert_close(
+                    rows[:, :row_bytes],
+                    torch.tensor([21, 0, 42, 0, 21], dtype=torch.uint8, device=device)
+                    .unsqueeze(1)
+                    .expand(-1, row_bytes),
+                )
+
+                backend_misses = cache.get_hbm_cache_stats()[1]
+                all_found = keys.repeat(2).to(device)
+                rows, hits = cache.get_embeddings_with_hits(all_found)
+                self.assertEqual(cache.get_hbm_cache_stats()[1], backend_misses)
+                torch.testing.assert_close(hits, torch.ones_like(hits))
+                torch.testing.assert_close(rows, cache.get_embeddings(all_found))
+                _, empty_hits = cache.get_embeddings_with_hits(mixed[:0])
+                self.assertEqual(empty_hits.numel(), 0)
+                self.assertEqual(empty_hits.dtype, torch.bool)
+
     def test_int8_unpooled_cache_rows_and_outputs_are_byte_exact(self) -> None:
         reference, kv = _cuda_kv_with_reference(
             1, 128, 128, weight_ty=SparseType.INT8, pooling_mode=PoolingMode.NONE

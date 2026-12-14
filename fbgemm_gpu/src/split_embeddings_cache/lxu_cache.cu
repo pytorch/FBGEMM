@@ -47,6 +47,25 @@ __device__ __forceinline__ int64_t kv_hbm_direct_source_row(
   return rank >= 0 && rank < num_inputs ? rank : kKvDirectBadMapping;
 }
 
+__global__
+__launch_bounds__(kMaxThreads) void kv_hbm_cache_merge_direct_hits_kernel(
+    const int32_t* __restrict__ miss_slots,
+    const int32_t* __restrict__ miss_rank,
+    const bool* __restrict__ backend_hits,
+    bool* __restrict__ hits,
+    int64_t num_keys,
+    int64_t num_ranks,
+    int64_t num_misses) {
+  const int64_t first =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t index = first; index < num_keys; index += stride) {
+    const auto rank = kv_hbm_direct_source_row(
+        miss_slots, miss_rank, index, num_ranks, num_misses);
+    hits[index] = rank == kKvDirectHit || (rank >= 0 && backend_hits[rank]);
+  }
+}
+
 __device__ __forceinline__ int64_t
 kv_hbm_cache_set(int64_t key, int64_t num_sets) {
   uint64_t mixed = static_cast<uint64_t>(key ^ (key >> 31));
@@ -863,6 +882,43 @@ void kv_hbm_check_direct_output(
 }
 
 } // namespace
+
+DLL_PUBLIC Tensor kv_hbm_cache_merge_direct_hits_cuda(
+    const Tensor& miss_slots,
+    const Tensor& miss_rank,
+    const Tensor& backend_hits) {
+  TENSORS_ON_SAME_CUDA_GPU_IF_NOT_OPTIONAL(miss_slots, miss_rank, backend_hits);
+  TORCH_CHECK(
+      miss_slots.dim() == 1 && miss_slots.scalar_type() == at::kInt &&
+          miss_slots.is_contiguous() && miss_rank.dim() == 1 &&
+          miss_rank.scalar_type() == at::kInt && miss_rank.is_contiguous() &&
+          backend_hits.dim() == 1 && backend_hits.scalar_type() == at::kBool &&
+          backend_hits.is_contiguous(),
+      "KV HBM hit merge requires int32 miss-slot and rank mappings and bool backend hits");
+  CUDA_DEVICE_GUARD(miss_slots);
+  const auto num_keys = miss_slots.numel();
+  auto hits = at::empty({num_keys}, backend_hits.options());
+  if (num_keys == 0) {
+    return hits;
+  }
+  const auto blocks = std::min<int64_t>(
+      div_round_up(num_keys, kMaxThreads),
+      get_max_thread_blocks_for_cache_kernels_());
+  FBGEMM_LAUNCH_KERNEL(
+      kv_hbm_cache_merge_direct_hits_kernel,
+      dim3(blocks),
+      dim3(kMaxThreads),
+      0,
+      at::cuda::getCurrentCUDAStream(),
+      miss_slots.const_data_ptr<int32_t>(),
+      miss_rank.const_data_ptr<int32_t>(),
+      backend_hits.const_data_ptr<bool>(),
+      hits.data_ptr<bool>(),
+      num_keys,
+      miss_rank.numel(),
+      backend_hits.numel());
+  return hits;
+}
 
 DLL_PUBLIC Tensor kv_hbm_cache_pad_output_cuda(
     const Tensor& input_rows,
