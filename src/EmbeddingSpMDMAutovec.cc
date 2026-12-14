@@ -1407,6 +1407,8 @@ EmbeddingSpMDMKernel<InType, IndexType, OffsetType, OutType> make_spmdm_generic(
   };
 }
 
+#ifdef FBGEMM_MORE_SPECIALIZATION
+
 // Builds a kernel with the block size baked in as a compile-time constant
 // (NTTP), together with the booleans that every FBGEMM_MORE_SPECIALIZATION
 // variant pins. With a known block size the inner loops have a fixed trip
@@ -1534,6 +1536,8 @@ try_spmdm_fixed_block_size(
   return kernel;
 }
 
+#endif // FBGEMM_MORE_SPECIALIZATION
+
 } // namespace
 
 template <
@@ -1623,6 +1627,8 @@ static constexpr int64_t stride_SpMDMNBitWith(
   constexpr size_t scale_bias_size = 2 * sizeof(float16);
   return div_up(block_size, num_elem_per_byte) + scale_bias_size;
 }
+
+#ifdef FBGEMM_MORE_SPECIALIZATION
 
 namespace {
 
@@ -1731,6 +1737,8 @@ try_nbit_fixed_block_size(
 }
 
 } // namespace
+
+#endif // FBGEMM_MORE_SPECIALIZATION
 
 template <
     bool HasWeight,
