@@ -207,7 +207,12 @@ __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_no
     Tensor output;
 
     SparseType o_dtype = static_cast<SparseType>(output_dtype);
-    TORCH_CHECK(o_dtype == SparseType::FP32 || o_dtype == SparseType::FP16 || o_dtype == SparseType::BF16 || o_dtype == SparseType::INT8);
+    {%- if not nobag %}
+    TORCH_CHECK(o_dtype == SparseType::FP32 || o_dtype == SparseType::FP16 || o_dtype == SparseType::BF16 || o_dtype == SparseType::INT8,
+        "unsupported output dtype for the pooled kernel. INT4 output is sequence (nobag) only, as it is on CPU");
+    {%- else %}
+    TORCH_CHECK(o_dtype == SparseType::FP32 || o_dtype == SparseType::FP16 || o_dtype == SparseType::BF16 || o_dtype == SparseType::INT8 || o_dtype == SparseType::INT4);
+    {%- endif %}
 
     {%- if not nobag %}
     const int output_qparams_bytes = 8;
@@ -225,12 +230,20 @@ __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_no
     {%- else %}
     // TODO: Change to use half to match CPU/Meta implementation
     const int output_qparams_bytes = 8; // using float for scale and bias
+    const int kINT4QparamsElems = 8; // scale + bias takes 4 bytes, which are 8 int4 elements
     int64_t adjusted_D = D;
     if (o_dtype == SparseType::INT8) {
         adjusted_D += output_qparams_bytes;
+    } else if (o_dtype == SparseType::INT4) {
+        adjusted_D += kINT4QparamsElems;
     }
 
-    if (total_L == 0) {
+    // at::zeros cannot fill a kQUInt4x2 tensor -- aten::zero_ has no
+    // QuantizedCUDA kernel -- so INT4 output always comes from at::empty. That
+    // is safe for the same reason it is for the dequantising kernels below:
+    // int4_sequence_output_gather_cuda writes every output row, and a pruned
+    // (-1) index gets a zero row rather than being skipped.
+    if (total_L == 0 && o_dtype != SparseType::INT4) {
       output = at::zeros({total_L, adjusted_D}, dev_weights.options().dtype(getScalarType(o_dtype)));
     } else {
       output = at::empty({total_L, adjusted_D}, dev_weights.options().dtype(getScalarType(o_dtype)));
@@ -296,6 +309,39 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
     CUDA_DEVICE_GUARD(dev_weights);
 
     {{- construct_and_return_output_tensor() }}
+
+    {%- if nobag %}
+    if (o_dtype == SparseType::INT4) {
+      // int4 -> int4 is a gather of whole stored rows, so it bypasses the
+      // dequantise/accumulate kernels below entirely. The CPU kernel restricts
+      // it to all-INT4 tables (fbgemm's nbit_embedding_sanity_check); check the
+      // same thing here, off the max_*_D the caller already computed, so that
+      // no weights_tys read has to come back from the device.
+      TORCH_CHECK(
+          max_int4_D == D && max_int2_D == 0 && max_int8_D == 0 &&
+              max_float8_D == 0 && max_float16_D == 0 && max_float32_D == 0,
+          "INT4 output requires every table to hold INT4 weights of dimension ",
+          D,
+          ", matching the CPU kernel. Got max_int2_D ", max_int2_D,
+          ", max_int4_D ", max_int4_D,
+          ", max_int8_D ", max_int8_D,
+          ", max_float8_D ", max_float8_D,
+          ", max_float16_D ", max_float16_D,
+          ", max_float32_D ", max_float32_D);
+      return nbit::int4_sequence_output_gather_cuda(
+          dev_weights,
+          uvm_weights,
+          weights_placements,
+          weights_offsets,
+          D,
+          indices,
+          offsets,
+          row_alignment,
+          lxu_cache_weights,
+          lxu_cache_locations,
+          output);
+    }
+    {%- endif %}
 
     constexpr int32_t kWarpsPerBlock = 4;
     const auto warp_size = kWarpSizeHost();
