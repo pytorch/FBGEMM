@@ -131,6 +131,7 @@ def execute_backward_adagrad(  # noqa C901
     #       so we have to limit (T * B * L * D)!
     assume(not use_cpu or T * B * L * D <= 1024)
     assume(not (use_cpu and weights_precision == SparseType.FP16))
+    assume(not (use_cpu and output_dtype == SparseType.BF16))
     # max_norm is only applicable to EXACT_ROWWISE_ADAGRAD GPU version
     assume(max_norm == 0.0 or (not use_cpu and row_wise))
 
