@@ -132,6 +132,9 @@ jobs:
   # Download the built artifact from GHA, test on GPU, and push to PyPI
   test_and_publish_artifact:
     if: ${{ github.repository_owner == 'pytorch' }}
+    # PYPI_TOKEN is a secret of the pypi environment, which only main and the
+    # release branches can use. Only the run that publishes enters it.
+    environment: ${{ ((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_to_pypi == 'true')) && matrix.compiler == 'gcc') && 'pypi' || '' }}
     runs-on: ${{ matrix.host-machine.instance }}
     container:
       image: almalinux:9
