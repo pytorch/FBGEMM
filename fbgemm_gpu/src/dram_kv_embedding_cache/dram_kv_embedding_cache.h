@@ -2059,7 +2059,7 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                 int64_t local_write_allocate_total_duration = 0;
                 int64_t local_write_lookup_cache_total_duration = 0;
                 int64_t local_write_acquire_lock_duration = 0;
-                int64_t local_write_cache_miss = 0;
+                int64_t local_write_cache_hit = 0;
                 FBGEMM_DISPATCH_INTEGRAL_TYPES(
                     indices.scalar_type(),
                     "dram_set_kv_feature_score_metadata",
@@ -2072,7 +2072,7 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                      &local_write_allocate_total_duration,
                      &local_write_lookup_cache_total_duration,
                      &local_write_acquire_lock_duration,
-                     &local_write_cache_miss] {
+                     &local_write_cache_hit] {
                       using index_t = scalar_t;
                       CHECK(indices.is_contiguous());
                       CHECK(engege_rates.is_contiguous());
@@ -2101,7 +2101,11 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                             feature_score_evict_
                                 ->update_feature_score_statistics(
                                     block, engege_rate, shard_id, false);
-                            local_write_cache_miss += 1;
+                            local_write_cache_hit += 1;
+                          } else if (disable_random_init_) {
+                            // Embedding cache mode creates rows only through
+                            // enrichment writes.
+                            continue;
                           } else {
                             // Key doesn't exist, allocate new block and
                             // insert.
@@ -2126,7 +2130,7 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
                     local_write_allocate_total_duration,
                     local_write_lookup_cache_total_duration,
                     local_write_acquire_lock_duration,
-                    local_write_cache_miss};
+                    local_write_cache_hit};
               }));
     }
     return folly::collect(std::move(futures))
@@ -2143,15 +2147,15 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
           int64_t write_allocate_total_duration = 0;
           int64_t write_lookup_cache_total_duration = 0;
           int64_t write_acquire_lock_total_duration = 0;
-          int64_t write_cache_miss = 0;
+          int64_t write_cache_hit = 0;
           for (
-              const auto& [updated_ids, allocate_dur, lookup_cache_dur, acquire_lock_dur, cache_miss] :
+              const auto& [updated_ids, allocate_dur, lookup_cache_dur, acquire_lock_dur, cache_hit] :
               results) {
             total_updated_ids += updated_ids;
             write_allocate_total_duration += allocate_dur;
             write_lookup_cache_total_duration += lookup_cache_dur;
             write_acquire_lock_total_duration += acquire_lock_dur;
-            write_cache_miss += cache_miss;
+            write_cache_hit += cache_hit;
           }
           auto duration = perf_now_usec() - start_ts;
           metadata_write_total_duration_ += duration;
@@ -2161,8 +2165,7 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
               write_lookup_cache_total_duration / num_shards_;
           metadata_write_acquire_lock_avg_duration_ +=
               write_acquire_lock_total_duration / num_shards_;
-          metadata_write_cache_miss_avg_count_ +=
-              write_cache_miss / num_shards_;
+          metadata_write_cache_hit_avg_count_ += write_cache_hit / num_shards_;
 
           LOG(INFO)
               << "[DRAM KV][Feature Score Eviction]Total updated IDs across all shards: "
@@ -7438,8 +7441,8 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
           metadata_write_lookup_cache_avg_duration_.exchange(reset_val);
       auto metadata_write_acquire_lock_avg_duration =
           metadata_write_acquire_lock_avg_duration_.exchange(reset_val);
-      auto metadata_write_cache_miss_avg_count =
-          metadata_write_cache_miss_avg_count_.exchange(reset_val);
+      auto metadata_write_cache_hit_avg_count =
+          metadata_write_cache_hit_avg_count_.exchange(reset_val);
       auto read_metadata_total_duration =
           read_metadata_total_duration_.exchange(reset_val);
       auto read_metadata_sharding_total_duration =
@@ -7523,7 +7526,7 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
       ret[26] = metadata_write_allocate_avg_duration / d_interval;
       ret[27] = metadata_write_lookup_cache_avg_duration / d_interval;
       ret[28] = metadata_write_acquire_lock_avg_duration / d_interval;
-      ret[29] = metadata_write_cache_miss_avg_count / d_interval;
+      ret[29] = metadata_write_cache_hit_avg_count / d_interval;
 
       ret[30] = read_metadata_total_duration / d_interval;
       ret[31] = read_metadata_sharding_total_duration / d_interval;
@@ -7792,7 +7795,7 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
   std::atomic<int64_t> metadata_write_allocate_avg_duration_{0};
   std::atomic<int64_t> metadata_write_lookup_cache_avg_duration_{0};
   std::atomic<int64_t> metadata_write_acquire_lock_avg_duration_{0};
-  std::atomic<int64_t> metadata_write_cache_miss_avg_count_{0};
+  std::atomic<int64_t> metadata_write_cache_hit_avg_count_{0};
 
   std::atomic<int64_t> bwd_l1_cnflct_miss_write_total_duration_{0};
   std::atomic<int64_t> bwd_l1_cnflct_miss_write_allocate_avg_duration_{0};
