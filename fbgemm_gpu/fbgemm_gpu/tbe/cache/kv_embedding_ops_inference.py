@@ -56,6 +56,8 @@ class KVEmbeddingInference(IntNBitTableBatchedEmbeddingBagsCodegen):
     """
 
     __constants__ = [
+        "enable_cache_hit_reporting",
+        "_is_unpooled",
         "use_packed_int4_rows",
         "use_grouped_int4_rows",
         "kv_int4_logical_row_alignment",
@@ -99,6 +101,7 @@ class KVEmbeddingInference(IntNBitTableBatchedEmbeddingBagsCodegen):
         # dims (fbgemm.FloatOrHalfToGroupedInt4E4M3); lookups decode the rows to
         # FP16, which the kernel then reads as FP16 tables.
         grouped_int4_group_size: int = 0,
+        enable_cache_hit_reporting: bool = False,
     ) -> None:  # noqa C901  # tuple of (rows, dims,)
         super().__init__(
             # pyre-fixme[6]: Type-identity mismatch on EmbeddingLocation between shell
@@ -165,6 +168,8 @@ class KVEmbeddingInference(IntNBitTableBatchedEmbeddingBagsCodegen):
             )
         self.decoded_weight_ty: int = SparseType.FP16.as_int()
         self.embedding_cache_mode: bool = embedding_cache_mode
+        self.enable_cache_hit_reporting: bool = enable_cache_hit_reporting
+        self._is_unpooled: bool = pooling_mode == PoolingMode.NONE
 
         num_shards = 32
         uniform_init_lower: float = -0.01
@@ -337,12 +342,67 @@ class KVEmbeddingInference(IntNBitTableBatchedEmbeddingBagsCodegen):
 
         return linearized_indices
 
+    def _lookup_kv_rows_with_hits(self, indices: Tensor) -> tuple[Tensor, Tensor]:
+        if self.enable_cache_hit_reporting:
+            return self.kv_embedding_cache.get_embeddings_with_hits(indices)
+        raise RuntimeError("Cache hit status requires an enabled KV embedding")
+
+    def _lookup_kv_rows(
+        self, indices: Tensor, include_cache_hits: bool
+    ) -> tuple[Tensor, Tensor | None]:
+        if include_cache_hits:
+            rows, hits = self._lookup_kv_rows_with_hits(indices)
+            return rows, hits
+        return self.kv_embedding_cache.get_embeddings(indices), None
+
     def forward(
         self,
         indices: Tensor,
         offsets: Tensor,
         per_sample_weights: Tensor | None = None,
     ) -> Tensor:
+        output, _ = self._forward_lookup(indices, offsets, per_sample_weights, False)
+        return output
+
+    @torch.jit.export
+    def forward_with_cache_hits(
+        self,
+        indices: Tensor,
+        offsets: Tensor,
+        per_sample_weights: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Return the embedding rows and a separate uint8 column of KV hit flags.
+
+        Before KV initialization, lookups use the resident weights and report zero hits.
+        """
+        if not torch.jit.is_scripting():
+            if isinstance(indices, torch.fx.Proxy):
+                result = indices.tracer.create_proxy(
+                    "call_method",
+                    "forward_with_cache_hits",
+                    (self,),
+                    {
+                        "indices": indices,
+                        "offsets": offsets,
+                        "per_sample_weights": per_sample_weights,
+                    },
+                )
+                return result[0], result[1]
+        if not self._is_unpooled:
+            raise ValueError("Cache hit status requires an unpooled KV embedding")
+        output, hits = self._forward_lookup(indices, offsets, per_sample_weights, True)
+        if hits is None:
+            hits = torch.zeros_like(output[:, 0], dtype=torch.uint8)
+        # The predictor's CUDA sequence reorder kernels accept byte tensors.
+        return output, hits.to(dtype=torch.uint8).unsqueeze(1)
+
+    def _forward_lookup(
+        self,
+        indices: Tensor,
+        offsets: Tensor,
+        per_sample_weights: Tensor | None,
+        include_cache_hits: bool,
+    ) -> tuple[Tensor, Tensor | None]:
         assert (
             self.weight_initialized
         ), "weight needs to be initialized before forward function"
@@ -358,6 +418,7 @@ class KVEmbeddingInference(IntNBitTableBatchedEmbeddingBagsCodegen):
         weights_tys = self.weights_tys
         max_int4_D = self.max_int4_D
         max_float16_D = self.max_float16_D
+        hits: Tensor | None = None
 
         if self.kv_embedding_cache_initialized:
             indices = self.linearize_cache_indices(
@@ -365,7 +426,7 @@ class KVEmbeddingInference(IntNBitTableBatchedEmbeddingBagsCodegen):
                 offsets,
             )
 
-            weights = self.kv_embedding_cache.get_embeddings(indices)
+            weights, hits = self._lookup_kv_rows(indices, include_cache_hits)
             if self.use_grouped_int4_rows:
                 weights = torch.ops.fbgemm.GroupedInt4E4M3ToHalf(
                     weights,
@@ -383,7 +444,7 @@ class KVEmbeddingInference(IntNBitTableBatchedEmbeddingBagsCodegen):
                 indices, offsets
             )
 
-        return torch.ops.fbgemm.int_nbit_split_embedding_codegen_lookup_function(
+        output = torch.ops.fbgemm.int_nbit_split_embedding_codegen_lookup_function(
             dev_weights=weights,
             uvm_weights=self.weights_uvm,
             weights_placements=self.weights_placements,
@@ -408,6 +469,7 @@ class KVEmbeddingInference(IntNBitTableBatchedEmbeddingBagsCodegen):
             fp8_exponent_bits=self.fp8_exponent_bits,
             fp8_exponent_bias=self.fp8_exponent_bias,
         )
+        return output, hits
 
     def fill_random_weights(self) -> None:
         """
