@@ -99,6 +99,9 @@ class FeatureGateName(Enum):
 
     TBE_CUDA_INFERENCE_NOBAG_LONG_L = auto()
 
+    # Use four-lane groups in the CUDA V2 prefetch bounds check for short bags
+    BOUNDS_CHECK_PREFETCH_FOUR_LANE = auto()
+
     def is_enabled(self) -> bool:
         return FeatureGate.is_enabled(self)
 
