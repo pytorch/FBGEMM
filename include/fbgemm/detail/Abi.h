@@ -14,9 +14,7 @@
 
 #include "fbgemm/FbgemmBuild.h"
 
-namespace fbgemm {
-
-namespace detail {
+namespace fbgemm::detail {
 
 template <typename Stripped, bool Const, bool Noexcept>
 struct AbiSignatureFacts {
@@ -44,20 +42,18 @@ template <typename Ret, typename... Args>
 struct AbiSignature<Ret(Args...) const noexcept>
     : AbiSignatureFacts<Ret(Args...), /*Const=*/true, /*Noexcept=*/true> {};
 
-} // namespace detail
-
 // AbiCallback - a utility that allows to pass a reference to a callable
 // through an abi boundary (to different compiler flags) safely.
 template <
     typename Signature,
-    typename = typename detail::AbiSignature<Signature>::StrippedSignature>
+    typename = typename AbiSignature<Signature>::StrippedSignature>
 class AbiCallbackBase;
 
 template <typename Signature, typename Ret, typename... Args>
 class AbiCallbackBase<Signature, Ret(Args...)> {
  public:
   virtual Ret operator()(Args... args) const
-      noexcept(detail::AbiSignature<Signature>::kNoexcept) = 0;
+      noexcept(AbiSignature<Signature>::kNoexcept) = 0;
 
  protected:
   ~AbiCallbackBase() = default;
@@ -68,13 +64,13 @@ inline namespace FBGEMM_ABI_NAMESPACE {
 template <
     typename Signature,
     typename F,
-    typename = typename detail::AbiSignature<Signature>::StrippedSignature>
+    typename = typename AbiSignature<Signature>::StrippedSignature>
 class AbiCallback;
 
 template <typename Signature, typename F, typename Ret, typename... Args>
 class AbiCallback<Signature, F, Ret(Args...)> final
     : public AbiCallbackBase<Signature> {
-  using Traits = detail::AbiSignature<Signature>;
+  using Traits = AbiSignature<Signature>;
   using Callable = std::conditional_t<Traits::kConst, const F, F>;
 
   static_assert(
@@ -103,4 +99,4 @@ AbiCallback<Signature, std::remove_reference_t<F>> abiCallback(
 
 } // namespace FBGEMM_ABI_NAMESPACE
 
-} // namespace fbgemm
+} // namespace fbgemm::detail

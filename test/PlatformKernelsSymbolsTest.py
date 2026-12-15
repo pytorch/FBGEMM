@@ -16,8 +16,8 @@ ALLOWED: set[str] = {
     # exception handling code. We believe this to be safe to compile with the
     # wrong flags.
     "DW.ref.__gxx_personality_v0",
-    "_ZTIN6fbgemm23PlatformSpecificKernelsE",
-    "_ZTSN6fbgemm23PlatformSpecificKernelsE",
+    "_ZTIN6fbgemm6detail23PlatformSpecificKernelsE",
+    "_ZTSN6fbgemm6detail23PlatformSpecificKernelsE",
 }
 
 
