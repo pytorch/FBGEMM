@@ -17,9 +17,29 @@
 {% if is_rocm and nobag and not weighted %}
 #include <string_view>
 {% endif %}
+{% if not nobag %}
+#include <cstdlib>
+#include <string_view>
+{% endif %}
 
 using namespace fbgemm_gpu;
 using Tensor = at::Tensor;
+
+{% if not nobag %}
+namespace {
+
+// FBGEMM_TBE_NBIT_FP32_DEQUANT=1: FP32-output lookups dequantize INT8 and INT4
+// rows in fp32 like the CPU kernels, which gives bit-identical outputs.
+bool nbit_fp32_dequant_enabled() {
+  static const bool enabled = [] {
+    const char* const value = std::getenv("FBGEMM_TBE_NBIT_FP32_DEQUANT");
+    return value != nullptr && std::string_view(value) == "1";
+  }();
+  return enabled;
+}
+
+} // namespace
+{% endif %}
 
 namespace nbit {
 
@@ -52,7 +72,7 @@ __global__ void
   same generated source file.
 */
 {%- for emb_weight_type in ["FP32", "FP16", "FP8", "INT8", "INT4", "INT2"] %}
-template<typename index_t, typename output_t, size_t OutputRowsPerThread, size_t WarpsPerBlock, size_t InputRowsInFlight, size_t MinNum128BRows, size_t MaxNum128BRows, bool DeviceOnly, bool PackedMode>
+template<typename index_t, typename output_t, size_t OutputRowsPerThread, size_t WarpsPerBlock, size_t InputRowsInFlight, size_t MinNum128BRows, size_t MaxNum128BRows, bool DeviceOnly, bool PackedMode, bool Fp32Dequant>
 __launch_bounds__(WarpsPerBlock * kWarpSize)
 __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{{ wdesc }}_kernel_small_L(
   const pta::PackedTensorAccessor64<uint8_t, 1, at::RestrictPtrTraits> dev_weights,
@@ -94,10 +114,13 @@ __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_no
     #ifdef X
     #undef X
     #endif
+    #ifdef X_LAUNCH
+    #undef X_LAUNCH
+    #endif
 
-    #define X(DeviceOnly, PackedMode, OutputRowsPerThread, InputRowsInFlight, MinNum128BRows, MaxNum128BRows) \
+    #define X_LAUNCH(Fp32Dequant, DeviceOnly, PackedMode, OutputRowsPerThread, InputRowsInFlight, MinNum128BRows, MaxNum128BRows) \
       FBGEMM_LAUNCH_KERNEL( \
-        ({{ func_name }}<index_t, output_t, OutputRowsPerThread, kWarpsPerBlock, InputRowsInFlight, MinNum128BRows, MaxNum128BRows, DeviceOnly, PackedMode>), \
+        ({{ func_name }}<index_t, output_t, OutputRowsPerThread, kWarpsPerBlock, InputRowsInFlight, MinNum128BRows, MaxNum128BRows, DeviceOnly, PackedMode, Fp32Dequant>), \
         utils::cuda::cap_grid_dim_x( \
             nbit::div_round_up(T * nbit::div_round_up(B, num_packed_bags * OutputRowsPerThread), kWarpsPerBlock), \
             warp_size * kWarpsPerBlock, \
@@ -134,6 +157,21 @@ __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_no
         PTA_B(lxu_cache_weights, uint8_t, 2, 64), \
         PTA_B(lxu_cache_locations, int32_t, 1, 32) \
       );
+
+    {%- if emb_weight_type in ["INT8", "INT4"] and not nobag %}
+    #define X(...) \
+      if constexpr (std::is_same_v<output_t, float>) { \
+        if (nbit_fp32_dequant_enabled()) { \
+          X_LAUNCH(true, __VA_ARGS__) \
+        } else { \
+          X_LAUNCH(false, __VA_ARGS__) \
+        } \
+      } else { \
+        X_LAUNCH(false, __VA_ARGS__) \
+      }
+    {%- else %}
+    #define X(...) X_LAUNCH(false, __VA_ARGS__)
+    {%- endif %}
 {%- endmacro %}
 
 {%- macro launch_cuda_long_l(weight_type, dimension, lanes_per_row, blocks_per_sm) %}

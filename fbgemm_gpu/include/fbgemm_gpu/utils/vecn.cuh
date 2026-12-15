@@ -349,6 +349,64 @@ __forceinline__ __device__ float8 accumulate_weighted_packed_int4(
   return acc;
 }
 
+// The fp32 dequantize-accumulate step of the fbgemm CPU TBE kernels
+// (EmbeddingSpMDM8Bit_Sve, Dequant4bitToF32): a bag's first row gives
+// fma(q, scale, bias), each later row fma(q, scale, acc + bias). scale_bias
+// holds (scale, bias) already multiplied by the per-sample weight. nvcc never
+// merges __fadd_rn into an FMA, so every rounding matches the CPU's.
+__forceinline__ __device__ float dequantize_accumulate_fp32(
+    float acc,
+    uint32_t q,
+    float2 scale_bias,
+    bool first_row) {
+  return __fmaf_rn(
+      static_cast<float>(q),
+      scale_bias.x,
+      first_row ? scale_bias.y : __fadd_rn(acc, scale_bias.y));
+}
+
+// Unlike the fp16 paths above, these dequantize in element order, so the
+// accumulators end up in the same layout.
+__forceinline__ __device__ float4 accumulate_packed_int8_fp32(
+    float4 acc,
+    uint32_t packedVals,
+    float2 scale_bias,
+    bool first_row) {
+  acc.x = dequantize_accumulate_fp32(
+      acc.x, packedVals & 0xFF, scale_bias, first_row);
+  acc.y = dequantize_accumulate_fp32(
+      acc.y, (packedVals >> 8) & 0xFF, scale_bias, first_row);
+  acc.z = dequantize_accumulate_fp32(
+      acc.z, (packedVals >> 16) & 0xFF, scale_bias, first_row);
+  acc.w = dequantize_accumulate_fp32(
+      acc.w, packedVals >> 24, scale_bias, first_row);
+  return acc;
+}
+
+__forceinline__ __device__ float8 accumulate_packed_int4_fp32(
+    float8 acc,
+    uint32_t packedVals,
+    float2 scale_bias,
+    bool first_row) {
+  acc.vals[0].x = dequantize_accumulate_fp32(
+      acc.vals[0].x, packedVals & 0xF, scale_bias, first_row);
+  acc.vals[0].y = dequantize_accumulate_fp32(
+      acc.vals[0].y, (packedVals >> 4) & 0xF, scale_bias, first_row);
+  acc.vals[0].z = dequantize_accumulate_fp32(
+      acc.vals[0].z, (packedVals >> 8) & 0xF, scale_bias, first_row);
+  acc.vals[0].w = dequantize_accumulate_fp32(
+      acc.vals[0].w, (packedVals >> 12) & 0xF, scale_bias, first_row);
+  acc.vals[1].x = dequantize_accumulate_fp32(
+      acc.vals[1].x, (packedVals >> 16) & 0xF, scale_bias, first_row);
+  acc.vals[1].y = dequantize_accumulate_fp32(
+      acc.vals[1].y, (packedVals >> 20) & 0xF, scale_bias, first_row);
+  acc.vals[1].z = dequantize_accumulate_fp32(
+      acc.vals[1].z, (packedVals >> 24) & 0xF, scale_bias, first_row);
+  acc.vals[1].w = dequantize_accumulate_fp32(
+      acc.vals[1].w, packedVals >> 28, scale_bias, first_row);
+  return acc;
+}
+
 __forceinline__ __device__ float_16
 accumulate_packed_int2(float_16 acc, uint32_t packedVals, __half2 shift_scale) {
   half16 res = dequantize_permuted_int2(packedVals, shift_scale);
@@ -940,6 +998,12 @@ struct VecNT<4, PrimitiveType::INT> {
     acc = accumulate_packed_int8(acc, v, shift_scale);
   }
 
+  // acc <- acc + a, dequantized in fp32 (see dequantize_accumulate_fp32)
+  DEVICE_INLINE void
+  add_fp32_dequant(uint32_t v, float2 scale_bias, bool first_row) {
+    acc = accumulate_packed_int8_fp32(acc, v, scale_bias, first_row);
+  }
+
   // acc <- acc * a
   DEVICE_INLINE void mul(float a) {
     acc.x *= a;
@@ -1125,6 +1189,12 @@ struct VecNT<8, PrimitiveType::INT> {
   // acc <- acc + a
   DEVICE_INLINE void add(uint32_t v, half2 shift_scale) {
     acc = accumulate_packed_int4(acc, v, shift_scale);
+  }
+
+  // acc <- acc + a, dequantized in fp32 (see dequantize_accumulate_fp32)
+  DEVICE_INLINE void
+  add_fp32_dequant(uint32_t v, float2 scale_bias, bool first_row) {
+    acc = accumulate_packed_int4_fp32(acc, v, scale_bias, first_row);
   }
 
   // acc <- acc * a
