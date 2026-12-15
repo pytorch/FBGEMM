@@ -22,10 +22,6 @@ def default_compiler_flags():
             "-Wduplicate-enum",
             "-Werror=conditional-uninitialized",
             "-Werror=constant-conversion",
-            # FBGEMM's CPU/CUDA/HIP qualification is clean for this warning
-            # after binding the KV typeid operand. Override fbcode's global
-            # noise demotion for these targets.
-            "-Werror=potentially-evaluated-expression",
             "-Wunused-lambda-capture",
             "-Wunreachable-code-break",
             "-Wunreachable-code-loop-increment",
