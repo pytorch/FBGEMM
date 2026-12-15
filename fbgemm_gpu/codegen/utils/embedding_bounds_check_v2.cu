@@ -13,7 +13,15 @@
 
 using namespace fbgemm_gpu;
 
-template <typename index_t, bool vbe, BoundsCheckMode bounds_check_mode>
+// narrow_groups selects the CUDA variant for groups narrower than a warp
+// (BOUNDS_CHECK_PREFETCH_FOUR_LANE). Without it the kernel is unchanged, so
+// turning the gate off restores the previous code, not just the previous
+// launch shape.
+template <
+    typename index_t,
+    bool vbe,
+    BoundsCheckMode bounds_check_mode,
+    bool narrow_groups = false>
 __global__ __launch_bounds__(kMaxThreads) void bounds_check_indices_kernel_v2(
     const pta::PackedTensorAccessor32<int64_t, 1, at::RestrictPtrTraits>
         rows_per_table,
@@ -142,6 +150,102 @@ __global__ __launch_bounds__(kMaxThreads) void bounds_check_indices_kernel_v2(
         offsets[b_t + 1] = indices_end;
       }
     }
+
+#ifndef USE_ROCM
+    if constexpr (narrow_groups) {
+      // Bags longer than this are walked by the whole warp. On H100, 16, 32
+      // and 64 tie except on bags of 17-32 indices, where 16 is 2.7x faster.
+      constexpr index_t kWarpAssistMinL = 16;
+      // Checks indices [start + first, end) of one bag, stepping by stride.
+      const auto check_bag = [&](const int32_t bag_b,
+                                 const int32_t bag_t,
+                                 const int64_t bag_b_t,
+                                 const int64_t bag_rows,
+                                 const index_t start,
+                                 const index_t end,
+                                 const index_t first,
+                                 const index_t stride) {
+        for (index_t i = first; i < end - start; i += stride) {
+          const auto idx = indices[start + i];
+          if (idx == -1) {
+            continue;
+          }
+          if (bounds_check_mode == BoundsCheckMode::FATAL) {
+            CUDA_KERNEL_ASSERT(
+                idx >= 0 && "Failed idx >= 0 in bounds_check_indices");
+            CUDA_KERNEL_ASSERT(
+                idx < bag_rows &&
+                "Failed idx < num_rows in bounds_check_indices");
+          } else if (is_warning_mode) {
+            if (idx < 0 || idx >= bag_rows) {
+              if (gpuAtomicIncrement(&warning[0]) == 0) {
+                const int32_t B_print = vbe
+                    ? (B_offsets[bag_t + 1] - B_offsets[bag_t])
+                    : (total_B / T);
+                printf(
+                    "EmbeddingBoundsCheck (VBE %s): (at least one) Out of bounds access for "
+                    "batch: %d, table: %d, bag element: %lld, idx: %lld, num_rows: %lld, "
+                    "indices_start: %lld, indices_end: %lld, T: %d, B: %d, b_t: %d. "
+                    "Setting idx to zero.\n",
+                    vbe ? "true" : "false",
+                    bag_b,
+                    bag_t,
+                    static_cast<int64_t>(i),
+                    static_cast<int64_t>(idx),
+                    bag_rows,
+                    static_cast<int64_t>(start),
+                    static_cast<int64_t>(end),
+                    T,
+                    B_print,
+                    static_cast<int32_t>(bag_b_t));
+              }
+              indices[start + i] = 0;
+            }
+          } else if (bounds_check_mode == BoundsCheckMode::IGNORE) {
+            if (idx < 0 || idx >= bag_rows) {
+              indices[start + i] = 0;
+            }
+          }
+        }
+      };
+      // Groups share a warp. A bag longer than kWarpAssistMinL is walked by
+      // the whole warp, so one long bag does not serialize on a few lanes
+      // while the rest of the warp idles.
+      const bool warp_assist = indices_end - indices_start > kWarpAssistMinL;
+      const unsigned active = __activemask();
+      unsigned pending = __ballot_sync(active, warp_assist && threadIdx.x == 0);
+      const unsigned lane =
+          (threadIdx.y * blockDim.x + threadIdx.x) % kWarpSize;
+      const auto rank =
+          static_cast<index_t>(__popc(active & ((1u << lane) - 1)));
+      const auto width = static_cast<index_t>(__popc(active));
+      while (pending != 0) {
+        const int src = __ffs(pending) - 1;
+        pending &= pending - 1;
+        check_bag(
+            __shfl_sync(active, b, src),
+            __shfl_sync(active, t, src),
+            __shfl_sync(active, b_t, src),
+            __shfl_sync(active, num_rows, src),
+            __shfl_sync(active, indices_start, src),
+            __shfl_sync(active, indices_end, src),
+            rank,
+            width);
+      }
+      if (!warp_assist) {
+        check_bag(
+            b,
+            t,
+            b_t,
+            num_rows,
+            indices_start,
+            indices_end,
+            static_cast<index_t>(threadIdx.x),
+            index_stride);
+      }
+      continue;
+    }
+#endif
 
     const auto L = indices_end - indices_start;
     for (index_t i = static_cast<index_t>(threadIdx.x); i < L;
@@ -538,6 +642,28 @@ void _bounds_check_indices_cuda_v2(
       }
     }
   }
+#else
+  // The prefetch launch is capped at eight blocks, so with warp-wide groups
+  // most lanes idle on short bags. Four lanes per bag keeps up to 8x more bags
+  // in flight while one group still covers a mean bag length of four; the
+  // kernel hands longer bags to the whole warp (kWarpAssistMinL), so a skewed
+  // batch does not serialize on four lanes. Long bags that share a warp are
+  // still walked one after another, so this stays behind a gate.
+  static const bool prefetch_four_lane_enabled =
+      fbgemm_gpu::config::is_feature_enabled(
+          fbgemm_gpu::config::FeatureGateName::BOUNDS_CHECK_PREFETCH_FOUR_LANE);
+  if (prefetch_four_lane_enabled && prefetch_pipeline && !vbe &&
+      is_warning_mode && indices.numel() <= 4 * total_B) {
+    thread_group_size = 4;
+  }
+#endif
+  // Only the CUDA narrow launch above uses the narrow-group kernel variant.
+#ifdef USE_ROCM
+  constexpr bool kHasNarrowGroups = false;
+  const bool narrow_groups = false;
+#else
+  constexpr bool kHasNarrowGroups = true;
+  const bool narrow_groups = thread_group_size < fbgemm_gpu::kWarpSizeHost();
 #endif
   auto grid_dim = fbgemm_gpu::utils::cuda::cap_grid_dim_x(
       cuda_calc_xblock_count(total_B, num_threads / thread_group_size),
@@ -551,32 +677,37 @@ void _bounds_check_indices_cuda_v2(
     grid_dim = std::min<uint32_t>(grid_dim, PREFETCH_KERNEL_MAX_BLOCKS);
   }
 
-#define INVOKE_BOUNDS_CHECK_INDICES(MODE)                                   \
-  if (bounds_check_mode == MODE) {                                          \
-    AT_DISPATCH_INDEX_TYPES(                                                \
-        indices.scalar_type(), "bounds_check_indices_cuda", [&] {           \
-          [[maybe_unused]] const auto func_name =                           \
-              "bounds_check_indices_cuda_v2";                               \
-          const auto bounds_check_kernel =                                  \
-              (vbe ? bounds_check_indices_kernel_v2<index_t, true, MODE>    \
-                   : bounds_check_indices_kernel_v2<index_t, false, MODE>); \
-          FBGEMM_LAUNCH_DSA_KERNEL(                                         \
-              bounds_check_kernel,                                          \
-              grid_dim,                                                     \
-              dim3(thread_group_size, num_threads / thread_group_size),     \
-              0,                                                            \
-              at::cuda::getCurrentCUDAStream(),                             \
-              PTA_B(rows_per_table, int64_t, 1, 32),                        \
-              PTA_B(indices, index_t, 1, 32),                               \
-              PTA_B(offsets, index_t, 1, 32),                               \
-              vbe ? B_offsets.value().data_ptr<int32_t>() : nullptr,        \
-              PTA_B(warning, int64_t, 1, 32),                               \
-              FixedDivisor(B),                                              \
-              vbe ? b_t_map.value().data_ptr<int32_t>() : nullptr,          \
-              info_B_num_bits,                                              \
-              info_B_mask,                                                  \
-              disable_offsets_adjustment);                                  \
-        });                                                                 \
+#define INVOKE_BOUNDS_CHECK_INDICES(MODE)                                     \
+  if (bounds_check_mode == MODE) {                                            \
+    AT_DISPATCH_INDEX_TYPES(                                                  \
+        indices.scalar_type(), "bounds_check_indices_cuda", [&] {             \
+          [[maybe_unused]] const auto func_name =                             \
+              "bounds_check_indices_cuda_v2";                                 \
+          const auto bounds_check_kernel = narrow_groups                      \
+              ? bounds_check_indices_kernel_v2<                               \
+                    index_t,                                                  \
+                    false,                                                    \
+                    MODE,                                                     \
+                    kHasNarrowGroups>                                         \
+              : (vbe ? bounds_check_indices_kernel_v2<index_t, true, MODE>    \
+                     : bounds_check_indices_kernel_v2<index_t, false, MODE>); \
+          FBGEMM_LAUNCH_DSA_KERNEL(                                           \
+              bounds_check_kernel,                                            \
+              grid_dim,                                                       \
+              dim3(thread_group_size, num_threads / thread_group_size),       \
+              0,                                                              \
+              at::cuda::getCurrentCUDAStream(),                               \
+              PTA_B(rows_per_table, int64_t, 1, 32),                          \
+              PTA_B(indices, index_t, 1, 32),                                 \
+              PTA_B(offsets, index_t, 1, 32),                                 \
+              vbe ? B_offsets.value().data_ptr<int32_t>() : nullptr,          \
+              PTA_B(warning, int64_t, 1, 32),                                 \
+              FixedDivisor(B),                                                \
+              vbe ? b_t_map.value().data_ptr<int32_t>() : nullptr,            \
+              info_B_num_bits,                                                \
+              info_B_mask,                                                    \
+              disable_offsets_adjustment);                                    \
+        });                                                                   \
   }
 
   INVOKE_BOUNDS_CHECK_INDICES(BoundsCheckMode::FATAL)
