@@ -16,6 +16,12 @@ using Tensor = at::Tensor;
 
 namespace nbit {
 
+// The INT4 sequence gather copies one stored row per warp -- a 512-dim row is
+// 260 bytes, so 32 lanes cover it in two passes -- and runs this many warps per
+// block so that a (t, b) pair with several indices makes progress on all of
+// them at once.
+constexpr int32_t kInt4GatherWarpsPerBlock = 8;
+
 template <typename index_t, typename hash_t>
 __global__
 __launch_bounds__(kMaxThreads) void int_nbit_split_embedding_codegen_forward_pruned_hashmap_lookup_kernel(
@@ -173,9 +179,186 @@ __launch_bounds__(kMaxThreads) void int_nbit_split_embedding_codegen_forward_pru
 #endif
 }
 
+// INT4 weights -> INT4 output, sequence (nobag) TBE. One block per (t, b), one
+// warp per index, lanes split the row. See the declaration in
+// embedding_forward_template_helpers.cuh for why this is a copy and not a
+// lookup.
+template <typename index_t>
+__global__
+__launch_bounds__(kWarpSize* kInt4GatherWarpsPerBlock) void int4_sequence_output_gather_kernel(
+    const pta::PackedTensorAccessor64<uint8_t, 1, at::RestrictPtrTraits>
+        dev_weights,
+    const pta::PackedTensorAccessor64<uint8_t, 1, at::RestrictPtrTraits>
+        uvm_weights,
+    const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits>
+        weights_placements,
+    const pta::PackedTensorAccessor32<int64_t, 1, at::RestrictPtrTraits>
+        weights_offsets,
+    const pta::PackedTensorAccessor32<index_t, 1, at::RestrictPtrTraits>
+        indices,
+    const pta::PackedTensorAccessor32<index_t, 1, at::RestrictPtrTraits>
+        offsets,
+    const pta::PackedTensorAccessor64<uint8_t, 2, at::RestrictPtrTraits>
+        lxu_cache_weights,
+    const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits>
+        lxu_cache_locations,
+    const int32_t B,
+    const int32_t T,
+    // Stride of a stored row: includes the row_alignment padding.
+    const int32_t input_row_bytes,
+    // Bytes actually handed to the caller: scale, bias and the nibbles, with
+    // the padding dropped.
+    const int32_t output_row_bytes,
+    pta::PackedTensorAccessor64<uint8_t, 2, at::RestrictPtrTraits> output) {
+  const bool has_cache = lxu_cache_weights.size(0) > 0;
+  // Stored rows start at a multiple of row_alignment and output rows at a
+  // multiple of output_row_bytes, so word copies are only safe when that is
+  // itself a multiple of 4. D is a multiple of 2 for INT4 but not necessarily
+  // of 8, so this really can be false: D = 130 gives a 69-byte row.
+  const bool word_copy = (output_row_bytes % sizeof(uint32_t)) == 0;
+  const auto num_words = static_cast<uint32_t>(output_row_bytes) /
+      static_cast<uint32_t>(sizeof(uint32_t));
+  const auto row_bytes = static_cast<uint32_t>(output_row_bytes);
+
+  for (auto b_t = blockIdx.x; b_t < static_cast<uint32_t>(B) * T;
+       b_t += gridDim.x) {
+    const int32_t t = b_t / B;
+    const auto indices_start = static_cast<int64_t>(offsets[b_t]);
+    const auto indices_end = static_cast<int64_t>(offsets[b_t + 1]);
+
+    const auto placement = static_cast<PlacementType>(weights_placements[t]);
+    const uint8_t* __restrict__ const weights =
+        (placement == PlacementType::DEVICE) ? &dev_weights[weights_offsets[t]]
+                                             : &uvm_weights[weights_offsets[t]];
+
+    for (int64_t l = indices_start + threadIdx.y; l < indices_end;
+         l += blockDim.y) {
+      const auto idx = static_cast<int64_t>(indices[l]);
+      const int32_t cache_idx =
+          (has_cache && placement == PlacementType::MANAGED_CACHING)
+          ? lxu_cache_locations[l]
+          : kCacheLocationMissing;
+
+      uint8_t* __restrict__ const dst = &output[l][0];
+      if (idx < 0) {
+        // Pruned index (-1): write a zero row. Zero scale, bias and nibbles
+        // dequantise to zeros, which is what the dequantising nobag kernels
+        // return for a pruned index -- they zero-fill its row buffer
+        // (cp_async_zfill_cg with valid = false) and store it like any other,
+        // even when its lxu_cache_locations entry is a hit.
+        // `output` comes from at::empty, so skipping the write would hand the
+        // caller whatever the allocator last left in this memory.
+        if (word_copy) {
+          for (auto w = threadIdx.x; w < num_words; w += blockDim.x) {
+            reinterpret_cast<uint32_t*>(dst)[w] = 0;
+          }
+        } else {
+          for (auto r = threadIdx.x; r < row_bytes; r += blockDim.x) {
+            dst[r] = 0;
+          }
+        }
+        continue;
+      }
+      const uint8_t* __restrict__ const src =
+          (cache_idx != kCacheLocationMissing)
+          ? &lxu_cache_weights[static_cast<int64_t>(cache_idx)][0]
+          : &weights[idx * input_row_bytes];
+
+      if (word_copy) {
+        for (auto w = threadIdx.x; w < num_words; w += blockDim.x) {
+          reinterpret_cast<uint32_t*>(dst)[w] =
+              reinterpret_cast<const uint32_t*>(src)[w];
+        }
+      } else {
+        for (auto r = threadIdx.x; r < row_bytes; r += blockDim.x) {
+          dst[r] = src[r];
+        }
+      }
+    }
+  }
+}
+
 } // namespace nbit
 
 using namespace nbit;
+
+Tensor nbit::int4_sequence_output_gather_cuda(
+    const Tensor& dev_weights,
+    const Tensor& uvm_weights,
+    const Tensor& weights_placements,
+    const Tensor& weights_offsets,
+    const int64_t D,
+    const Tensor& indices,
+    const Tensor& offsets,
+    const int64_t row_alignment,
+    const Tensor& lxu_cache_weights,
+    const Tensor& lxu_cache_locations,
+    Tensor& output) {
+  const int32_t T = weights_offsets.numel();
+  TORCH_CHECK(T > 0);
+  TORCH_CHECK(
+      (offsets.size(0) - 1) % T == 0,
+      "offsets.size() - 1 is not divisible by T! offsets.size: ",
+      offsets.size(0),
+      ", T: ",
+      T);
+  const int32_t B = (offsets.size(0) - 1) / T;
+  TORCH_CHECK(B >= 0);
+  if (B == 0 || indices.numel() == 0) {
+    return output;
+  }
+
+  const auto input_row_bytes = padded_row_size_in_bytes(
+      static_cast<int32_t>(D),
+      SparseType::INT4,
+      static_cast<int32_t>(row_alignment));
+  const auto output_row_bytes =
+      unpadded_row_size_in_bytes(static_cast<int32_t>(D), SparseType::INT4);
+  TORCH_CHECK(
+      output.numel() ==
+          indices.numel() * padded_D(static_cast<int32_t>(D), SparseType::INT4),
+      "INT4 output tensor is the wrong size for ",
+      indices.numel(),
+      " indices of dimension ",
+      D);
+
+  // The kernel writes bytes, but `output` is kQUInt4x2, which no accessor can
+  // index. Alias its storage: two nibbles to the byte, so the row is
+  // output_row_bytes wide.
+  auto output_bytes = at::from_blob(
+      output.data_ptr(),
+      {indices.numel(), static_cast<int64_t>(output_row_bytes)},
+      output.options().dtype(at::kByte));
+
+  const auto warp_size = kWarpSizeHost();
+  AT_DISPATCH_INDEX_TYPES(
+      indices.scalar_type(), "int4_sequence_output_gather_cuda", [&] {
+        FBGEMM_LAUNCH_KERNEL(
+            (int4_sequence_output_gather_kernel<index_t>),
+            utils::cuda::cap_grid_dim_x(
+                B * T,
+                warp_size * kInt4GatherWarpsPerBlock,
+                at::cuda::getCurrentCUDAStream()),
+            dim3(warp_size, kInt4GatherWarpsPerBlock),
+            0,
+            at::cuda::getCurrentCUDAStream(),
+            PTA_B(dev_weights, uint8_t, 1, 64),
+            PTA_B(uvm_weights, uint8_t, 1, 64),
+            PTA_B(weights_placements, int32_t, 1, 32),
+            PTA_B(weights_offsets, int64_t, 1, 32),
+            PTA_B(indices, index_t, 1, 32),
+            PTA_B(offsets, index_t, 1, 32),
+            PTA_B(lxu_cache_weights, uint8_t, 2, 64),
+            PTA_B(lxu_cache_locations, int32_t, 1, 32),
+            B,
+            T,
+            input_row_bytes,
+            output_row_bytes,
+            PTA_B(output_bytes, uint8_t, 2, 64));
+      });
+
+  return output;
+}
 
 Tensor pruned_hashmap_lookup_cuda(
     Tensor indices,

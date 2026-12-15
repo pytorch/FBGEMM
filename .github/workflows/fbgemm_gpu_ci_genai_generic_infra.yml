@@ -90,5 +90,3 @@ jobs:
           "image": "almalinux:9",
           "options": "--user root"
         }
-    secrets:
-      PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}

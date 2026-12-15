@@ -44,6 +44,17 @@ _CUDA_ONLY_KERNEL = "KV HBM fused admission and direct lookup are CUDA-only"
 open_source: bool = getattr(fbgemm_gpu, "open_source", False)
 
 
+class _LookupWithCacheHits(torch.nn.Module):
+    def __init__(self, tbe: KVEmbeddingInference) -> None:
+        super().__init__()
+        self.tbe = tbe
+
+    def forward(
+        self, indices: torch.Tensor, offsets: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.tbe.forward_with_cache_hits(indices, offsets)
+
+
 @skipIf(open_source, "Not supported in open source yet")
 class KVEmbeddingTest(TestCase):
     def test_heterogeneous_int4_uses_legacy_rows(self) -> None:
@@ -89,6 +100,79 @@ class KVEmbeddingTest(TestCase):
         loaded.initialize_kv_embedding_cache()
 
         self.assertEqual(loaded.row_alignment, 8)
+
+    @skipUnless(
+        has_torchscript(), "torch.jit.script is unavailable in this PyTorch build"
+    )
+    def test_cache_hit_reporting_is_opt_in(self) -> None:
+        specs = [("cu", 16, 16, SparseType.INT8, EmbeddingLocation.HOST)]
+        indices = torch.tensor([1, 3, 2], dtype=torch.int32)
+        offsets = torch.arange(4, dtype=torch.int32)
+        for tbe_class in (KVEmbeddingInference, KVZCHGPUBucketWiseEmbeddingInference):
+            with self.subTest(tbe_class=tbe_class.__name__):
+                kv = tbe_class(
+                    specs,
+                    pooling_mode=PoolingMode.NONE,
+                    device="cpu",
+                )
+                kv.initialize_weights()
+                disabled = torch.jit.script(kv)
+                self.assertNotIn(
+                    "get_embeddings_with_hits",
+                    disabled._lookup_kv_rows_with_hits.code,
+                )
+
+                kv = tbe_class(
+                    specs,
+                    pooling_mode=PoolingMode.NONE,
+                    device="cpu",
+                    enable_cache_hit_reporting=True,
+                )
+                kv.initialize_weights()
+                enabled = torch.jit.script(kv)
+
+                for lookup in (disabled, enabled):
+                    dense_rows, dense_hits = lookup.forward_with_cache_hits(
+                        indices, offsets
+                    )
+                    torch.testing.assert_close(
+                        dense_rows, lookup(indices, offsets), equal_nan=True
+                    )
+                    torch.testing.assert_close(
+                        dense_hits, torch.zeros((indices.numel(), 1), dtype=torch.uint8)
+                    )
+
+                enabled.initialize_kv_embedding_cache()
+                ids = torch.tensor([1, 2], dtype=torch.int64)
+                rows = torch.ones(
+                    (ids.numel(), enabled.kv_embedding_cache.get_lookup_row_bytes()),
+                    dtype=torch.uint8,
+                )
+                enabled.kv_embedding_cache.set_embeddings(ids, rows)
+                found_rows, hits = enabled._lookup_kv_rows_with_hits(
+                    torch.tensor([1, 3, 2])
+                )
+                expected_rows = enabled.kv_embedding_cache.get_embeddings(
+                    torch.tensor([1, 3, 2])
+                )
+                torch.testing.assert_close(found_rows, expected_rows)
+                torch.testing.assert_close(hits, torch.tensor([True, False, True]))
+
+                with_hits, reported_hits = enabled.forward_with_cache_hits(
+                    indices, offsets
+                )
+                without_hits = enabled(indices, offsets)
+                torch.testing.assert_close(with_hits, without_hits)
+                expected_hits = hits.to(torch.uint8).unsqueeze(1)
+                torch.testing.assert_close(reported_hits, expected_hits)
+
+                traced = torch.fx.symbolic_trace(_LookupWithCacheHits(kv))
+                scripted = torch.jit.script(traced)
+                scripted.tbe.initialize_kv_embedding_cache()
+                scripted.tbe.kv_embedding_cache.set_embeddings(ids, rows)
+                fx_rows, fx_hits = scripted(indices, offsets)
+                torch.testing.assert_close(fx_rows, without_hits)
+                torch.testing.assert_close(fx_hits, expected_hits)
 
     def test_shard_refuses_delta_ids_outside_its_rows(self) -> None:
         dim, shard_rows, shard_offset = 16, 8, 8
@@ -510,7 +594,7 @@ class KVEmbeddingTest(TestCase):
 
                 forward_code = cast(
                     torch.jit.RecursiveScriptModule, torch.jit.script(kv)
-                ).code
+                )._forward_lookup.code
 
                 self.assertEqual("GroupedInt4E4M3ToHalf" in forward_code, expect_decode)
 
@@ -928,6 +1012,17 @@ class KVEmbeddingCudaTest(TestCase):
         self.assertGreater(hits, 0)
         self.assertGreater(misses, 0)
         self.assertGreater(admitted, 0)
+
+        kv.enable_cache_hit_reporting = True
+        scripted = torch.jit.script(kv)
+        output, row_hits = scripted.forward_with_cache_hits(indices, offsets)
+        self.assertEqual(output.dtype, expected.dtype)
+        self.assertTrue(
+            torch.equal(output.view(torch.uint8), expected.view(torch.uint8))
+        )
+        torch.testing.assert_close(
+            row_hits, torch.ones((keys.numel(), 1), device=device, dtype=torch.uint8)
+        )
 
     @staticmethod
     def _cache_sets(keys: torch.Tensor, num_sets: int) -> torch.Tensor:

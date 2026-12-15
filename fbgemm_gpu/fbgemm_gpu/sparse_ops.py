@@ -194,6 +194,64 @@ def permute_2D_sparse_preallocated_out_meta(
     return permuted_lengths, permuted_indices, permuted_weights
 
 
+def permute_2D_sparse_preallocated_out_functionalize(
+    ctx: Any,
+    permute: Tensor,
+    lengths: Tensor,
+    values: Tensor,
+    weights: Tensor | None = None,
+    permuted_lengths_sum: int | None = None,
+    permuted_lengths_out: Tensor | None = None,
+    permuted_indices_out: Tensor | None = None,
+    permuted_weights_out: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor | None]:
+    inputs = ctx.unwrap_tensors((permute, lengths, values, weights))
+    outputs = (permuted_lengths_out, permuted_indices_out, permuted_weights_out)
+    unwrapped_outputs = ctx.unwrap_tensors(outputs)
+    with ctx.redispatch_to_next():
+        results = torch.ops.fbgemm.permute_2D_sparse_data(*inputs, permuted_lengths_sum)
+        # The native GPU empty-dimension path returns fresh clones without
+        # updating the supplied buffers.
+        if inputs[2].is_cuda and (inputs[0].numel() == 0 or inputs[1].size(1) == 0):
+            return ctx.wrap_tensors(results)
+        updates = []
+        for output, result in zip(unwrapped_outputs, results):
+            if output is None or result is None:
+                updates.append(result)
+                continue
+            torch._check(result.numel() <= output.numel())
+            torch._check(result.dtype == output.dtype)
+            update = torch.ops.aten.slice_scatter.default(
+                output.reshape(-1),
+                result.reshape(-1).to(output.device),
+                0,
+                0,
+                result.numel(),
+            ).reshape(output.shape)
+            updates.append(update)
+    wrapped_results = ctx.wrap_tensors(updates)
+    returned = []
+    for output, update, wrapped in zip(outputs, updates, wrapped_results):
+        if output is not None and update is not None:
+            ctx.replace(output, update)
+            ctx.commit_update(output)
+            ctx.sync(output)
+            returned.append(output)
+        else:
+            returned.append(wrapped)
+    return returned[0], returned[1], returned[2]
+
+
+def permute_2D_sparse_preallocated_out_functionalize_cpp(
+    *args: Any, **kwargs: Any
+) -> tuple[Tensor, Tensor, Tensor | None]:
+    from torch._subclasses.functional_tensor import CppFunctionalizeAPI
+
+    return permute_2D_sparse_preallocated_out_functionalize(
+        CppFunctionalizeAPI(), *args, **kwargs
+    )
+
+
 def invert_permute_abstract(permute: Tensor) -> Tensor:
     return torch.empty_like(permute)
 
@@ -1761,6 +1819,12 @@ def _setup() -> None:
             "fbgemm::permute_2D_sparse_preallocated_out",
             permute_2D_sparse_preallocated_out_meta,
         )
+        torch.ops.fbgemm.permute_2D_sparse_preallocated_out.default.py_functionalize_impl(
+            permute_2D_sparse_preallocated_out_functionalize
+        )
+        torch.library.impl(
+            "fbgemm::permute_2D_sparse_preallocated_out", "Functionalize"
+        )(permute_2D_sparse_preallocated_out_functionalize_cpp)
         impl_abstract(
             "fbgemm::jagged_1d_to_truncated_values",
             jagged_1d_to_truncated_values_meta,

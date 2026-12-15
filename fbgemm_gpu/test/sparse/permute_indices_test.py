@@ -81,6 +81,87 @@ def _check_permute_1D_beyond_int32() -> None:
 
 
 class PermuteIndicesTest(unittest.TestCase):
+    @unittest.skipIf(*gpu_unavailable)
+    @optests.dontGenerateOpCheckTests(
+        "Direct functionalization API and buffer mutation contract"
+    )
+    def test_preallocated_direct_functionalization_partial_buffers(self) -> None:
+        device = torch.accelerator.current_accelerator()
+        permute = torch.tensor([1, 0], dtype=torch.int32, device=device)
+        lengths = torch.tensor([[1], [2]], dtype=torch.int64, device=device)
+        values = torch.tensor([101, 202, 203], dtype=torch.int64, device=device)
+        weights = torch.tensor([1.0, 2.0, 3.0], device=device)
+        lengths_out = torch.empty_like(lengths)
+        weights_out = torch.empty_like(weights)
+
+        def apply(
+            lengths_buffer: torch.Tensor, weights_buffer: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            return torch.ops.fbgemm.permute_2D_sparse_preallocated_out(
+                permute,
+                lengths,
+                values,
+                weights,
+                3,
+                lengths_buffer,
+                None,
+                weights_buffer,
+            )
+
+        actual = torch.func.functionalize(apply)(lengths_out, weights_out)
+        expected_lengths = torch.tensor([[2], [1]], dtype=lengths.dtype, device=device)
+        expected_values = torch.tensor(
+            [202, 203, 101], dtype=values.dtype, device=device
+        )
+        expected_weights = torch.tensor([2.0, 3.0, 1.0], device=device)
+        torch.testing.assert_close(actual[0], expected_lengths, atol=0, rtol=0)
+        torch.testing.assert_close(actual[1], expected_values, atol=0, rtol=0)
+        torch.testing.assert_close(actual[2], expected_weights, atol=0, rtol=0)
+        torch.testing.assert_close(lengths_out, expected_lengths, atol=0, rtol=0)
+        torch.testing.assert_close(weights_out, expected_weights, atol=0, rtol=0)
+
+    @unittest.skipIf(*gpu_unavailable)
+    @optests.dontGenerateOpCheckTests(
+        "Native preallocated capacity and direct functionalization contract"
+    )
+    def test_preallocated_functionalization_preserves_spare_capacity(self) -> None:
+        device = torch.accelerator.current_accelerator()
+        permute = torch.tensor([1, 0], dtype=torch.int32, device=device)
+        lengths = torch.tensor([[1], [2]], dtype=torch.int64, device=device)
+        values = torch.tensor([101, 202, 203], dtype=torch.int64, device=device)
+        weights = torch.tensor([1.0, 2.0, 3.0], device=device)
+        expected_values = torch.tensor(
+            [202, 203, 101, -101, -101, -101], dtype=values.dtype, device=device
+        )
+        expected_weights = torch.tensor([2.0, 3.0, 1.0, -7.0, -7.0], device=device)
+
+        def apply(
+            indices_buffer: torch.Tensor, weights_buffer: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            return torch.ops.fbgemm.permute_2D_sparse_preallocated_out(
+                permute,
+                lengths,
+                values,
+                weights,
+                None,
+                None,
+                indices_buffer,
+                weights_buffer,
+            )
+
+        for functional in [False, True]:
+            indices_out = torch.full((6,), -101, dtype=values.dtype, device=device)
+            weights_out = torch.full((5,), -7.0, device=device)
+            actual = (
+                torch.func.functionalize(apply)(indices_out, weights_out)
+                if functional
+                else apply(indices_out, weights_out)
+            )
+            torch.testing.assert_close(actual[1], expected_values, atol=0, rtol=0)
+            torch.testing.assert_close(actual[2], expected_weights, atol=0, rtol=0)
+            torch.testing.assert_close(indices_out, expected_values, atol=0, rtol=0)
+            torch.testing.assert_close(weights_out, expected_weights, atol=0, rtol=0)
+
     @given(
         B=st.integers(min_value=0, max_value=20),
         T=st.integers(min_value=0, max_value=20),
