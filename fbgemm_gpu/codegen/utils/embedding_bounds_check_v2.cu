@@ -255,7 +255,7 @@ __global__ __launch_bounds__(kMaxThreads) void bounds_check_indices_kernel_v2(
 // Offsets are no longer adjusted: invalid offsets assert in every mode, as in
 // the default behavior of both bounds check kernels (gated by
 // DISABLE_OFFSETS_ADJUSTMENT, which is true by default).
-// WARNING and IGNORE only adjust out-of-range indices.
+// The WARNING modes and IGNORE only adjust out-of-range indices.
 template <typename index_t, bool vbe, BoundsCheckMode bounds_check_mode>
 __global__
 __launch_bounds__(kMaxThreads) void bounds_check_indices_kernel_thread_per_bag(
@@ -273,11 +273,21 @@ __launch_bounds__(kMaxThreads) void bounds_check_indices_kernel_thread_per_bag(
   const int32_t T = rows_per_table.size(0);
   const int32_t total_B = offsets.size(0) - 1;
   const index_t num_indices = indices.size(0);
+  constexpr bool is_warning_mode =
+      bounds_check_mode == BoundsCheckMode::WARNING ||
+      bounds_check_mode == BoundsCheckMode::WARNING_ALLOW_TRAILING_INDICES;
 
   if (blockIdx.x == 0 && threadIdx.x == 0) {
-    CUDA_KERNEL_ASSERT(
-        num_indices == offsets[total_B] &&
-        "num_indices must match the last element in offsets");
+    if constexpr (
+        bounds_check_mode == BoundsCheckMode::WARNING_ALLOW_TRAILING_INDICES) {
+      CUDA_KERNEL_ASSERT(
+          offsets[total_B] <= num_indices &&
+          "the last element in offsets must not exceed num_indices");
+    } else {
+      CUDA_KERNEL_ASSERT(
+          num_indices == offsets[total_B] &&
+          "num_indices must match the last element in offsets");
+    }
   }
 
   for (int64_t b_t =
@@ -318,7 +328,7 @@ __launch_bounds__(kMaxThreads) void bounds_check_indices_kernel_thread_per_bag(
             idx >= 0 && "Failed idx >= 0 in bounds_check_indices");
         CUDA_KERNEL_ASSERT(
             idx < num_rows && "Failed idx < num_rows in bounds_check_indices");
-      } else if (bounds_check_mode == BoundsCheckMode::WARNING) {
+      } else if (is_warning_mode) {
         if (idx < 0 || idx >= num_rows) {
           if (gpuAtomicIncrement(&warning[0]) == 0) {
             const int32_t B_print =
@@ -382,8 +392,7 @@ void _bounds_check_indices_cuda_v2(
   }
 
 #ifndef USE_ROCM
-  // NVIDIA only; ROCm keeps the launch below. The thread-per-bag kernel does
-  // not implement the trailing-indices mode.
+  // NVIDIA only; ROCm keeps the launch below.
   //
   // Experimentally on H100, thread-per-bag is used for avg L <= 2, and for
   // avg L <= 72 when there are enough bags. With few bags, each thread's L
@@ -405,7 +414,6 @@ void _bounds_check_indices_cuda_v2(
       fbgemm_gpu::config::is_feature_enabled(
           fbgemm_gpu::config::FeatureGateName::BOUNDS_CHECK_THREAD_PER_BAG);
   const bool use_thread_per_bag_kernel = thread_per_bag_enabled &&
-      bounds_check_mode != BoundsCheckMode::WARNING_ALLOW_TRAILING_INDICES &&
       (avg_L <= kThreadPerBagAlwaysMaxAvgL ||
        (avg_L <= kThreadPerBagMaxAvgL &&
         total_B >= (aligned_bags ? kThreadPerBagMinBagsPerLaneAligned
@@ -459,6 +467,8 @@ void _bounds_check_indices_cuda_v2(
 
     INVOKE_THREAD_PER_BAG_BOUNDS_CHECK(BoundsCheckMode::FATAL)
     INVOKE_THREAD_PER_BAG_BOUNDS_CHECK(BoundsCheckMode::WARNING)
+    INVOKE_THREAD_PER_BAG_BOUNDS_CHECK(
+        BoundsCheckMode::WARNING_ALLOW_TRAILING_INDICES)
     INVOKE_THREAD_PER_BAG_BOUNDS_CHECK(BoundsCheckMode::IGNORE)
 
 #undef INVOKE_THREAD_PER_BAG_BOUNDS_CHECK
