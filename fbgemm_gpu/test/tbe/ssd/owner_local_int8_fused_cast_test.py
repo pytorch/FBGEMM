@@ -660,6 +660,31 @@ class _CallRecorder:
         return getattr(self._target, name)
 
 
+class _ScoreWriteRecorder:
+    """Forwards to `backend`, recording feature score writes instead of
+    applying them."""
+
+    def __init__(self, backend: object) -> None:
+        self._backend = backend
+        self._writes: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    def set_feature_score_metadata_cuda(
+        self, ids: torch.Tensor, count: torch.Tensor, scores: torch.Tensor
+    ) -> None:
+        self._writes.append((ids, count, scores))
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._backend, name)
+
+    def writes(self) -> list[dict[int, float]]:
+        # The pinned outputs are filled by copies queued on the score stream.
+        torch.cuda.synchronize()
+        return [
+            dict(zip(ids[: int(count)].tolist(), scores[: int(count)].tolist()))
+            for ids, count, scores in self._writes
+        ]
+
+
 class OwnerCacheSlotTest(unittest.TestCase):
     def test_default_slots_keep_the_trunk_budget_and_skip_access_tracking(self) -> None:
         cache = _cache(torch.device("cpu"))
@@ -1183,6 +1208,39 @@ class ExclusiveOwnerCacheTest(unittest.TestCase):
         self.assertEqual(reported["queries"], 0)
         # No probed lookup since the last report: no hit rate.
         self.assertNotIn("hit_rate_pct", reported)
+
+    def test_direct_gather_writes_each_batch_scores_once(self) -> None:
+        device = _cuda_device()
+        indices = torch.tensor([7, 31, 7], device=device)
+        offsets = torch.tensor([0, 3], device=device)
+        scores = torch.tensor([1.0, 2.0, 0.5], device=device)
+        summed = {7: 1.5, 31: 2.0}
+        for name, prefetch_weights, forward_kwargs, expected in (
+            ("unscored_prefetch", [None], {"weights": scores}, [summed]),
+            (
+                "unscored_prefetch_per_sample_weights",
+                [None],
+                {"per_sample_weights": scores},
+                [summed],
+            ),
+            ("scored_prefetch", [scores], {"weights": scores}, [summed]),
+            ("rescored_prefetch", [None, scores], {"weights": scores}, [summed]),
+            ("no_prefetch", [], {"weights": scores}, [summed]),
+            ("no_scores", [None], {}, []),
+        ):
+            with self.subTest(name=name):
+                tbe = self._cu_tbe(int8_storage=False)
+                params = tbe.kv_zch_params
+                assert params is not None and params.eviction_policy is not None
+                tbe.kv_zch_params = params._replace(
+                    eviction_policy=params.eviction_policy._replace(eviction_strategy=5)
+                )
+                recorder = _ScoreWriteRecorder(tbe.ssd_db)
+                tbe.ssd_db = recorder
+                for weights in prefetch_weights:
+                    tbe.prefetch(indices, offsets, weights)
+                tbe(indices, offsets, **forward_kwargs)
+                self.assertEqual(recorder.writes(), expected)
 
     def _direct_write_tbe(
         self,
