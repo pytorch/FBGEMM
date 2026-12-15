@@ -34,10 +34,18 @@ __set_cuda_symlinks_envvars () {
     print_exec ln -sf "${new_cuda_home}/lib/libnvToolsExt.so.1" "${new_cuda_home}/lib/libnvToolsExt.so"
 
     echo "[INSTALL] Copying nvtx3 headers ..."
-    # shellcheck disable=SC2086
-    print_exec cp -r ${conda_prefix}/nsight-compute*/host/*/nvtx/include/nvtx3/* ${conda_prefix}/include/
-    # shellcheck disable=SC2086
-    print_exec cp -r ${conda_prefix}/nsight-compute*/host/*/nvtx/include/nvtx3/* ${new_cuda_home}/include/
+    # cuda-nvtx-dev installs nvtx3 under the CUDA targets directory; older
+    # environments only have the copy bundled with nsight-compute
+    local nvtx3_dir="${new_cuda_home}/include/nvtx3"
+    if [ ! -d "${nvtx3_dir}" ]; then
+      nvtx3_dir=$(find "${conda_prefix}" -maxdepth 6 -type d -path "*/nsight-compute*/host/*/nvtx/include/nvtx3" | head -n 1)
+    fi
+    if [ ! -d "${nvtx3_dir}" ]; then
+      echo "[INSTALL] nvtx3 headers not found"
+      return 1
+    fi
+    print_exec cp -r "${nvtx3_dir}"/* "${conda_prefix}/include/"
+    print_exec cp -r "${nvtx3_dir}"/* "${new_cuda_home}/include/"
   fi
 
   echo "[INSTALL] Appending libcuda.so path to LD_LIBRARY_PATH ..."
@@ -221,11 +229,11 @@ install_cuda () {
       cuda-cupti-dev \
       cuda-profiler-api \
       cuda-opencl-dev \
-      nsight-compute) || return 1
+      cuda-nvtx-dev) || return 1
   fi
 
   # Set the symlinks and environment variables not covered by conda install
-  __set_cuda_symlinks_envvars
+  __set_cuda_symlinks_envvars || return 1
 
   # Set the NVCC prepend flags depending on gcc or clang
   __set_nvcc_prepend_flags
