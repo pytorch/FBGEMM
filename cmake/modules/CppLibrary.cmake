@@ -202,6 +202,7 @@ function(fbgemm_get_warning_flags)
     # Enabled by `-Wunused-value` in `_cc_common` and explicitly in
     # `_cc_clang_only`; keep this noisy diagnostic non-fatal.
     -Wno-error=potentially-evaluated-expression
+    -Wno-error=conditional-uninitialized
     # Remove this line when the warning count is zero.
     -Wno-error=shorten-64-to-32)
 
@@ -289,7 +290,6 @@ function(fbgemm_get_warning_flags)
   # also changes it on the host. The code adds this list last in `_hipcc`, so
   # it has priority. The host path uses the same order.
   set(_hipcc_suppressions
-    -Wno-error=conditional-uninitialized
     # ROCm headers contain `using namespace` lines. This line shows the
     # warning but does not let it stop the build, so the count stays visible.
     # The third-party include directories are already SYSTEM, and that alone
