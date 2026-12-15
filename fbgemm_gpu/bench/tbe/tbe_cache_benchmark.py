@@ -79,19 +79,22 @@ def get_num_cached_tables(num_tables: int, cached_tables_ratio: float) -> int:
 def create_table_offsets(
     num_tables: int, cached_tables_ratio: float, num_embeddings: int
 ) -> Tensor:
-    """
-    Returns "table size cumsum", which is information of UVM caching for tables.
-    """
+    """Return one cache offset per table followed by the total cache size."""
+    if num_tables <= 0 or num_embeddings <= 0 or not 0 <= cached_tables_ratio <= 1:
+        raise ValueError("Require positive table sizes and a cached ratio in [0, 1]")
     num_cached_tables = get_num_cached_tables(num_tables, cached_tables_ratio)
     np_list = np.arange(0, num_embeddings * num_cached_tables, num_embeddings)
     num_uncached_tables = num_tables - num_cached_tables
     while num_uncached_tables > 0:
         added = random.randint(1, num_uncached_tables)
-        pos = random.randint(0, len(np_list) - 1)
-        np_list = np.insert(np_list, pos, [np_list[pos]] * added)
+        pos = random.randint(0, len(np_list))
+        np_list = np.insert(np_list, pos, [-1] * added)
         num_uncached_tables -= added
-    cache_hash_size_cumsum: Tensor = torch.tensor(np_list).cuda()
-    return cache_hash_size_cumsum
+    np_list = np.append(np_list, num_embeddings * num_cached_tables)
+    device = torch.accelerator.current_accelerator()
+    if device is None:
+        raise RuntimeError("Cache benchmarks require an accelerator")
+    return torch.tensor(np_list, dtype=torch.int64, device=device)
 
 
 def create_embedding_specs(
@@ -214,7 +217,8 @@ def create_request(
         offsets_list.append(offsets_list[-1] + remaining)
 
     device = torch.accelerator.current_accelerator()
-    assert device is not None
+    if device is None:
+        raise RuntimeError("Cache benchmarks require an accelerator")
     indices: Tensor = torch.randint(
         0, num_embeddings, (num_indices,), dtype=torch.int32, device=device
     )
