@@ -87,6 +87,7 @@ class KVZCHGPUBucketWiseEmbeddingInference(KVEmbeddingInference):
         # once every tenant serving the table runs such a predictor. Without
         # it, fill-only deltas are refused. None takes KV_FILL_ROLLOUT_ENABLED.
         fill_new_embeddings_enabled: bool | None = None,
+        enable_cache_hit_reporting: bool = False,
     ) -> None:  # noqa C901  # tuple of (rows, dims,)
         super().__init__(
             embedding_specs=embedding_specs,
@@ -118,6 +119,7 @@ class KVZCHGPUBucketWiseEmbeddingInference(KVEmbeddingInference):
             indices_dtype=indices_dtype,
             embedding_cache_mode=embedding_cache_mode,
             grouped_int4_group_size=grouped_int4_group_size,
+            enable_cache_hit_reporting=enable_cache_hit_reporting,
         )
         self.kv_cuda_row_alignment: int = KV_CUDA_ROW_ALIGNMENT
         self.kv_cuda_uniform_rows: bool = False
@@ -244,12 +246,13 @@ class KVZCHGPUBucketWiseEmbeddingInference(KVEmbeddingInference):
             as_bytes=True,
         )
 
-    def forward(
+    def _forward_lookup(
         self,
         indices: Tensor,
         offsets: Tensor,
-        per_sample_weights: Tensor | None = None,
-    ) -> Tensor:
+        per_sample_weights: Tensor | None,
+        include_cache_hits: bool,
+    ) -> tuple[Tensor, Tensor | None]:
         indices, offsets, per_sample_weights = inputs_to_device(
             indices, offsets, per_sample_weights, self.bounds_check_warning
         )
@@ -258,6 +261,7 @@ class KVZCHGPUBucketWiseEmbeddingInference(KVEmbeddingInference):
             self.weight_initialized
         ), "weight needs to be initialized before forward function"
 
+        hits: Tensor | None = None
         if indices.is_cuda:
             assert (
                 self.kv_embedding_cache_initialized
@@ -270,18 +274,20 @@ class KVZCHGPUBucketWiseEmbeddingInference(KVEmbeddingInference):
                 indices,
                 offsets,
             )
-            rows = self.kv_embedding_cache.get_embeddings(linear_indices)
+            rows, hits = self._lookup_kv_rows(linear_indices, include_cache_hits)
             if self.use_grouped_int4_rows:
                 # Grouped INT4 rows, e.g. from the HBM row cache, decode on
                 # the GPU to the FP16 rows the lookup kernel pools.
-                return self.lookup_kv_rows(
+                output = self.lookup_kv_rows(
                     self.decode_grouped_int4_rows(rows),
                     indices,
                     offsets,
                     per_sample_weights,
                     decoded_grouped_int4=True,
                 )
-            return self.lookup_kv_rows(rows, indices, offsets, per_sample_weights)
+            else:
+                output = self.lookup_kv_rows(rows, indices, offsets, per_sample_weights)
+            return output, hits
 
         lxu_cache_locations = self.lxu_cache_locations_list.pop()
 
@@ -297,7 +303,7 @@ class KVZCHGPUBucketWiseEmbeddingInference(KVEmbeddingInference):
                 offsets,
             )
 
-            weights = self.kv_embedding_cache.get_embeddings(indices)
+            weights, hits = self._lookup_kv_rows(indices, include_cache_hits)
             if self.use_grouped_int4_rows:
                 weights = torch.ops.fbgemm.GroupedInt4E4M3ToHalf(
                     weights,
@@ -315,7 +321,7 @@ class KVZCHGPUBucketWiseEmbeddingInference(KVEmbeddingInference):
                 indices, offsets
             )
 
-        return torch.ops.fbgemm.int_nbit_split_embedding_codegen_lookup_function(
+        output = torch.ops.fbgemm.int_nbit_split_embedding_codegen_lookup_function(
             dev_weights=weights,
             uvm_weights=self.weights_uvm,
             weights_placements=self.weights_placements,
@@ -340,6 +346,7 @@ class KVZCHGPUBucketWiseEmbeddingInference(KVEmbeddingInference):
             fp8_exponent_bits=self.fp8_exponent_bits,
             fp8_exponent_bias=self.fp8_exponent_bias,
         )
+        return output, hits
 
     @torch.jit.export
     def embedding_inplace_update_per_table(
