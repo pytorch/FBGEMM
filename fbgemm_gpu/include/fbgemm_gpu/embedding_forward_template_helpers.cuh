@@ -108,6 +108,35 @@ __device__ inline uint64_t pruned_hash_function(uint64_t k) {
   return k;
 }
 
+// Sequence (nobag) inference TBE with INT4 weights *and* INT4 output.
+//
+// This case never dequantises: the stored row already is the payload the
+// caller wants, so the forward is a gather of whole quantised rows. The CPU
+// kernel does exactly that -- see the `no_bag` branch of
+// EmbeddingSpMDMNBit_ref in fbgemm's RefImplementations.cc, which memcpy's
+// input_stride bytes per index and is gated on input_bit_rate == 4 &&
+// output_bit_rate == 4. `output` is a [total_L, D + 8] kQUInt4x2 tensor, whose
+// rows are unpadded_row_size_in_bytes(D, INT4) = D / 2 + 4 bytes: the fp16
+// scale and bias, then the packed nibbles. Note that this is narrower than the
+// *stored* row, which is padded out to `row_alignment`.
+//
+// Kept out of the big split_nbit kernel template on purpose. There is no
+// accumulation, no VecNT and no requantisation here, and output_t would be
+// uint8_t for both INT8 and INT4 outputs, so folding it in would mean a new
+// template parameter on every weight type for the sake of a memcpy.
+at::Tensor int4_sequence_output_gather_cuda(
+    const at::Tensor& dev_weights,
+    const at::Tensor& uvm_weights,
+    const at::Tensor& weights_placements,
+    const at::Tensor& weights_offsets,
+    int64_t D,
+    const at::Tensor& indices,
+    const at::Tensor& offsets,
+    int64_t row_alignment,
+    const at::Tensor& lxu_cache_weights,
+    const at::Tensor& lxu_cache_locations,
+    at::Tensor& output);
+
 // ---------------------- START cp.async helpers, copied from CUTLASS
 
 /// CUTLASS helper to get SMEM pointer

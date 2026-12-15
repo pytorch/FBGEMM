@@ -48,7 +48,9 @@ from .common import (
     FP8_EXPONENT_BIAS,
     FP8_EXPONENT_BITS,
     get_nbit_weights_ty,
+    nbit_output_to_float,
     NBitFowardTestCommon,
+    quantized_output_to_host,
 )
 
 if open_source:
@@ -80,6 +82,13 @@ NAN_ZERO_FILL_CASES: list[tuple[str, SparseType, int, SparseType, bool]] = [
     ("int8_large_unweighted", SparseType.INT8, 1024, SparseType.FP16, False),
     ("fp16_large_weighted", SparseType.FP16, 2048, SparseType.FP16, True),
 ]
+
+_GPU_INT4_OPCHECK_SKIP_REASON: str = (
+    "Operator outputs int4 tensors which do not support opcheck tests: "
+    "copying the at::empty quantized output to another device asserts "
+    "(qscheme on UnknownQuantizer), and the INT4 meta function returns "
+    "[N, D] while the real output is [N, D+8]"
+)
 
 
 # pyre-ignore
@@ -150,6 +159,45 @@ additional_decorators: dict[str, list[Callable[..., Any]]] = {
     ],
     "test_faketensor__test_nbit_forward_cpu_seq_rejects_index_at_row_count": [
         unittest.skip("Operator outputs quantized tensors unsupported by FakeTensor"),
+    ],
+    "test_faketensor__test_nbit_forward_gpu_seq_int4_pruned_rows_are_zero": [
+        unittest.skip(_GPU_INT4_OPCHECK_SKIP_REASON),
+    ],
+    "test_faketensor__test_nbit_forward_gpu_seq_int4": [
+        unittest.skip(_GPU_INT4_OPCHECK_SKIP_REASON),
+    ],
+    "test_faketensor__test_nbit_forward_gpu_seq_int4_matches_cpu_bytewise": [
+        unittest.skip(_GPU_INT4_OPCHECK_SKIP_REASON),
+    ],
+    "test_schema__test_nbit_forward_gpu_seq_int4": [
+        unittest.skip(_GPU_INT4_OPCHECK_SKIP_REASON),
+    ],
+    "test_schema__test_nbit_forward_gpu_seq_int4_matches_cpu_bytewise": [
+        unittest.skip(_GPU_INT4_OPCHECK_SKIP_REASON),
+    ],
+    "test_autograd_registration__test_nbit_forward_gpu_seq_int4": [
+        unittest.skip(_GPU_INT4_OPCHECK_SKIP_REASON),
+    ],
+    "test_autograd_registration__test_nbit_forward_gpu_seq_int4_matches_cpu_bytewise": [
+        unittest.skip(_GPU_INT4_OPCHECK_SKIP_REASON),
+    ],
+    "test_faketensor__test_nbit_forward_gpu_seq_int4_cached": [
+        unittest.skip(_GPU_INT4_OPCHECK_SKIP_REASON),
+    ],
+    "test_schema__test_nbit_forward_gpu_seq_int4_cached": [
+        unittest.skip(_GPU_INT4_OPCHECK_SKIP_REASON),
+    ],
+    "test_autograd_registration__test_nbit_forward_gpu_seq_int4_cached": [
+        unittest.skip(_GPU_INT4_OPCHECK_SKIP_REASON),
+    ],
+    "test_faketensor__test_nbit_forward_gpu_seq_int4_cache_matches_device_bytewise": [
+        unittest.skip(_GPU_INT4_OPCHECK_SKIP_REASON),
+    ],
+    "test_schema__test_nbit_forward_gpu_seq_int4_cache_matches_device_bytewise": [
+        unittest.skip(_GPU_INT4_OPCHECK_SKIP_REASON),
+    ],
+    "test_autograd_registration__test_nbit_forward_gpu_seq_int4_cache_matches_device_bytewise": [
+        unittest.skip(_GPU_INT4_OPCHECK_SKIP_REASON),
     ],
     "test_pt2_compliant_tag_fbgemm_int_nbit_split_embedding_codegen_lookup_function": [
         unittest.skip(
@@ -1693,6 +1741,376 @@ class NBitFowardTest(NBitFowardTestCommon):
             row_alignment=8,
         )
 
+    @unittest.skipIf(*gpu_unavailable)
+    @given(
+        D=st.sampled_from([32, 256, 384, 512, 1024]),
+        B=st.integers(min_value=8, max_value=32),
+        T=st.integers(min_value=10, max_value=20),
+        L=st.integers(min_value=10, max_value=100),
+        indices_dtype=st.sampled_from([torch.int32, torch.int64]),
+    )
+    @settings(
+        verbosity=VERBOSITY,
+        max_examples=MAX_EXAMPLES_LONG_RUNNING,
+        deadline=None,
+    )
+    def test_nbit_forward_gpu_seq_int4(
+        self,
+        D: int,
+        B: int,
+        T: int,
+        L: int,
+        indices_dtype: torch.dtype,
+    ) -> None:
+        """The GPU twin of test_nbit_forward_cpu_seq_int4.
+
+        int4 weights out to int4 output, which the GPU kernel could not do at
+        all until it grew the sequence gather: it is a copy of whole stored
+        rows, not a lookup, so it bypasses the dequantise/accumulate kernels.
+        """
+        self.execute_nbit_forward_(
+            T,
+            D,
+            B,
+            log_E=4,
+            L=L,
+            weighted=False,
+            mixed=False,
+            pooling_mode=PoolingMode.NONE,
+            weights_ty=SparseType.INT4,
+            use_cache=False,
+            cache_algorithm=CacheAlgorithm.LRU,  # doesn't matter since we don't use cache
+            use_cpu=False,
+            use_array_for_index_remapping=True,
+            do_pruning=False,
+            mixed_weights_ty=False,
+            indices_dtype=indices_dtype,
+            output_dtype=SparseType.INT4,
+        )
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_nbit_forward_gpu_seq_int4_matches_cpu_bytewise(self) -> None:
+        """The GPU output is the CPU output, byte for byte.
+
+        assert_close on the dequantised values would pass on a kernel that
+        requantised differently, and the point of an int4 output is that the
+        bytes are handed on untouched -- for model 2112384180 they cross into
+        the merge subnet as-is. So compare storage, not values.
+
+        The two backends do not store rows the same way: row_alignment is 1 on
+        CPU and 16 on the GPU, so the stored rows differ in trailing padding
+        while the output rows must not.
+        """
+        T, E, L = 3, 100, 7
+
+        def storage_bytes(t: torch.Tensor) -> torch.Tensor:
+            flat = torch.empty(0, dtype=torch.uint8, device=t.device)
+            flat.set_(t.untyped_storage(), 0, (t.untyped_storage().nbytes(),))
+            return flat
+
+        def make_op(
+            location: EmbeddingLocation, device: str, D: int
+        ) -> IntNBitTableBatchedEmbeddingBagsCodegen:
+            op = IntNBitTableBatchedEmbeddingBagsCodegen(
+                embedding_specs=[
+                    ("", E, D, SparseType.INT4, location) for _ in range(T)
+                ],
+                pooling_mode=PoolingMode.NONE,
+                output_dtype=SparseType.INT4,
+                device=device,
+            )
+            op.fill_random_weights()
+            return op
+
+        # 130 is the case that matters most: its output row is 69 bytes, so the
+        # gather cannot copy in words and falls back to bytes.
+        for D in (32, 130, 512):
+            with self.subTest(D=D):
+                unpadded_row_bytes = D // 2 + 4
+                cpu_op = make_op(EmbeddingLocation.HOST, "cpu", D)
+                gpu_op = make_op(EmbeddingLocation.DEVICE, "cuda", D)
+                for t in range(T):
+                    src = cpu_op.split_embedding_weights(split_scale_shifts=False)[t][0]
+                    dst = gpu_op.split_embedding_weights(split_scale_shifts=False)[t][0]
+                    dst[:, :unpadded_row_bytes].copy_(src[:, :unpadded_row_bytes])
+
+                indices = torch.randint(0, E, (T * L,), dtype=torch.int32)
+                offsets = torch.tensor([i * L for i in range(T + 1)], dtype=torch.int32)
+
+                cpu_out = cpu_op(indices, offsets)
+                device = torch.accelerator.current_accelerator()
+                gpu_out = gpu_op(indices.to(device), offsets.to(device))
+
+                self.assertEqual(cpu_out.dtype, gpu_out.dtype)
+                self.assertEqual(cpu_out.shape, gpu_out.shape)
+                self.assertEqual(
+                    cpu_out.untyped_storage().nbytes(), T * L * unpadded_row_bytes
+                )
+                self.assertTrue(
+                    torch.equal(
+                        storage_bytes(quantized_output_to_host(gpu_out)),
+                        storage_bytes(cpu_out),
+                    ),
+                    f"GPU and CPU int4 outputs differ bytewise at D={D}",
+                )
+                torch.testing.assert_close(
+                    nbit_output_to_float(gpu_out),
+                    nbit_output_to_float(cpu_out),
+                    equal_nan=False,
+                )
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_nbit_forward_gpu_int4_output_rejects_pooling(self) -> None:
+        """int4 output stays a sequence-only feature, as it is on CPU."""
+        op = IntNBitTableBatchedEmbeddingBagsCodegen(
+            embedding_specs=[("", 64, 128, SparseType.INT4, EmbeddingLocation.DEVICE)],
+            pooling_mode=PoolingMode.SUM,
+            output_dtype=SparseType.INT4,
+            device="cuda",
+        )
+        op.fill_random_weights()
+        with self.assertRaisesRegex(RuntimeError, "sequence"):
+            op(
+                torch.tensor(
+                    [1, 2],
+                    dtype=torch.int32,
+                    device=torch.accelerator.current_accelerator(),
+                ),
+                torch.tensor(
+                    [0, 2],
+                    dtype=torch.int32,
+                    device=torch.accelerator.current_accelerator(),
+                ),
+            )
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_nbit_forward_gpu_int4_output_rejects_non_int4_weights(self) -> None:
+        """int4 output is a row copy, so it only makes sense for int4 weights."""
+        op = IntNBitTableBatchedEmbeddingBagsCodegen(
+            embedding_specs=[("", 64, 128, SparseType.INT8, EmbeddingLocation.DEVICE)],
+            pooling_mode=PoolingMode.NONE,
+            output_dtype=SparseType.INT4,
+            device="cuda",
+        )
+        op.fill_random_weights()
+        with self.assertRaisesRegex(RuntimeError, "INT4 output requires"):
+            op(
+                torch.tensor(
+                    [1, 2],
+                    dtype=torch.int32,
+                    device=torch.accelerator.current_accelerator(),
+                ),
+                torch.tensor(
+                    [0, 1, 2],
+                    dtype=torch.int32,
+                    device=torch.accelerator.current_accelerator(),
+                ),
+            )
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_nbit_forward_gpu_seq_int4_pruned_rows_are_zero(self) -> None:
+        """A pruned (-1) index gets an all-zero output row.
+
+        The output comes from at::empty, so a row the gather skips would carry
+        whatever the caching allocator last stored in that memory -- on a
+        shared inference GPU, possibly another request's data. Fill and free
+        some same-sized blocks with 0xFF first, so the allocator hands one back
+        and a skipped row shows up as 0xFF bytes instead of passing by luck.
+        Zero scale, bias and nibbles dequantise to zeros, which is what the
+        dequantising nobag kernels return for a pruned index.
+        """
+        T, E, L = 2, 64, 200
+
+        def storage_bytes(t: torch.Tensor) -> torch.Tensor:
+            flat = torch.empty(0, dtype=torch.uint8, device=t.device)
+            flat.set_(t.untyped_storage(), 0, (t.untyped_storage().nbytes(),))
+            return flat
+
+        # 130 gives a 69-byte row, so the byte-copy branch is covered too.
+        for D in (32, 130):
+            with self.subTest(D=D):
+                row_bytes = D // 2 + 4
+                op = IntNBitTableBatchedEmbeddingBagsCodegen(
+                    embedding_specs=[
+                        ("", E, D, SparseType.INT4, EmbeddingLocation.DEVICE)
+                        for _ in range(T)
+                    ],
+                    pooling_mode=PoolingMode.NONE,
+                    output_dtype=SparseType.INT4,
+                    device="cuda",
+                )
+                op.fill_random_weights()
+
+                indices = torch.randint(0, E, (T * L,), dtype=torch.int32)
+                pruned = torch.zeros(T * L, dtype=torch.bool)
+                pruned[::3] = True
+                indices[pruned] = -1
+                offsets = torch.tensor([i * L for i in range(T + 1)], dtype=torch.int32)
+                device = torch.accelerator.current_accelerator()
+                indices_gpu = indices.to(device)
+                offsets_gpu = offsets.to(device)
+
+                garbage = [
+                    torch.full(
+                        (T * L * row_bytes,),
+                        0xFF,
+                        dtype=torch.uint8,
+                        device=indices_gpu.device,
+                    )
+                    for _ in range(8)
+                ]
+                del garbage
+
+                output = op(indices_gpu, offsets_gpu)
+                self.assertEqual(output.untyped_storage().nbytes(), T * L * row_bytes)
+                out_bytes = storage_bytes(quantized_output_to_host(output)).view(
+                    T * L, row_bytes
+                )
+
+                self.assertTrue(
+                    torch.all(out_bytes[pruned] == 0),
+                    f"pruned rows are not zero at D={D}",
+                )
+                # The other rows are still the stored rows, byte for byte.
+                weights = [
+                    op.split_embedding_weights(split_scale_shifts=False)[t][0].cpu()
+                    for t in range(T)
+                ]
+                for row in (~pruned).nonzero().flatten().tolist():
+                    stored = weights[row // L][indices[row], :row_bytes]
+                    self.assertTrue(
+                        torch.equal(out_bytes[row], stored),
+                        f"row {row} differs from its stored row at D={D}",
+                    )
+
+    @unittest.skipIf(*gpu_unavailable)
+    @given(
+        D=st.sampled_from([32, 130, 512]),
+        B=st.integers(min_value=8, max_value=32),
+        T=st.integers(min_value=10, max_value=20),
+        L=st.integers(min_value=10, max_value=100),
+        cache_algorithm=st.sampled_from([CacheAlgorithm.LRU, CacheAlgorithm.LFU]),
+        do_pruning=st.booleans(),
+        indices_dtype=st.sampled_from([torch.int32, torch.int64]),
+    )
+    @settings(
+        verbosity=VERBOSITY,
+        max_examples=MAX_EXAMPLES_LONG_RUNNING,
+        deadline=None,
+    )
+    def test_nbit_forward_gpu_seq_int4_cached(
+        self,
+        D: int,
+        B: int,
+        T: int,
+        L: int,
+        cache_algorithm: CacheAlgorithm,
+        do_pruning: bool,
+        indices_dtype: torch.dtype,
+    ) -> None:
+        """test_nbit_forward_gpu_seq_int4 with every table MANAGED_CACHING, so
+        the gather reads rows from lxu_cache_weights."""
+        self.execute_nbit_forward_(
+            T,
+            D,
+            B,
+            log_E=4,
+            L=L,
+            weighted=False,
+            mixed=False,
+            pooling_mode=PoolingMode.NONE,
+            weights_ty=SparseType.INT4,
+            use_cache=True,
+            cache_algorithm=cache_algorithm,
+            use_cpu=False,
+            use_array_for_index_remapping=True,
+            do_pruning=do_pruning,
+            mixed_weights_ty=False,
+            indices_dtype=indices_dtype,
+            output_dtype=SparseType.INT4,
+        )
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_nbit_forward_gpu_seq_int4_cache_matches_device_bytewise(self) -> None:
+        """A MANAGED_CACHING table returns the same bytes as a DEVICE one.
+
+        The cache holds far fewer rows than the batch touches, so one forward
+        mixes hits (copied from lxu_cache_weights) with misses (read from UVM);
+        both are asserted to occur. Pruned (-1) indices must still come back as
+        zero rows on a cached table.
+        """
+        T, E, L = 3, 1000, 300
+        device = torch.accelerator.current_accelerator()
+
+        def storage_bytes(t: torch.Tensor) -> torch.Tensor:
+            flat = torch.empty(0, dtype=torch.uint8, device=t.device)
+            flat.set_(t.untyped_storage(), 0, (t.untyped_storage().nbytes(),))
+            return flat
+
+        def make_op(
+            location: EmbeddingLocation, D: int
+        ) -> IntNBitTableBatchedEmbeddingBagsCodegen:
+            return IntNBitTableBatchedEmbeddingBagsCodegen(
+                embedding_specs=[
+                    ("", E, D, SparseType.INT4, location) for _ in range(T)
+                ],
+                pooling_mode=PoolingMode.NONE,
+                output_dtype=SparseType.INT4,
+                device="cuda",
+                cache_load_factor=0.05,
+            )
+
+        # 130 gives a 69-byte row, so the byte-copy branch is covered too.
+        for D in (32, 130):
+            with self.subTest(D=D):
+                row_bytes = D // 2 + 4
+                ref_op = make_op(EmbeddingLocation.DEVICE, D)
+                ref_op.fill_random_weights()
+                cached_op = make_op(EmbeddingLocation.MANAGED_CACHING, D)
+                cached_op.initialize_weights()
+                for t in range(T):
+                    cached_op.split_embedding_weights(split_scale_shifts=False)[t][
+                        0
+                    ].copy_(
+                        ref_op.split_embedding_weights(split_scale_shifts=False)[t][0]
+                    )
+                cached_op.reset_cache_states()
+
+                indices = torch.randint(0, E, (T * L,), dtype=torch.int32)
+                pruned = torch.zeros(T * L, dtype=torch.bool)
+                pruned[::5] = True
+                indices[pruned] = -1
+                offsets = torch.arange(T + 1, dtype=torch.int32) * L
+                indices_gpu = indices.to(device)
+                offsets_gpu = offsets.to(device)
+
+                ref_out = ref_op(indices_gpu, offsets_gpu)
+                cached_out = cached_op(indices_gpu, offsets_gpu)
+
+                locations = torch.ops.fbgemm.lxu_cache_lookup(
+                    torch.ops.fbgemm.linearize_cache_indices(
+                        cached_op.cache_hash_size_cumsum, indices_gpu, offsets_gpu
+                    ),
+                    cached_op.lxu_cache_state,
+                    cached_op.total_cache_hash_size,
+                ).cpu()
+                hit = locations[~pruned] != -1
+                self.assertGreater(int(hit.sum().item()), 0, "no cache hits")
+                self.assertGreater(int((~hit).sum().item()), 0, "no cache misses")
+
+                cached_bytes = storage_bytes(quantized_output_to_host(cached_out))
+                self.assertEqual(cached_bytes.numel(), T * L * row_bytes)
+                self.assertTrue(
+                    torch.equal(
+                        cached_bytes, storage_bytes(quantized_output_to_host(ref_out))
+                    ),
+                    f"cached and device int4 outputs differ bytewise at D={D}",
+                )
+                self.assertTrue(
+                    torch.all(cached_bytes.view(T * L, row_bytes)[pruned] == 0),
+                    f"pruned rows are not zero on the cached table at D={D}",
+                )
+
     def test_nbit_forward_cpu_seq_rejects_index_at_row_count(self) -> None:
         """The sequence gather rejects an index equal to the table's row count.
 
@@ -1869,7 +2287,7 @@ class NBitFowardTest(NBitFowardTestCommon):
         offsets = torch.ops.fbgemm.asynchronous_complete_cumsum(lengths)
         quant_cc_output = quant_cc(indices.int(), offsets.int())
         dequant_cc_output = dequant_cc(indices.int(), offsets.int())
-        cuda_device = torch.accelerator.current_accelerator("cuda")
+        cuda_device = torch.accelerator.current_accelerator()
         if nbit_weights_ty == SparseType.INT8:
             dequant_output_from_quant_cc = (
                 torch.ops.fbgemm.Fused8BitRowwiseQuantizedToFloatOrHalf(
