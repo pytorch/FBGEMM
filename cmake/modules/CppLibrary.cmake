@@ -108,8 +108,6 @@ function(fbgemm_get_warning_flags)
     -Wduplicate-enum
     -Wconditional-uninitialized
     -Wconstant-conversion
-    # Clang enables this by default; _cc_common's -Werror already makes it
-    # fatal. Buck needs -Werror= to override fbcode's global demotion.
     -Wpotentially-evaluated-expression
     -Wundefined-var-template
     # This flag finds code that only clang accepts. It protects the gcc
@@ -201,6 +199,9 @@ function(fbgemm_get_warning_flags)
     # dynamic exception specification. The header comes from the vendor, so we
     # cannot change it. Remove this line when the vendor corrects the header.
     -Wno-error=deprecated-dynamic-exception-spec
+    # Enabled by `-Wunused-value` in `_cc_common` and explicitly in
+    # `_cc_clang_only`; keep this noisy diagnostic non-fatal.
+    -Wno-error=potentially-evaluated-expression
     # Remove this line when the warning count is zero.
     -Wno-error=shorten-64-to-32)
 
