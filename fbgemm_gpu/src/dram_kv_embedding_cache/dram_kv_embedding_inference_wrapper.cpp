@@ -260,7 +260,10 @@ std::pair<int64_t, int64_t> separate_row_sizes(
 }
 
 constexpr int64_t kCudaRowAlignment = 16;
-constexpr int64_t kHbmCacheAssoc = 32;
+constexpr int64_t kHbmCacheAssoc =
+    DramKVEmbeddingInferenceWrapper::kHbmCacheSetRows;
+// Device bytes of a cache slot besides its row: its tag and LRU stamp.
+constexpr int64_t kHbmCacheTagAndLruBytes = 2 * sizeof(int64_t);
 // Keys probed per step by cache maintenance (invalidation), so its device
 // scratch, about 320 bytes per key, stays bounded however many keys a write
 // or a snapshot names.
@@ -3061,16 +3064,44 @@ std::shared_ptr<KVHbmRowCache> DramKVEmbeddingInferenceWrapper::hbm_cache_for(
   return cache;
 }
 
-int64_t DramKVEmbeddingInferenceWrapper::hbm_cache_footprint_bytes() const {
+int64_t DramKVEmbeddingInferenceWrapper::get_hbm_cache_rows() const {
   std::scoped_lock lock(hbm_cache_mutex_);
-  const auto rows = hbm_cache_rows_.value_or(0);
-  if (rows <= 0) {
-    return 0;
-  }
+  return hbm_cache_rows_.value_or(0);
+}
+
+int64_t DramKVEmbeddingInferenceWrapper::hbm_cache_footprint_bytes() const {
+  const auto rows = get_hbm_cache_rows();
+  return rows > 0 ? hbm_cache_bytes_for_rows(rows, get_cuda_row_bytes()) : 0;
+}
+
+int64_t DramKVEmbeddingInferenceWrapper::hbm_cache_bytes_for_rows(
+    int64_t rows,
+    int64_t cuda_row_bytes) {
+  TORCH_CHECK(
+      rows > 0 && cuda_row_bytes > 0,
+      "HBM row cache of ",
+      rows,
+      " rows of ",
+      cuda_row_bytes,
+      " bytes");
   const auto slots =
       std::max<int64_t>(rows / kHbmCacheAssoc, 1) * kHbmCacheAssoc;
-  constexpr int64_t kTagAndLruBytes = 2 * sizeof(int64_t);
-  return slots * (get_cuda_row_bytes() + kTagAndLruBytes);
+  return slots * (cuda_row_bytes + kHbmCacheTagAndLruBytes);
+}
+
+int64_t DramKVEmbeddingInferenceWrapper::hbm_cache_rows_for_bytes(
+    int64_t bytes,
+    int64_t cuda_row_bytes) {
+  TORCH_CHECK(
+      bytes >= 0 && cuda_row_bytes > 0,
+      "HBM row cache of ",
+      bytes,
+      " bytes of ",
+      cuda_row_bytes,
+      "-byte rows");
+  const auto set_bytes =
+      kHbmCacheAssoc * (cuda_row_bytes + kHbmCacheTagAndLruBytes);
+  return bytes / set_bytes * kHbmCacheAssoc;
 }
 
 void DramKVEmbeddingInferenceWrapper::allocate_hbm_cache(

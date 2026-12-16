@@ -595,6 +595,59 @@ TEST_P(HbmGenerationTest, FootprintCoversRowsTagsAndLru) {
       1024 * (full_->get_cuda_row_bytes() + 2 * sizeof(int64_t)));
 }
 
+// Rows sized from a byte budget are whole 32-way sets whose footprint fits it.
+TEST(HbmCacheSizingTest, RowsForBytesAreTheWholeSetsThatFit) {
+  constexpr int64_t kRowBytes = 80;
+  constexpr int64_t kSetBytes = 32 * (kRowBytes + 2 * sizeof(int64_t));
+  EXPECT_EQ(
+      DramKVEmbeddingInferenceWrapper::hbm_cache_rows_for_bytes(
+          3 * kSetBytes, kRowBytes),
+      96);
+  EXPECT_EQ(
+      DramKVEmbeddingInferenceWrapper::hbm_cache_rows_for_bytes(
+          4 * kSetBytes - 1, kRowBytes),
+      96);
+  EXPECT_EQ(
+      DramKVEmbeddingInferenceWrapper::hbm_cache_rows_for_bytes(
+          kSetBytes - 1, kRowBytes),
+      0);
+  EXPECT_EQ(
+      DramKVEmbeddingInferenceWrapper::hbm_cache_bytes_for_rows(96, kRowBytes),
+      3 * kSetBytes);
+  EXPECT_EQ(
+      DramKVEmbeddingInferenceWrapper::hbm_cache_bytes_for_rows(16, kRowBytes),
+      kSetBytes);
+}
+
+// A cache sized from a byte budget, larger than the planned 1024 rows, serves
+// the backend's rows and hits on the second read.
+TEST_P(HbmGenerationTest, CacheSizedFromBytesServesItsRows) {
+  const auto backend = std::make_shared<ControlledBackend>();
+  auto wrapper = make_unplanned_wrapper(backend);
+  const auto rows = DramKVEmbeddingInferenceWrapper::hbm_cache_rows_for_bytes(
+      8 << 20, wrapper->get_cuda_row_bytes());
+  ASSERT_GT(rows, 1024);
+  wrapper->set_hbm_cache_rows(rows);
+  wrapper->set_hbm_cache_direct_output(GetParam());
+  wrapper->allocate_hbm_cache(c10::Device(at::kCUDA, 0));
+  EXPECT_EQ(wrapper->get_hbm_cache_rows(), rows);
+  EXPECT_EQ(
+      wrapper->hbm_cache_footprint_bytes(),
+      rows * (wrapper->get_cuda_row_bytes() + 2 * sizeof(int64_t)));
+  // 64 distinct positive ids up to about 1e13, out of order.
+  const auto keys = at::arange(1, 65, at::kLong)
+                        .mul(6151)
+                        .remainder(9973)
+                        .mul(1'000'000'007LL);
+  wrapper->set_embeddings(keys, at::full({64, 72}, 9, at::kByte), 1000);
+
+  expect_rows(read_keys(wrapper, keys, 0), 9);
+  const auto hits = wrapper->get_hbm_cache_stats()[0];
+  expect_rows(read_keys(wrapper, keys, 0), 9);
+
+  EXPECT_EQ(wrapper->get_hbm_cache_stats()[0], hits + 64);
+}
+
 TEST_P(HbmGenerationTest, InvalidatesBothMethodsAndCards) {
   expect_rows(read(full_, 1, 0), 10);
   expect_rows(read(early_, 1, 1), 10);

@@ -186,11 +186,25 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   std::vector<int64_t> get_hbm_cache_stats();
 
   // Rows of this wrapper's HBM row cache, as planned at publish for a KV-ZCH
-  // GPU serving table. Without rows (the default) there is no HBM cache, and
-  // writes and lookups skip the GPU serving bookkeeping.
+  // GPU serving table, possibly scaled at serving (the predictor's
+  // --kv_hbm_cache_planned_bytes_scale). Without rows (the default) there is
+  // no HBM cache, and writes and lookups skip the GPU serving bookkeeping.
   void set_hbm_cache_rows(int64_t rows);
+  // The rows set_hbm_cache_rows last set; zero when none.
+  int64_t get_hbm_cache_rows() const;
   // Device bytes of the HBM row cache; zero when off.
   int64_t hbm_cache_footprint_bytes() const;
+  // hbm_cache_footprint_bytes of a cache of `rows` (> 0) cuda_row_bytes-byte
+  // rows.
+  static int64_t hbm_cache_bytes_for_rows(int64_t rows, int64_t cuda_row_bytes);
+  // The most rows, in whole sets, of an HBM row cache of cuda_row_bytes-byte
+  // rows whose hbm_cache_footprint_bytes fits in `bytes`; zero when not one
+  // set fits.
+  static int64_t hbm_cache_rows_for_bytes(
+      int64_t bytes,
+      int64_t cuda_row_bytes);
+  // Rows of an HBM row cache set; caches hold whole sets.
+  static constexpr int64_t kHbmCacheSetRows = 32;
   // Allocates the HBM row cache on device at load. It is then the only cache
   // of this KV table: lookups on any other device fail.
   void allocate_hbm_cache(const c10::Device& device);
