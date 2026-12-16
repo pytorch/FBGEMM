@@ -49,6 +49,12 @@ DEFINE_bool(
     "After a served snapshot publishes, invalidate only the keys the backend "
     "reports the snapshot dropped, instead of checking every cached key. "
     "Backends that cannot tell are swept as before.");
+DEFINE_bool(
+    kv_hbm_cache_direct_output,
+    false,
+    "Initial value of the KV HBM row cache direct-output lookup, which writes "
+    "lookup rows in request order with one fused kernel instead of sorting "
+    "unique ids. set_hbm_cache_direct_output overrides it.");
 
 namespace fbgemm_gpu {
 namespace {
@@ -720,7 +726,8 @@ class KVHbmRowCache {
       bool fused_enabled) {
     if (!fused_enabled || !keys.is_cuda() || keys.dim() != 1 ||
         keys.numel() == 0 || keys.numel() > 512 * 1024 || assoc_ > 32 ||
-        row_bytes_ != 80 || logical_row_bytes != 72) {
+        row_bytes_ != 80 ||
+        (logical_row_bytes != 72 && logical_row_bytes != 80)) {
       ++direct_fallback_unsupported_;
       return std::nullopt;
     }
