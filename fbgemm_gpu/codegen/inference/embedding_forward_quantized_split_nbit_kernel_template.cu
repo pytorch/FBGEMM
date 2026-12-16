@@ -8,6 +8,7 @@
 
 // clang-format off
 {% set wdesc =  "weighted" if weighted else "unweighted" %}
+{% set fp32_dequant_capable = emb_weight_type.enum_name in ["INT8", "INT4"] and not nobag %}
 #include "fbgemm_gpu/embedding_forward_template_helpers.cuh"
 #include "fbgemm_gpu/utils/tensor_accessor_builder.h"
 
@@ -164,7 +165,7 @@ __global__ void
 {% endif %}
 
 // TODO: increase code sharing (templates for accumulator_ty, accumulation, outputs per thread, etc?)
-template<typename index_t, typename output_t, size_t OutputRowsPerThread_, size_t WarpsPerBlock_, size_t InputRowsInFlight_, size_t MinNum128BRows_, size_t MaxNum128BRows_, bool DeviceOnly, bool PackedMode>
+template<typename index_t, typename output_t, size_t OutputRowsPerThread_, size_t WarpsPerBlock_, size_t InputRowsInFlight_, size_t MinNum128BRows_, size_t MaxNum128BRows_, bool DeviceOnly, bool PackedMode, bool Fp32Dequant>
 __launch_bounds__(WarpsPerBlock_ * kWarpSize)
 __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{{ wdesc }}_kernel_small_L(
   const pta::PackedTensorAccessor64<uint8_t, 1, at::RestrictPtrTraits> dev_weights,
@@ -336,6 +337,21 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
   for (int32_t i = 0; i < OutputRowsPerThread; ++i) {
     Ls_acc[i] = PackedMode ? shfl_sync(Ls[i], packed_bag_acc_idx * uint4_loads_per_row) : Ls[i];
   }
+
+  {% if fp32_dequant_capable %}
+  // Fp32Dequant: like the CPU kernels, skip -1 indices and treat a bag's first
+  // valid row apart, so the accumulate stage needs its bags' index starts.
+  [[maybe_unused]] int32_t indices_starts_acc[OutputRowsPerThread];
+  [[maybe_unused]] bool first_row[OutputRowsPerThread];
+  if constexpr (Fp32Dequant) {
+    static_assert(std::is_same_v<output_t, float>);
+    #pragma unroll OutputRowsPerThread
+    for (int32_t i = 0; i < OutputRowsPerThread; ++i) {
+      indices_starts_acc[i] = PackedMode ? shfl_sync(indices_starts[i], packed_bag_acc_idx * uint4_loads_per_row) : indices_starts[i];
+      first_row[i] = true;
+    }
+  }
+  {% endif %}
 
   const index_t* indices_ = &indices[0];
 
@@ -538,6 +554,13 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
         if (!valid) {
           continue;
         }
+        {% if fp32_dequant_capable %}
+        if constexpr (Fp32Dequant) {
+          if (indices_[indices_starts_acc[i] + L_start + input_row_idx] == -1) {
+            continue;
+          }
+        }
+        {% endif %}
         const uint32_t* row = reinterpret_cast<const uint32_t*>(&buffers[warp_idx][i][input_row_idx][0]);
         // scale and bias are at the beginning of each row.
         // rationale: have scale/shift at start since these get loaded first
@@ -554,6 +577,22 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
 
         using scalar_t = {{ emb_weight_type.cpp_type_name }};
 
+        {% if fp32_dequant_capable %}
+        if constexpr (Fp32Dequant) {
+          float2 scale_bias = __half22float2(shift_scale);
+          {% if weighted %}
+          scale_bias.x = __fmul_rn(scale_bias.x, row_weight);
+          scale_bias.y = __fmul_rn(scale_bias.y, row_weight);
+          {% endif %}
+          #pragma unroll AccumulateStoreRequests
+          for (int32_t j = 0; j < AccumulateStoreRequests; ++j) {
+            scalar_t v = reinterpret_cast<const scalar_t*>(row)[kWarpSize * j + threadIdx.x];
+            accumulators[i][j].add_fp32_dequant(v, scale_bias, first_row[i]);
+          }
+          first_row[i] = false;
+          continue;
+        }
+        {% endif %}
         #pragma unroll AccumulateStoreRequests
         for (int32_t j = 0; j < AccumulateStoreRequests; ++j) {
           scalar_t v = reinterpret_cast<const scalar_t*>(row)[kWarpSize * j + threadIdx.x];
@@ -721,7 +760,12 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
   #pragma unroll OutputRowsPerThread
   for (int32_t i = 0; i < OutputRowsPerThread; ++i) {
     const uint32_t b = min(static_cast<uint32_t>(bb * num_packed_bags * OutputRowsPerThread + i * num_packed_bags + packed_bag_store_idx), static_cast<uint32_t>(B - 1));
+    {% if fp32_dequant_capable %}
+    // --prec-div=false makes 1.0 / L approximate; the CPU kernels divide exactly.
+    const float inv_L = (mean_pooling && Ls_acc[i] != 0) ? (Fp32Dequant ? __fdiv_rn(1.0f, static_cast<float>(Ls_acc[i])) : static_cast<float>(1.0) / Ls_acc[i]) : static_cast<float>(1.0);
+    {% else %}
     const float inv_L = (mean_pooling && Ls_acc[i] != 0) ? static_cast<float>(1.0) / Ls_acc[i] : static_cast<float>(1.0);
+    {% endif %}
 
     if constexpr (std::is_same_v<output_t, float> || std::is_same_v<output_t, at::Half> || std::is_same_v<output_t, at::BFloat16>) {
       #pragma unroll AccumulateStoreRequests
@@ -801,6 +845,7 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
 {% for packed_mode in ['true', 'false'] %}
 {% for device_only in ['true', 'false'] %}
 {% for output_type in ['at::Half', 'at::BFloat16', 'float', 'uint8_t'] %}
+{% for fp32_dequant in (['false', 'true'] if fp32_dequant_capable and output_type == 'float' else ['false']) %}
 {% for index_type in ['int32_t', 'int64_t'] %}
 {% for params in emb_weight_type.template_params %}
 
@@ -819,7 +864,8 @@ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if nobag else ""
   {{ params.min_128b_rows }},
   {{ params.max_128b_rows }},
   {{ device_only }},
-  {{ packed_mode }} > (
+  {{ packed_mode }},
+  {{ fp32_dequant }} > (
   const pta::PackedTensorAccessor64<uint8_t, 1, at::RestrictPtrTraits> dev_weights,
   const pta::PackedTensorAccessor64<uint8_t, 1, at::RestrictPtrTraits> uvm_weights,
   const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits> weights_placements,
@@ -856,6 +902,7 @@ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if nobag else ""
 
 {% endfor %} // for params in emb_weight_type.template_params
 {% endfor %} // for index_type in ['int32_t', 'int64_t']
+{% endfor %} // for fp32_dequant
 {% endfor %} // for output_type in [True, False]
 {% endfor %} // device_only in [True, False]
 {% endfor %} // packed_bags in ['true', 'false']
