@@ -596,7 +596,11 @@ def main(argv: list[str]) -> None:
     # Handle command line args before passing to main setup() method.
     build = FbgemmGpuBuild.from_args(argv)
     # Repair command line args for setup() method.
-    sys.argv = [sys.argv[0]] + build.other_args
+    # CMake -D args are passed to setup() through cmake_args; scikit-build 1.0
+    # no longer strips them from argv, so setuptools would reject them.
+    sys.argv = [sys.argv[0]] + [
+        arg for arg in build.other_args if not arg.startswith("-D")
+    ]
 
     # Skip the build step if running under Nova non-prebuild step
     if build.nova_non_prebuild_step():
