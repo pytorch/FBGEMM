@@ -24,7 +24,7 @@ numpy>=2.0.2
 parameterized
 pyre-extensions
 pyyaml
-scikit-build
+scikit-build<1
 setuptools==78.1.1
 setuptools_git_versioning>=3.0.0
 tabulate
