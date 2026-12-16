@@ -3279,8 +3279,8 @@ def _kernel_scale_fp8_row(
         stride_on (int): Stride of n dimension of output.
         BLOCK_SIZE (int): Block size for data loads.
     """
-    pid = tl.program_id(0)
-    n_offset = tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(0).to(tl.int64)
+    n_offset = tl.arange(0, BLOCK_SIZE).to(tl.int64)
     # Load activation scale for this row.
     row_scale = tl.load(x_scale + pid)
 
