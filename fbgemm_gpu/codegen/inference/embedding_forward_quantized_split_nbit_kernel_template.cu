@@ -8,6 +8,8 @@
 
 // clang-format off
 {% set wdesc =  "weighted" if weighted else "unweighted" %}
+{#- Smallest row bucket (in 128 B rows) that gfx1250 splits across two warps per bag; 0 = never. Keep in sync with the host template. #}
+{%- macro split_d_min_num_128b_rows(ty) %}{{ 0 if nobag else (16 if ty == "INT8" else (8 if ty == "INT4" else 0)) }}{%- endmacro %}
 #include "fbgemm_gpu/embedding_forward_template_helpers.cuh"
 #include "fbgemm_gpu/utils/tensor_accessor_builder.h"
 
@@ -212,6 +214,21 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
       static_cast<int32_t>(MinNum128BRows_);
   constexpr int32_t MaxNum128BRows =
       static_cast<int32_t>(MaxNum128BRows_);
+#if defined(USE_ROCM) && defined(__gfx1250__)
+  constexpr bool kIsGfx1250 = true;
+#else
+  constexpr bool kIsGfx1250 = false;
+#endif
+  // On gfx1250 (wave32), each bag of the large-row INT8/INT4 buckets is split
+  // across two warps: warp h owns lanes [32 * h, 32 * h + 32) of a virtual
+  // 64-lane wave, so every lane keeps the wave64 per-thread work and
+  // accumulator count. Must match the host launch (nbit_warps_per_bag).
+  constexpr int32_t kSplitDMinNum128BRows = {{ split_d_min_num_128b_rows(emb_weight_type.enum_name) }};
+  constexpr bool SplitD = kIsGfx1250 && kSplitDMinNum128BRows > 0 &&
+      !PackedMode && !std::is_same_v<output_t, uint8_t> &&
+      MinNum128BRows >= kSplitDMinNum128BRows;
+  constexpr int32_t kVW = SplitD ? 2 * kWarpSize : kWarpSize;
+  [[maybe_unused]] constexpr int32_t kWarpsPerBag = SplitD ? 2 : 1;
   const int32_t T = weights_offsets.size(0);
   {% if not nobag %}
   const bool mean_pooling = static_cast<PoolingMode>(pooling_mode) == PoolingMode::MEAN;
@@ -225,7 +242,7 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
 #ifdef USE_ROCM
   for (int64_t bb_t =
            static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
-       bb_t < static_cast<int64_t>(fd_B.D()) * T;
+       bb_t < static_cast<int64_t>(fd_B.D()) * T * kWarpsPerBag;
        bb_t += static_cast<int64_t>(blockDim.y) * gridDim.x) {
 #else
   const int64_t bb_t =
@@ -241,14 +258,16 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
 
   int32_t t;
   int32_t bb;
-  if (bb_t <= std::numeric_limits<int32_t>::max()) {
-    fd_B.DivMod(static_cast<int32_t>(bb_t), &t, &bb);
+  const int64_t bag_t = SplitD ? (bb_t >> 1) : bb_t;
+  const int32_t d_half = SplitD ? static_cast<int32_t>(bb_t & 1) : 0;
+  if (bag_t <= std::numeric_limits<int32_t>::max()) {
+    fd_B.DivMod(static_cast<int32_t>(bag_t), &t, &bb);
   } else {
     // FixedDivisor accepts only int32_t dividends. The quotient is bounded by
     // T and the remainder by fd_B.D(), so both results still fit in int32_t.
     const int64_t B_divisor = fd_B.D();
-    t = static_cast<int32_t>(bb_t / B_divisor);
-    bb = static_cast<int32_t>(bb_t % B_divisor);
+    t = static_cast<int32_t>(bag_t / B_divisor);
+    bb = static_cast<int32_t>(bag_t % B_divisor);
   }
 
   {% if not nobag %}
@@ -276,13 +295,15 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
 #endif
   }
   // Number of requests to row during accumulate and store stages w.r.t. different warp/wave sizes
-  constexpr int32_t AccumulateStoreRequests = (kWarpSize == 64) ? (MaxNum128BRows + 1) / 2 : MaxNum128BRows;
+  constexpr int32_t AccumulateStoreRequests = (kVW == 64) ? (MaxNum128BRows + 1) / 2 : MaxNum128BRows;
   const int64_t weights_offset = weights_offsets[t];
   const int32_t D_total = padded_D(D, weight_ty);
   const int32_t D_padding = D_total - D;
 
   const int32_t warp_idx = static_cast<int32_t>(threadIdx.y);
   const int32_t thread_idx = static_cast<int32_t>(threadIdx.x);
+  // Column lane within the (virtual, for SplitD) wave that owns this bag.
+  [[maybe_unused]] const int32_t vlane = d_half * kWarpSize + thread_idx;
   int32_t indices_starts[OutputRowsPerThread];
   int32_t Ls[OutputRowsPerThread];
   int32_t max_Ls = 0;
@@ -368,15 +389,25 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
     __shared__ AllIndiceWeights buffers_indice_weights;
     {% endif %}
 
+    // With SplitD, half h reads uint32 kVW * j + 32 * h + lane, i.e. uint4
+    // 16 * j + 8 * h + [0, 8): each warp loads only those, plus one slot for
+    // the row's scale/bias header (uint4 0).
+    constexpr int32_t kLoadSlotsPerRow =
+        SplitD ? NumUint4LoadsPerRow / 2 + 1 : NumUint4LoadsPerRow;
     for (int32_t load_idx = thread_idx;
-         load_idx < input_rows_in_flight * NumUint4LoadsPerRow;
+         load_idx < input_rows_in_flight * kLoadSlotsPerRow;
          load_idx += kWarpSize) {
-      int32_t row_load_idx = load_idx % NumUint4LoadsPerRow;
+      int32_t row_load_idx = load_idx % kLoadSlotsPerRow;
+      if constexpr (SplitD) {
+        row_load_idx = row_load_idx == kLoadSlotsPerRow - 1
+            ? 0
+            : (row_load_idx / 8) * 16 + 8 * d_half + row_load_idx % 8;
+      }
       if constexpr (PackedMode) {
         // The actual row index in packed bag w.r.t. the required uint4 loads.
         row_load_idx %= uint4_loads_per_row;
       }
-      const int32_t input_row_idx = load_idx / NumUint4LoadsPerRow;
+      const int32_t input_row_idx = load_idx / kLoadSlotsPerRow;
       // In case of PackedMode, packed_bag_load_idx already takes into account uint4_loads_per_row,
       // so only the packed_bag index should be evaluated against total number of packed bags.
       bool load_idx_valid = PackedMode ? packed_bag_load_idx < num_packed_bags : row_load_idx < uint4_loads_per_row;
@@ -556,7 +587,7 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
 
         #pragma unroll AccumulateStoreRequests
         for (int32_t j = 0; j < AccumulateStoreRequests; ++j) {
-          scalar_t v = reinterpret_cast<const scalar_t*>(row)[kWarpSize * j + threadIdx.x];
+          scalar_t v = reinterpret_cast<const scalar_t*>(row)[kVW * j + vlane];
           {% if weighted %}
           accumulators[i][j].fma(v, {% if emb_weight_type.primitive_type == "INT" %} shift_scale, {% elif emb_weight_type.enum_name == "FP8" %} exponent_bits, exponent_bias, {% endif %} row_weight);
           {% else %}
@@ -727,8 +758,8 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
       #pragma unroll AccumulateStoreRequests
       for (int32_t j = 0; j < AccumulateStoreRequests; ++j) {
         int32_t output_d =
-            kWarpSize * j * kOutputsPerThread +
-            thread_idx * kOutputsPerThread - D_padding;
+            kVW * j * kOutputsPerThread +
+            vlane * kOutputsPerThread - D_padding;
         if constexpr (PackedMode) {
           // Offset global output_d index with the size of outputs per bag w.r.t. current
           // packed bag index

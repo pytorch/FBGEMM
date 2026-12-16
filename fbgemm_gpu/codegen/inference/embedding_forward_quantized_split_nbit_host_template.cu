@@ -23,6 +23,22 @@ using Tensor = at::Tensor;
 
 namespace nbit {
 
+{% if is_rocm and not nobag %}
+// Warps launched per bag: 2 for the gfx1250 large-row buckets the kernel
+// splits across two wave32 warps (SplitD in the kernel template), else 1.
+template <typename output_t, bool PackedMode>
+inline int32_t nbit_warps_per_bag(
+    const bool is_gfx1250,
+    const int32_t min_num_128b_rows,
+    const int32_t split_d_min_num_128b_rows) {
+  return (is_gfx1250 && split_d_min_num_128b_rows > 0 && !PackedMode &&
+          !std::is_same_v<output_t, uint8_t> &&
+          min_num_128b_rows >= split_d_min_num_128b_rows)
+      ? 2
+      : 1;
+}
+{% endif %}
+
 {% if nobag and not weighted %}
 {% for long_l_type, long_l_dim in [("INT4", 64), ("INT8", 128)] %}
 __launch_bounds__(4 * {{ 64 if is_rocm else 32 }})
@@ -88,6 +104,9 @@ __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_no
 
 }
 
+{#- Smallest row bucket (in 128 B rows) that gfx1250 splits across two warps per bag; 0 = never. Keep in sync with the kernel template. #}
+{%- macro split_d_min_num_128b_rows(ty) %}{{ 16 if ty == "INT8" else (8 if ty == "INT4" else 0) }}{%- endmacro %}
+
 {%- macro define_kernel_invocation(emb_weight_type) %}
     {%- set func_name = "nbit::" + emb_weight_type + "_split_embedding" + ("_nobag" if nobag else "") + "_codegen_forward_" + wdesc + "_kernel_small_L" %}
 
@@ -99,7 +118,7 @@ __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_no
       FBGEMM_LAUNCH_KERNEL( \
         ({{ func_name }}<index_t, output_t, OutputRowsPerThread, kWarpsPerBlock, InputRowsInFlight, MinNum128BRows, MaxNum128BRows, DeviceOnly, PackedMode>), \
         utils::cuda::cap_grid_dim_x( \
-            nbit::div_round_up(T * nbit::div_round_up(B, num_packed_bags * OutputRowsPerThread), kWarpsPerBlock), \
+            nbit::div_round_up(T * nbit::div_round_up(B, num_packed_bags * OutputRowsPerThread){% if is_rocm and not nobag %} * nbit::nbit_warps_per_bag<output_t, PackedMode>(is_gfx1250, MinNum128BRows, {{ split_d_min_num_128b_rows(emb_weight_type) }}){% endif %}, kWarpsPerBlock), \
             warp_size * kWarpsPerBlock, \
             at::cuda::getCurrentCUDAStream()), \
         dim3(warp_size, kWarpsPerBlock), \
@@ -345,6 +364,10 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
 
     constexpr int32_t kWarpsPerBlock = 4;
     const auto warp_size = kWarpSizeHost();
+    {%- if is_rocm and not nobag %}
+    const bool is_gfx1250 =
+        strncmp(at::cuda::getCurrentDeviceProperties()->gcnArchName, "gfx1250", 7) == 0;
+    {%- endif %}
     const auto device_only = lxu_cache_weights.numel() == 0 && uvm_weights.numel() == 0;
     // PackedMode is only available for ROCm devices
     {%- if not nobag %}
