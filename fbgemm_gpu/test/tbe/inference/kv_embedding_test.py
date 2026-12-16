@@ -2448,6 +2448,64 @@ class KVEmbeddingCudaTest(TestCase):
                 self.assertGreater(misses, 0)
                 self.assertGreater(admitted, 0)
 
+    @skipIf(_ROCM, _CUDA_ONLY_KERNEL)
+    def test_grouped_int4_direct_output_matches_default_rows_and_stats(
+        self,
+    ) -> None:
+        device = torch.accelerator.current_accelerator()
+        # Ids 128 and up are absent, so their zero rows take the padding path.
+        requests = (
+            torch.arange(16),
+            torch.arange(128),
+            torch.arange(128).flip(0),
+            torch.arange(0, 128, 3).repeat(2),
+            torch.arange(64, 192),
+            torch.empty(0, dtype=torch.int64),
+        )
+        for fused_lookup, fused_admission in (
+            (False, False),
+            (True, False),
+            (False, True),
+            (True, True),
+        ):
+            baseline: list[tuple[torch.Tensor, list[int], list[int]]] = []
+            for direct in (False, True):
+                with self.subTest(
+                    fused_lookup=fused_lookup,
+                    fused_admission=fused_admission,
+                    direct=direct,
+                ):
+                    kv, packed = self._cuda_grouped_int4_kv(num_embeddings=256)
+                    cache = kv.kv_embedding_cache
+                    cache.set_hbm_cache_fused_lookup(fused_lookup)
+                    cache.set_hbm_cache_fused_admission(fused_admission)
+                    cache.set_hbm_cache_direct_output(direct)
+                    expected_table = torch.cat(
+                        (packed, torch.zeros(128, 80, dtype=torch.uint8))
+                    )
+                    for index, keys in enumerate(requests):
+                        rows = cache.get_embeddings(keys.to(device)).cpu()
+                        self.assertTrue(torch.equal(rows, expected_table[keys]))
+                        stats = (
+                            cache.get_hbm_cache_stats(),
+                            cache.get_hbm_cache_fused_admission_stats(),
+                        )
+                        if not direct:
+                            baseline.append((rows, *stats))
+                        else:
+                            self.assertTrue(torch.equal(rows, baseline[index][0]))
+                            self.assertEqual(stats, baseline[index][1:])
+                    calls, sorted_misses, unsupported, capacity = (
+                        cache.get_hbm_cache_direct_output_stats()
+                    )
+                    if direct and fused_lookup and fused_admission:
+                        self.assertEqual(calls, len(requests) - 1)
+                        self.assertEqual(sorted_misses, cache.get_hbm_cache_stats()[1])
+                        self.assertEqual(unsupported, 1)
+                    else:
+                        self.assertEqual(calls + sorted_misses, 0)
+                    self.assertEqual(capacity, 0)
+
     def test_grouped_int4_unpooled_lookup_spreads_rows_over_warps(self) -> None:
         kv, packed = self._cuda_grouped_int4_kv()
         self.assertTrue(kv.kv_cuda_single_spec)
