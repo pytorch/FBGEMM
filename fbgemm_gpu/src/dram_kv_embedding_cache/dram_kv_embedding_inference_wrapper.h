@@ -21,6 +21,7 @@
 DECLARE_int64(dram_kv_embedding_num_shards);
 DECLARE_bool(kv_embedding_async_get_set);
 DECLARE_bool(kv_hbm_cache_invalidate_dropped_keys_only);
+DECLARE_bool(kv_hbm_cache_direct_output);
 
 namespace fbgemm_gpu {
 
@@ -204,7 +205,8 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   // failed snapshot they stay bypassed until a later snapshot completes.
   bool recover_hbm_caches();
 
-  // Fused lookup and admission are on and direct output is off by default.
+  // Fused lookup and admission are on by default; direct output starts at
+  // --kv_hbm_cache_direct_output.
   void set_hbm_cache_fused_lookup(bool enabled);
 
   void set_hbm_cache_fused_admission(bool enabled);
@@ -390,7 +392,7 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   bool values_immutable_ = false;
   std::atomic<bool> hbm_cache_fused_lookup_{true};
   std::atomic<bool> hbm_cache_fused_admission_{true};
-  std::atomic<bool> hbm_cache_direct_output_{false};
+  std::atomic<bool> hbm_cache_direct_output_{FLAGS_kv_hbm_cache_direct_output};
   std::atomic<int64_t> random_init_bypasses_{0};
   std::atomic<int64_t> fill_written_rows_{0};
   std::atomic<int64_t> fill_existing_rows_{0};
