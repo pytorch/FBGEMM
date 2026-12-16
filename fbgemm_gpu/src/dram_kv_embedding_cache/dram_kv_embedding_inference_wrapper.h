@@ -23,6 +23,7 @@ DECLARE_bool(kv_embedding_async_get_set);
 DECLARE_bool(kv_hbm_cache_invalidate_dropped_keys_only);
 DECLARE_bool(kv_hbm_cache_direct_output);
 DECLARE_bool(kv_hbm_cache_admit_zero_rows);
+DECLARE_bool(kv_hbm_cache_sweep_absent_off_lock);
 
 namespace fbgemm_gpu {
 
@@ -234,8 +235,9 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   std::vector<int64_t> get_hbm_cache_zero_row_stats();
 
   // [post-snapshot sweeps, keys checked, keys invalidated as absent, last
-  // refresh ms, refreshes that invalidated only the keys the snapshot dropped]
-  // of this wrapper's HBM cache.
+  // refresh ms, refreshes that invalidated only the keys the snapshot dropped,
+  // longest cache lock hold of the last off-lock sweep in us] of this
+  // wrapper's HBM cache.
   std::vector<int64_t> get_hbm_cache_snapshot_sweep_stats();
 
   // [backend generation, in-flight writers, bypassed lookups, rejected

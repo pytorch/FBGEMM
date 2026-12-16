@@ -65,6 +65,14 @@ DEFINE_bool(
     "going to the backend on every lookup. Writes that give such ids rows "
     "and served snapshot publishes invalidate them.");
 
+DEFINE_bool(
+    kv_hbm_cache_sweep_absent_off_lock,
+    false,
+    "After a served snapshot publishes, copy the KV HBM row cache tags and "
+    "recheck absent keys by slot without holding the cache lock, then "
+    "invalidate them in chunks of about 1 ms of lock hold each, instead of "
+    "copying every tag and invalidating every absent key under one lock.");
+
 namespace fbgemm_gpu {
 namespace {
 
@@ -973,9 +981,10 @@ class KVHbmRowCache {
       if (candidates.numel() == 0) {
         continue;
       }
-      const auto locked = Clock::now();
+      Clock::time_point locked;
       {
         std::scoped_lock lock(mutex_);
+        locked = Clock::now();
         clear_slots(
             scratch,
             candidates,
@@ -1051,6 +1060,10 @@ class KVHbmRowCache {
   // A row admitted after the copy was read from the published snapshot (the
   // generation rejects earlier reads), so it needs no check.
   void sweep_absent(kv_mem::KVInferenceEmbeddingInterface<uint8_t>& backend) {
+    if (FLAGS_kv_hbm_cache_sweep_absent_off_lock) {
+      sweep_absent_off_lock(backend);
+      return;
+    }
     using Clock = std::chrono::steady_clock;
     const auto ms = [](Clock::time_point from, Clock::time_point to) {
       return std::chrono::duration_cast<std::chrono::milliseconds>(to - from)
@@ -1095,6 +1108,124 @@ class KVHbmRowCache {
               << " ms, sort " << ms(copied, sorted) << " ms, check "
               << ms(sorted, checked) << " ms, invalidate " << ms(checked, end)
               << " ms)";
+  }
+
+  // sweep_absent with --kv_hbm_cache_sweep_absent_off_lock: copies the tags on
+  // a side stream without the cache lock, and keeps each absent key's slot, so
+  // invalidation rechecks the slot's tag under the lock instead of probing. A
+  // slot whose tag changed since the copy holds a row admitted from the
+  // published snapshot and is kept.
+  void sweep_absent_off_lock(
+      kv_mem::KVInferenceEmbeddingInterface<uint8_t>& backend) {
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::time_point from, Clock::time_point to) {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(to - from)
+          .count();
+    };
+    const auto start = Clock::now();
+    const c10::impl::VirtualGuardImpl guard_impl(device_.type());
+    const c10::StreamGuard stream_guard(
+        guard_impl.getStreamFromGlobalPool(device_));
+    // Drains admissions that passed can_admit before the publish advanced, so
+    // the copy sees their tags.
+    {
+      std::scoped_lock lock(mutex_);
+    }
+    const auto tags = tags_.view(-1).to(at::kCPU);
+    const auto copied = Clock::now();
+    if (const auto& hook = hbm_cache_sweep_hook()) {
+      hook();
+    }
+    const auto occupied = tags.ne(kEmptyTag).nonzero().squeeze(1);
+    const auto [keys, order] = tags.index_select(0, occupied).sort();
+    const auto slots = occupied.index_select(0, order);
+    const auto sorted = Clock::now();
+    const auto present = backend.contains_keys(keys);
+    const auto checked = Clock::now();
+    int64_t absent = 0;
+    int64_t max_lock_us = 0;
+    if (present) {
+      const auto absent_mask = present->logical_not();
+      absent = invalidate_slots_if_tagged(
+          slots.masked_select(absent_mask),
+          keys.masked_select(absent_mask),
+          max_lock_us);
+    } else {
+      absent = keys.numel();
+      clear();
+    }
+    const auto end = Clock::now();
+    ++sweeps_;
+    swept_keys_ += keys.numel();
+    swept_absent_ += absent;
+    last_sweep_ms_ = ms(start, end);
+    last_sweep_max_lock_us_ = max_lock_us;
+    LOG(INFO) << "KV HBM row cache on " << device_
+              << " swept after a snapshot off the lock: " << keys.numel()
+              << " keys, " << absent << " invalidated as absent"
+              << (present ? "" : " (backend cannot check keys)") << ", "
+              << ms(start, end) << " ms (copy " << ms(start, copied)
+              << " ms, sort " << ms(copied, sorted) << " ms, check "
+              << ms(sorted, checked) << " ms, invalidate " << ms(checked, end)
+              << " ms, longest lock " << max_lock_us << " us)";
+  }
+
+  // Invalidates the slots that still hold the given keys, in chunks sized so
+  // each takes about 1 ms under the cache lock. Returns the slots invalidated.
+  int64_t invalidate_slots_if_tagged(
+      const at::Tensor& slots,
+      const at::Tensor& keys,
+      int64_t& max_lock_us) {
+    using Clock = std::chrono::steady_clock;
+    constexpr int64_t kTargetLockUs = 1000;
+    constexpr int64_t kMinChunkSlots = 256;
+    const auto num_slots = slots.numel();
+    if (num_slots == 0) {
+      return 0;
+    }
+    const auto max_chunk = std::min(
+        std::max<int64_t>(hbm_cache_dropped_chunk_keys().load(), 1), num_slots);
+    auto chunk = std::min(max_chunk, kMinChunkSlots * 16);
+    auto scratch = make_slot_scratch(max_chunk, /*check_rows=*/false);
+    for (int64_t begin = 0; begin < num_slots;) {
+      const auto length = std::min(chunk, num_slots - begin);
+      const auto device_slots =
+          slots.narrow(0, begin, length).to(tags_.device());
+      const auto device_keys = keys.narrow(0, begin, length).to(tags_.device());
+      Clock::time_point locked;
+      {
+        std::scoped_lock lock(mutex_);
+        locked = Clock::now();
+        clear_slots(
+            scratch,
+            device_slots,
+            device_keys,
+            tags_.view(-1),
+            lru_.view(-1),
+            /*rows=*/{});
+        sync();
+      }
+      const auto lock_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              Clock::now() - locked)
+              .count();
+      max_lock_us = std::max<int64_t>(max_lock_us, lock_us);
+      begin += length;
+      if (lock_us > 2 * kTargetLockUs) {
+        chunk = std::min(std::max(chunk / 2, kMinChunkSlots), max_chunk);
+      } else if (lock_us < kTargetLockUs / 2) {
+        chunk = std::min(chunk * 2, max_chunk);
+      }
+      if (begin < num_slots) {
+        if (const auto& hook = hbm_cache_sweep_hook()) {
+          hook();
+        }
+        std::this_thread::yield();
+      }
+    }
+    const auto total = scratch.cleared.item<int64_t>();
+    invalidated_ += total;
+    return total;
   }
 
   // In place of sweep_absent when the backend names the keys the published
@@ -1152,14 +1283,15 @@ class KVHbmRowCache {
   }
 
   // [sweeps, keys checked, keys invalidated, last refresh ms, dropped-key
-  // refreshes].
+  // refreshes, longest lock hold of the last off-lock sweep in us].
   std::vector<int64_t> sweep_stats() const {
     return {
         sweeps_.load(),
         swept_keys_.load(),
         swept_absent_.load(),
         last_sweep_ms_.load(),
-        dropped_refreshes_.load()};
+        dropped_refreshes_.load(),
+        last_sweep_max_lock_us_.load()};
   }
 
   int64_t slots() const {
@@ -1674,6 +1806,7 @@ class KVHbmRowCache {
   std::atomic<int64_t> swept_absent_{0};
   std::atomic<int64_t> last_sweep_ms_{0};
   std::atomic<int64_t> dropped_refreshes_{0};
+  std::atomic<int64_t> last_sweep_max_lock_us_{0};
   std::chrono::steady_clock::time_point last_log_time_{
       std::chrono::steady_clock::now()};
   std::vector<int64_t> last_logged_ = std::vector<int64_t>(5, 0);
@@ -3142,7 +3275,7 @@ DramKVEmbeddingInferenceWrapper::get_hbm_cache_zero_row_stats() {
 std::vector<int64_t>
 DramKVEmbeddingInferenceWrapper::get_hbm_cache_snapshot_sweep_stats() {
   std::scoped_lock lock(hbm_cache_mutex_);
-  return hbm_cache_ ? hbm_cache_->sweep_stats() : std::vector<int64_t>(5, 0);
+  return hbm_cache_ ? hbm_cache_->sweep_stats() : std::vector<int64_t>(6, 0);
 }
 
 std::vector<int64_t>
