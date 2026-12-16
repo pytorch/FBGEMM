@@ -22,6 +22,7 @@ DECLARE_int64(dram_kv_embedding_num_shards);
 DECLARE_bool(kv_embedding_async_get_set);
 DECLARE_bool(kv_hbm_cache_invalidate_dropped_keys_only);
 DECLARE_bool(kv_hbm_cache_direct_output);
+DECLARE_bool(kv_hbm_cache_admit_zero_rows);
 
 namespace fbgemm_gpu {
 
@@ -224,6 +225,13 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   // [lookups that bypassed the HBM cache because absent ids may get random
   // rows, all-zero rows not admitted].
   std::vector<int64_t> get_hbm_cache_admission_policy_stats();
+
+  // [zero rows admitted, estimated from sampled admissions, zero-row sweeps,
+  // sweeps skipped because nothing was admitted since the last one, longest
+  // cache lock hold of the last sweep in us] of this wrapper's HBM cache, which
+  // admits zero rows only if it was created with
+  // --kv_hbm_cache_admit_zero_rows.
+  std::vector<int64_t> get_hbm_cache_zero_row_stats();
 
   // [post-snapshot sweeps, keys checked, keys invalidated as absent, last
   // refresh ms, refreshes that invalidated only the keys the snapshot dropped]

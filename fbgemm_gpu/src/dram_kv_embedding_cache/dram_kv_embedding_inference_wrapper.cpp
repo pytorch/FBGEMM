@@ -11,6 +11,7 @@
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <c10/core/Event.h>
 #include <c10/core/Stream.h>
+#include <c10/core/StreamGuard.h>
 #include <c10/core/impl/VirtualGuardImpl.h>
 #include <fb303/ServiceData.h>
 #include <fmt/format.h>
@@ -27,6 +28,7 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <thread>
 #include "deeplearning/fbgemm/fbgemm_gpu/include/fbgemm_gpu/embedding_common.h" // @manual=//deeplearning/fbgemm/fbgemm_gpu:fbgemm_gpu
 #include "deeplearning/fbgemm/fbgemm_gpu/src/dram_kv_embedding_cache/dram_kv_inference_embedding.h"
 
@@ -55,6 +57,13 @@ DEFINE_bool(
     "Initial value of the KV HBM row cache direct-output lookup, which writes "
     "lookup rows in request order with one fused kernel instead of sorting "
     "unique ids. set_hbm_cache_direct_output overrides it.");
+DEFINE_bool(
+    kv_hbm_cache_admit_zero_rows,
+    false,
+    "Admit the all-zero rows the backend returns for absent ids to KV HBM row "
+    "caches created from now on, so repeated absent ids hit in HBM instead of "
+    "going to the backend on every lookup. Writes that give such ids rows "
+    "and served snapshot publishes invalidate them.");
 
 namespace fbgemm_gpu {
 namespace {
@@ -266,8 +275,8 @@ std::atomic<bool>& hbm_cache_serve_during_publish() {
 }
 
 // Tests only: runs in a post-snapshot sweep after it copies the cache tags
-// and releases the cache lock, and between the chunks of a dropped-key
-// invalidation, outside the cache lock.
+// and releases the cache lock, and between the chunks of a dropped-key or
+// zero-row invalidation, outside the cache lock.
 std::function<void()>& hbm_cache_sweep_hook() {
   static std::function<void()> hook;
   return hook;
@@ -277,6 +286,12 @@ std::function<void()>& hbm_cache_sweep_hook() {
 std::atomic<int64_t>& hbm_cache_dropped_chunk_keys() {
   static std::atomic<int64_t> keys{kHbmCacheProbeChunkKeys};
   return keys;
+}
+
+// Set once any KV HBM row cache admits zero rows.
+std::atomic<bool>& hbm_caches_admit_zero_rows() {
+  static std::atomic<bool> admit{false};
+  return admit;
 }
 
 int64_t round_up(int64_t value, int64_t alignment) {
@@ -660,18 +675,24 @@ class KVHbmRowCache {
         num_sets_{std::max<int64_t>(rows / assoc, 1)},
         row_bytes_{row_bytes},
         device_{device},
-        mutation_{std::move(mutation)} {
+        mutation_{std::move(mutation)},
+        admit_zero_rows_{FLAGS_kv_hbm_cache_admit_zero_rows} {
     const auto options = at::TensorOptions().device(device);
     tags_ = at::full({num_sets_, assoc_}, kEmptyTag, options.dtype(at::kLong));
     lru_ = at::zeros({num_sets_, assoc_}, options.dtype(at::kLong));
     rows_ =
         at::zeros({num_sets_ * assoc_, row_bytes_}, options.dtype(at::kByte));
+    if (admit_zero_rows_) {
+      zero_row_admits_ = at::zeros({}, options.dtype(at::kLong));
+      hbm_caches_admit_zero_rows().store(true, std::memory_order_release);
+    }
     // Wrappers on other streams may probe the cache once it is registered.
     // The initialization above ran only on the current stream.
     sync();
     LOG(INFO) << "KV HBM row cache on " << device << ": " << num_sets_
               << " sets x " << assoc_ << " ways x " << row_bytes_
-              << " B = " << (rows_.nbytes() >> 20) << " MiB";
+              << " B = " << (rows_.nbytes() >> 20) << " MiB"
+              << (admit_zero_rows_ ? ", admits zero rows of absent ids" : "");
   }
 
   // Lookups may have used the rows on any stream of the device, so freeing
@@ -895,6 +916,101 @@ class KVHbmRowCache {
 
   int64_t zero_rows_not_admitted() const {
     return zero_rows_not_admitted_.load();
+  }
+
+  bool admits_zero_rows() const {
+    return admit_zero_rows_;
+  }
+
+  // Zero rows admitted, estimated from the sampled admissions.
+  int64_t zero_row_admits() {
+    std::scoped_lock lock(mutex_);
+    return zero_row_admits_locked();
+  }
+
+  // With admit_zero_rows, a cached all-zero row is an id the backend had no
+  // row for, which a publish may have given one. Invalidates every such row
+  // admitted since the last sweep. Each chunk of slots is scanned on a side
+  // stream without the cache lock; the lock is held only to recheck and drop
+  // the chunk's candidates, with no allocation and no host sync but the
+  // closing one.
+  void invalidate_zero_rows() {
+    {
+      std::scoped_lock lock(mutex_);
+      if (!admitted_since_zero_row_sweep_) {
+        ++zero_row_sweeps_skipped_;
+        return;
+      }
+      admitted_since_zero_row_sweep_ = false;
+    }
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const c10::impl::VirtualGuardImpl guard_impl(device_.type());
+    const c10::StreamGuard stream_guard(
+        guard_impl.getStreamFromGlobalPool(device_));
+    const auto num_slots = rows_.size(0);
+    const auto chunk_slots =
+        std::max<int64_t>(hbm_cache_dropped_chunk_keys().load(), 1);
+    auto scratch = make_slot_scratch(
+        std::min(chunk_slots, num_slots), /*check_rows=*/true);
+    int64_t chunks = 0;
+    int64_t max_lock_us = 0;
+    for (int64_t begin = 0; begin < num_slots; begin += chunk_slots) {
+      if (begin > 0) {
+        if (const auto& hook = hbm_cache_sweep_hook()) {
+          hook();
+        }
+        std::this_thread::yield();
+      }
+      ++chunks;
+      const auto length = std::min(chunk_slots, num_slots - begin);
+      const auto candidates = zero_row_slots(
+                                  rows_.narrow(0, begin, length),
+                                  tags_.view(-1).narrow(0, begin, length))
+                                  .nonzero()
+                                  .squeeze(1)
+                                  .add_(begin);
+      if (candidates.numel() == 0) {
+        continue;
+      }
+      const auto locked = Clock::now();
+      {
+        std::scoped_lock lock(mutex_);
+        clear_slots(
+            scratch,
+            candidates,
+            /*keys=*/{},
+            tags_.view(-1),
+            lru_.view(-1),
+            rows_);
+        sync();
+      }
+      max_lock_us = std::max<int64_t>(
+          max_lock_us,
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              Clock::now() - locked)
+              .count());
+    }
+    const auto total = scratch.cleared.item<int64_t>();
+    invalidated_ += total;
+    ++zero_row_sweeps_;
+    last_zero_row_sweep_max_lock_us_ = max_lock_us;
+    LOG(INFO) << "KV HBM row cache on " << device_ << " invalidated " << total
+              << " cached zero rows, "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     Clock::now() - start)
+                     .count()
+              << " ms in " << chunks << " chunks (longest lock " << max_lock_us
+              << " us)";
+  }
+
+  // [sweeps, sweeps skipped because nothing was admitted since the last one,
+  // longest lock hold of the last sweep in us].
+  std::vector<int64_t> zero_row_sweep_stats() const {
+    return {
+        zero_row_sweeps_.load(),
+        zero_row_sweeps_skipped_.load(),
+        last_zero_row_sweep_max_lock_us_.load()};
   }
 
   void invalidate(const at::Tensor& keys) {
@@ -1124,9 +1240,15 @@ class KVHbmRowCache {
 
   // All-zero rows are what the backend returns for absent ids, so caching them
   // would spend slots on ids with no row. Returns the positions of the other
-  // rows, or nullopt when every row is kept.
+  // rows, or nullopt when every row is kept. With admit_zero_rows every row is
+  // kept, and an id served from its cached zero row skips the backend.
   std::optional<at::Tensor> nonzero_row_positions_locked(
       const at::Tensor& rows) {
+    if (admit_zero_rows_) {
+      admitted_since_zero_row_sweep_ = true;
+      sample_zero_row_admits_locked(rows);
+      return std::nullopt;
+    }
     auto kept = rows.ne(0).any(1).nonzero().squeeze(1);
     const auto skipped = rows.size(0) - kept.numel();
     if (skipped == 0) {
@@ -1134,6 +1256,105 @@ class KVHbmRowCache {
     }
     zero_rows_not_admitted_ += skipped;
     return kept;
+  }
+
+  // Device buffers for clearing up to a fixed number of slots under the cache
+  // lock without allocating there.
+  struct SlotScratch {
+    at::Tensor tags;
+    at::Tensor lru;
+    at::Tensor drop;
+    at::Tensor occupied;
+    at::Tensor rows;
+    at::Tensor nonzero;
+    at::Tensor count;
+    at::Tensor cleared;
+  };
+
+  // Allocates the buffers on the current stream, then clears placeholder slots
+  // of its own once, so no clear under the lock allocates or loads a kernel
+  // for the first time.
+  SlotScratch make_slot_scratch(int64_t capacity, bool check_rows) const {
+    const auto options = tags_.options();
+    SlotScratch scratch{
+        .tags = at::empty({capacity}, options),
+        .lru = at::empty({capacity}, options),
+        .drop = at::empty({capacity}, options.dtype(at::kBool)),
+        .occupied = at::empty({capacity}, options.dtype(at::kBool)),
+        .count = at::zeros({}, options),
+        .cleared = at::zeros({}, options)};
+    const auto slots = at::arange(capacity, options);
+    at::Tensor rows;
+    if (check_rows) {
+      scratch.rows = at::empty({capacity, row_bytes_}, rows_.options());
+      scratch.nonzero =
+          at::empty({capacity, row_bytes_}, options.dtype(at::kBool));
+      rows = at::zeros({capacity, row_bytes_}, rows_.options());
+    }
+    clear_slots(
+        scratch,
+        slots,
+        check_rows ? at::Tensor() : slots,
+        at::full({capacity}, kEmptyTag, options),
+        at::zeros({capacity}, options),
+        rows);
+    scratch.cleared.zero_();
+    return scratch;
+  }
+
+  // Clears the given slots that hold `keys` or, without keys, a zero row, and
+  // adds how many to scratch.cleared. Allocates nothing.
+  static void clear_slots(
+      SlotScratch& scratch,
+      const at::Tensor& slots,
+      const at::Tensor& keys,
+      const at::Tensor& tags,
+      const at::Tensor& lru,
+      const at::Tensor& rows) {
+    const auto count = slots.numel();
+    auto slot_tags = scratch.tags.narrow(0, 0, count);
+    auto drop = scratch.drop.narrow(0, 0, count);
+    at::index_select_out(slot_tags, tags, 0, slots);
+    if (keys.defined()) {
+      at::eq_out(drop, slot_tags, keys);
+    } else {
+      auto slot_rows = scratch.rows.narrow(0, 0, count);
+      auto nonzero = scratch.nonzero.narrow(0, 0, count);
+      auto occupied = scratch.occupied.narrow(0, 0, count);
+      at::index_select_out(slot_rows, rows, 0, slots);
+      at::ne_out(nonzero, slot_rows, 0);
+      at::any_out(drop, nonzero, 1);
+      drop.logical_not_();
+      at::ne_out(occupied, slot_tags, kEmptyTag);
+      drop.logical_and_(occupied);
+    }
+    tags.index_copy_(0, slots, slot_tags.masked_fill_(drop, kEmptyTag));
+    auto slot_lru = scratch.lru.narrow(0, 0, count);
+    at::index_select_out(slot_lru, lru, 0, slots);
+    lru.index_copy_(0, slots, slot_lru.masked_fill_(drop, 0));
+    at::sum_out(scratch.count, drop, std::nullopt, false, at::kLong);
+    scratch.cleared.add_(scratch.count);
+  }
+
+  // Whether each slot holds a cached all-zero row.
+  static at::Tensor zero_row_slots(
+      const at::Tensor& rows,
+      const at::Tensor& tags) {
+    return rows.ne(0).any(1).logical_not_().logical_and_(tags.ne(kEmptyTag));
+  }
+
+  // Counts the zero rows of one admission in coverage_sample_every() on the
+  // device; the locked section's closing sync orders the add across streams.
+  void sample_zero_row_admits_locked(const at::Tensor& rows) {
+    const auto every = coverage_sample_every().load(std::memory_order_relaxed);
+    if (++zero_row_admit_calls_ % every != 0) {
+      return;
+    }
+    zero_row_admits_.add_(rows.ne(0).any(1).logical_not().sum().mul_(every));
+  }
+
+  int64_t zero_row_admits_locked() const {
+    return admit_zero_rows_ ? zero_row_admits_.item<int64_t>() : 0;
   }
 
   at::Tensor pad_direct_output_locked(
@@ -1388,6 +1609,12 @@ class KVHbmRowCache {
               << " generation_bypass=" << generation_bypasses_.load()
               << " generation_rejected_rows=" << generation_rejected_.load()
               << " zero_rows_not_admitted=" << zero_rows_not_admitted_.load();
+    if (admit_zero_rows_) {
+      LOG(INFO) << "KV HBM row cache on " << device_
+                << ": lifetime zero_row_admits=" << zero_row_admits_locked()
+                << " zero_row_sweeps=" << zero_row_sweeps_.load()
+                << " skipped=" << zero_row_sweeps_skipped_.load();
+    }
     last_log_time_ = now;
     last_logged_ = current;
     last_logged_fused_ = fused;
@@ -1405,8 +1632,15 @@ class KVHbmRowCache {
   const int64_t row_bytes_;
   const c10::Device device_;
   const std::shared_ptr<KVBackendMutationState> mutation_;
+  const bool admit_zero_rows_;
   std::mutex mutex_;
   int64_t tick_ = 0;
+  at::Tensor zero_row_admits_;
+  int64_t zero_row_admit_calls_ = 0;
+  bool admitted_since_zero_row_sweep_ = false;
+  std::atomic<int64_t> zero_row_sweeps_{0};
+  std::atomic<int64_t> zero_row_sweeps_skipped_{0};
+  std::atomic<int64_t> last_zero_row_sweep_max_lock_us_{0};
   at::Tensor tags_;
   at::Tensor lru_;
   at::Tensor rows_;
@@ -1606,6 +1840,49 @@ void invalidate_hbm_caches(
   }
 }
 
+// Fill-only writes give ids their first rows without a write guard, but caches
+// that admit zero rows may hold those ids' zero rows. Advancing first rejects
+// admissions of rows read before the write; an admission that already passed
+// that check finished under the cache lock, which the invalidation takes after.
+void invalidate_filled_ids(
+    const kv_mem::KVInferenceEmbeddingInterface<uint8_t>* backend,
+    KVBackendMutationState& mutation,
+    const at::Tensor& keys) {
+  if (!hbm_caches_admit_zero_rows().load(std::memory_order_acquire)) {
+    return;
+  }
+  const auto caches = hbm_caches_for_backend(backend);
+  if (std::ranges::none_of(caches, [](const auto& cache) {
+        return cache->admits_zero_rows();
+      })) {
+    return;
+  }
+  mutation.advance();
+  try {
+    for (const auto& cache : caches) {
+      cache->invalidate(keys);
+    }
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "KV HBM cache invalidation after a fill failed, disabling "
+               << "the caches: " << e.what();
+    mutation.disable();
+  }
+}
+
+// Caches that admit zero rows invalidate them when a publish may have given
+// their ids rows.
+void invalidate_zero_rows(
+    const kv_mem::KVInferenceEmbeddingInterface<uint8_t>* backend) {
+  if (!hbm_caches_admit_zero_rows().load(std::memory_order_acquire)) {
+    return;
+  }
+  for (const auto& cache : hbm_caches_for_backend(backend)) {
+    if (cache->admits_zero_rows()) {
+      cache->invalidate_zero_rows();
+    }
+  }
+}
+
 class HbmCacheMutation {
  public:
   HbmCacheMutation(
@@ -1762,6 +2039,9 @@ void KVBackendSnapshotGuard::end_served() {
         }
       }
     }
+    // Unlike the other cached rows, a zero row changes when a snapshot gives
+    // its id a row, rolled back or not.
+    invalidate_zero_rows(backend_.get());
   } catch (const std::exception& e) {
     LOG(ERROR) << "KV HBM cache refresh after a snapshot failed, disabling "
                << "the caches: " << e.what();
@@ -2106,15 +2386,15 @@ int64_t DramKVEmbeddingInferenceWrapper::fill_new_embeddings(
   if (indices.numel() == 0) {
     return 0;
   }
-  // The write never touches an HBM cache: absent ids are never admitted to
-  // one.
+  // Absent ids reach an HBM cache only if it admits zero rows, so only then
+  // does the write invalidate them.
   const auto binding = backend_binding();
   const auto backend_row_bytes =
       binding.storage_row_bytes.value_or(storage_max_row_bytes_);
   const auto stored_weights = stored_rows(weights, backend_row_bytes);
   const auto flat_indices = indices.reshape({-1});
-  // An all-zero row is an unfilled row, as for the HBM cache, which never
-  // admits one: a backend that keeps such a row still counts it absent.
+  // An all-zero row is an unfilled row, as for an HBM cache that does not admit
+  // zero rows: a backend that keeps such a row still counts it absent.
   at::Tensor absent;
   if (const auto present = binding.backend->contains_keys(flat_indices)) {
     absent = present->logical_not();
@@ -2166,8 +2446,15 @@ int64_t DramKVEmbeddingInferenceWrapper::fill_new_embeddings(
     padded.slice(1, 0, rows.size(1)).copy_(rows);
     rows = padded;
   }
-  folly::coro::blockingWait(binding.backend->inference_set_kv_db_async(
-      keys, rows, at::tensor({num_new}, at::ScalarType::Long), std::nullopt));
+  try {
+    folly::coro::blockingWait(binding.backend->inference_set_kv_db_async(
+        keys, rows, at::tensor({num_new}, at::ScalarType::Long), std::nullopt));
+  } catch (...) {
+    // Some shards may have been written before the throw.
+    invalidate_filled_ids(binding.backend, *binding.mutation, keys);
+    throw;
+  }
+  invalidate_filled_ids(binding.backend, *binding.mutation, keys);
   fill_written_rows_ += num_new;
   facebook::fb303::fbData->addStatValue(
       "fbgemm.kv_fill.written_rows", num_new, facebook::fb303::SUM);
@@ -2205,11 +2492,17 @@ int64_t DramKVEmbeddingInferenceWrapper::spool_fill_embeddings(
   if (inplace_update_ts_opt.has_value()) {
     ts = static_cast<uint32_t>(*inplace_update_ts_opt);
   }
-  folly::coro::blockingWait(binding.backend->inference_set_kv_db_async(
-      indices.reshape({-1}),
-      rows,
-      at::tensor({count}, at::ScalarType::Long),
-      ts));
+  try {
+    folly::coro::blockingWait(binding.backend->inference_set_kv_db_async(
+        indices.reshape({-1}),
+        rows,
+        at::tensor({count}, at::ScalarType::Long),
+        ts));
+  } catch (...) {
+    invalidate_filled_ids(binding.backend, *binding.mutation, indices);
+    throw;
+  }
+  invalidate_filled_ids(binding.backend, *binding.mutation, indices);
   facebook::fb303::fbData->addStatValue(
       "fbgemm.kv_fill.spooled_rows", count, facebook::fb303::SUM);
   return count;
@@ -2282,8 +2575,9 @@ void DramKVEmbeddingInferenceWrapper::set_embeddings_impl(
       !inplacee_update_ts) {
     const auto present = binding.backend->contains_keys(indices);
     if (present.has_value() && !present->any().item<bool>()) {
-      // A key cannot be in a row cache before it has a row. Advancing rejects
-      // admissions of reads from before the write.
+      // A key cannot be in a row cache before it has a row, except as a zero
+      // row, which invalidate() below drops. Advancing rejects admissions of
+      // reads from before the write.
       const auto staged = binding.mutation->record_staged_writes(indices);
       const auto invalidate = [&] {
         binding.mutation->advance();
@@ -2830,6 +3124,22 @@ DramKVEmbeddingInferenceWrapper::get_hbm_cache_admission_policy_stats() {
 }
 
 std::vector<int64_t>
+DramKVEmbeddingInferenceWrapper::get_hbm_cache_zero_row_stats() {
+  // The cache's own lock can be held across a sweep; don't hold
+  // hbm_cache_mutex_, which lookups take, while waiting for it.
+  const auto cache = [&] {
+    std::scoped_lock lock(hbm_cache_mutex_);
+    return hbm_cache_;
+  }();
+  if (!cache) {
+    return {0, 0, 0, 0};
+  }
+  auto stats = cache->zero_row_sweep_stats();
+  stats.insert(stats.begin(), cache->zero_row_admits());
+  return stats;
+}
+
+std::vector<int64_t>
 DramKVEmbeddingInferenceWrapper::get_hbm_cache_snapshot_sweep_stats() {
   std::scoped_lock lock(hbm_cache_mutex_);
   return hbm_cache_ ? hbm_cache_->sweep_stats() : std::vector<int64_t>(5, 0);
@@ -2899,6 +3209,9 @@ void DramKVEmbeddingInferenceWrapper::trigger_evict(
             cache->invalidate(*staged);
           }
         }
+        // The publish also gives absent ids rows, and admits nothing until it
+        // ends.
+        invalidate_zero_rows(binding.backend);
       } catch (const std::exception& e) {
         LOG(ERROR) << "KV HBM cache invalidation before a publish failed, "
                    << "disabling the caches: " << e.what();
@@ -3093,6 +3406,10 @@ static auto dram_kv_embedding_inference_wrapper =
             "get_hbm_cache_admission_policy_stats",
             &fbgemm_gpu::DramKVEmbeddingInferenceWrapper::
                 get_hbm_cache_admission_policy_stats)
+        .def(
+            "get_hbm_cache_zero_row_stats",
+            &fbgemm_gpu::DramKVEmbeddingInferenceWrapper::
+                get_hbm_cache_zero_row_stats)
         .def(
             "get_hbm_cache_snapshot_sweep_stats",
             &fbgemm_gpu::DramKVEmbeddingInferenceWrapper::
