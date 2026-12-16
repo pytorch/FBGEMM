@@ -9,6 +9,7 @@
 #include "deeplearning/fbgemm/fbgemm_gpu/src/dram_kv_embedding_cache/dram_kv_embedding_inference_wrapper.h"
 #include <ATen/ATen.h>
 #include <ATen/core/dispatch/Dispatcher.h>
+#include <ATen/detail/CUDAHooksInterface.h>
 #include <c10/core/Event.h>
 #include <c10/core/Stream.h>
 #include <c10/core/StreamGuard.h>
@@ -760,10 +761,20 @@ class KVHbmRowCache {
       ++direct_fallback_unsupported_;
       return std::nullopt;
     }
-#ifdef USE_ROCM
-    ++direct_fallback_unsupported_;
-    return std::nullopt;
-#endif
+    // USE_ROCM is not defined for this CPU library; ask the runtime instead.
+    // The direct kernel assumes 32-lane warps.
+    static const bool direct_supported = [] {
+      const bool supported = !at::detail::getCUDAHooks().hasROCM();
+      if (!supported) {
+        LOG(WARNING) << "KV HBM direct output is not supported on this GPU; "
+                        "using the non-direct lookup";
+      }
+      return supported;
+    }();
+    if (!direct_supported) {
+      ++direct_fallback_unsupported_;
+      return std::nullopt;
+    }
     // Bypassing is always safe, so lookups skip the cache lock while a writer
     // holds the backend; the check repeats under the lock.
     if (!mutation_->read_generation()) {

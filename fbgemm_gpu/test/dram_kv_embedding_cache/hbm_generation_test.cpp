@@ -271,11 +271,6 @@ class HbmGenerationTest : public ::testing::TestWithParam<bool> {
     if (at::getNumGPUs() < 2) {
       GTEST_SKIP() << "Needs 2 GPUs";
     }
-    // The direct lookup kernel needs 32-thread warps (ROCm has 64-wide
-    // wavefronts) and serving never enables direct output there.
-    if (GetParam() && at::detail::getCUDAHooks().hasROCM()) {
-      GTEST_SKIP() << "KV HBM direct output is CUDA-only";
-    }
     // Disabled caches stay disabled unless a test opts into recovery.
     set_kv_hbm_cache_recover_interval_ms_for_testing(0);
     backend_ = std::make_shared<ControlledBackend>();
@@ -375,6 +370,28 @@ TEST_P(HbmGenerationTest, RejectsAdmissionAfterCompletedUpdate) {
   const auto admitted = full_->get_hbm_cache_stats()[2];
   expect_rows(read_keys(full_, keys, 0), 20);
   EXPECT_EQ(full_->get_hbm_cache_stats()[2], admitted);
+}
+
+// ROCm cannot run the direct lookup kernel, so direct output falls back to
+// the other lookup there.
+TEST_P(HbmGenerationTest, DirectOutputServesCorrectRowsOnEveryGpu) {
+  const auto stored = at::arange(40, at::kLong);
+  full_->set_embeddings(
+      stored,
+      (stored + 1).to(at::kByte).unsqueeze(1).expand({40, 72}).contiguous(),
+      1000);
+  const auto keys = at::cat({stored.flip(0), stored.narrow(0, 0, 8)});
+  auto expected = at::zeros({48, 80}, at::kByte);
+  expected.narrow(1, 0, 72).copy_((keys + 1).to(at::kByte).unsqueeze(1));
+
+  EXPECT_TRUE(read_keys(full_, keys, 0).equal(expected));
+  EXPECT_TRUE(read_keys(full_, keys, 0).equal(expected));
+
+  const bool rocm = at::detail::getCUDAHooks().hasROCM();
+  const auto direct = full_->get_hbm_cache_direct_output_stats();
+  EXPECT_EQ(direct[0] > 0, GetParam() && !rocm);
+  EXPECT_EQ(direct[2] > 0, GetParam() && rocm);
+  EXPECT_GT(full_->get_hbm_cache_stats()[0], 0);
 }
 
 TEST_P(HbmGenerationTest, LoaderShapedWriteInvalidatesLiveCache) {
