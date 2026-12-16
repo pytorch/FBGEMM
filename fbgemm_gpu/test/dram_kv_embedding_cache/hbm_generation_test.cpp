@@ -15,6 +15,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <future>
 #include <map>
 #include <mutex>
@@ -250,16 +251,25 @@ int64_t disabled_backends_gauge() {
       .value_or(0);
 }
 
+// Sets --kv_hbm_cache_admit_zero_rows for the caches created in scope, samples
+// every admission, and restores both.
+struct AdmitZeroRows {
+  AdmitZeroRows() : saved_{FLAGS_kv_hbm_cache_admit_zero_rows} {
+    FLAGS_kv_hbm_cache_admit_zero_rows = true;
+    set_kv_lookup_coverage_sample_every_for_testing(1);
+  }
+  ~AdmitZeroRows() {
+    FLAGS_kv_hbm_cache_admit_zero_rows = saved_;
+    set_kv_lookup_coverage_sample_every_for_testing(16);
+  }
+  bool saved_;
+};
+
 class HbmGenerationTest : public ::testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
     if (at::getNumGPUs() < 2) {
       GTEST_SKIP() << "Needs 2 GPUs";
-    }
-    // The direct lookup kernel needs 32-thread warps (ROCm has 64-wide
-    // wavefronts) and serving never enables direct output there.
-    if (GetParam() && at::detail::getCUDAHooks().hasROCM()) {
-      GTEST_SKIP() << "KV HBM direct output is CUDA-only";
     }
     // Disabled caches stay disabled unless a test opts into recovery.
     set_kv_hbm_cache_recover_interval_ms_for_testing(0);
@@ -360,6 +370,28 @@ TEST_P(HbmGenerationTest, RejectsAdmissionAfterCompletedUpdate) {
   const auto admitted = full_->get_hbm_cache_stats()[2];
   expect_rows(read_keys(full_, keys, 0), 20);
   EXPECT_EQ(full_->get_hbm_cache_stats()[2], admitted);
+}
+
+// ROCm cannot run the direct lookup kernel, so direct output falls back to
+// the other lookup there.
+TEST_P(HbmGenerationTest, DirectOutputServesCorrectRowsOnEveryGpu) {
+  const auto stored = at::arange(40, at::kLong);
+  full_->set_embeddings(
+      stored,
+      (stored + 1).to(at::kByte).unsqueeze(1).expand({40, 72}).contiguous(),
+      1000);
+  const auto keys = at::cat({stored.flip(0), stored.narrow(0, 0, 8)});
+  auto expected = at::zeros({48, 80}, at::kByte);
+  expected.narrow(1, 0, 72).copy_((keys + 1).to(at::kByte).unsqueeze(1));
+
+  EXPECT_TRUE(read_keys(full_, keys, 0).equal(expected));
+  EXPECT_TRUE(read_keys(full_, keys, 0).equal(expected));
+
+  const bool rocm = at::detail::getCUDAHooks().hasROCM();
+  const auto direct = full_->get_hbm_cache_direct_output_stats();
+  EXPECT_EQ(direct[0] > 0, GetParam() && !rocm);
+  EXPECT_EQ(direct[2] > 0, GetParam() && rocm);
+  EXPECT_GT(full_->get_hbm_cache_stats()[0], 0);
 }
 
 TEST_P(HbmGenerationTest, LoaderShapedWriteInvalidatesLiveCache) {
@@ -561,6 +593,59 @@ TEST_P(HbmGenerationTest, FootprintCoversRowsTagsAndLru) {
   EXPECT_EQ(
       full_->hbm_cache_footprint_bytes(),
       1024 * (full_->get_cuda_row_bytes() + 2 * sizeof(int64_t)));
+}
+
+// Rows sized from a byte budget are whole 32-way sets whose footprint fits it.
+TEST(HbmCacheSizingTest, RowsForBytesAreTheWholeSetsThatFit) {
+  constexpr int64_t kRowBytes = 80;
+  constexpr int64_t kSetBytes = 32 * (kRowBytes + 2 * sizeof(int64_t));
+  EXPECT_EQ(
+      DramKVEmbeddingInferenceWrapper::hbm_cache_rows_for_bytes(
+          3 * kSetBytes, kRowBytes),
+      96);
+  EXPECT_EQ(
+      DramKVEmbeddingInferenceWrapper::hbm_cache_rows_for_bytes(
+          4 * kSetBytes - 1, kRowBytes),
+      96);
+  EXPECT_EQ(
+      DramKVEmbeddingInferenceWrapper::hbm_cache_rows_for_bytes(
+          kSetBytes - 1, kRowBytes),
+      0);
+  EXPECT_EQ(
+      DramKVEmbeddingInferenceWrapper::hbm_cache_bytes_for_rows(96, kRowBytes),
+      3 * kSetBytes);
+  EXPECT_EQ(
+      DramKVEmbeddingInferenceWrapper::hbm_cache_bytes_for_rows(16, kRowBytes),
+      kSetBytes);
+}
+
+// A cache sized from a byte budget, larger than the planned 1024 rows, serves
+// the backend's rows and hits on the second read.
+TEST_P(HbmGenerationTest, CacheSizedFromBytesServesItsRows) {
+  const auto backend = std::make_shared<ControlledBackend>();
+  auto wrapper = make_unplanned_wrapper(backend);
+  const auto rows = DramKVEmbeddingInferenceWrapper::hbm_cache_rows_for_bytes(
+      8 << 20, wrapper->get_cuda_row_bytes());
+  ASSERT_GT(rows, 1024);
+  wrapper->set_hbm_cache_rows(rows);
+  wrapper->set_hbm_cache_direct_output(GetParam());
+  wrapper->allocate_hbm_cache(c10::Device(at::kCUDA, 0));
+  EXPECT_EQ(wrapper->get_hbm_cache_rows(), rows);
+  EXPECT_EQ(
+      wrapper->hbm_cache_footprint_bytes(),
+      rows * (wrapper->get_cuda_row_bytes() + 2 * sizeof(int64_t)));
+  // 64 distinct positive ids up to about 1e13, out of order.
+  const auto keys = at::arange(1, 65, at::kLong)
+                        .mul(6151)
+                        .remainder(9973)
+                        .mul(1'000'000'007LL);
+  wrapper->set_embeddings(keys, at::full({64, 72}, 9, at::kByte), 1000);
+
+  expect_rows(read_keys(wrapper, keys, 0), 9);
+  const auto hits = wrapper->get_hbm_cache_stats()[0];
+  expect_rows(read_keys(wrapper, keys, 0), 9);
+
+  EXPECT_EQ(wrapper->get_hbm_cache_stats()[0], hits + 64);
 }
 
 TEST_P(HbmGenerationTest, InvalidatesBothMethodsAndCards) {
@@ -904,6 +989,105 @@ TEST_P(HbmGenerationTest, AbsentIdIsServedAndAdmittedAfterDelta) {
   EXPECT_EQ(full_->get_hbm_cache_admission_policy_stats()[1], 1);
 }
 
+TEST_P(HbmGenerationTest, AbsentIdsHitTheirCachedZeroRowsWithTheFlag) {
+  const AdmitZeroRows admit_zero_rows;
+  const auto keys = at::tensor({1, 5}, at::kLong);
+  read_keys(full_, keys, 0);
+  const auto before = full_->get_hbm_cache_stats();
+
+  const auto rows = read_keys(full_, keys, 0);
+
+  expect_rows(rows.narrow(0, 0, 1), 10);
+  expect_rows(rows.narrow(0, 1, 1), 0);
+  const auto after = full_->get_hbm_cache_stats();
+  EXPECT_EQ(after[0] - before[0], 2);
+  EXPECT_EQ(after[1], before[1]);
+  EXPECT_EQ(full_->get_hbm_cache_admission_policy_stats()[1], 0);
+  EXPECT_EQ(full_->get_hbm_cache_zero_row_stats()[0], 1);
+}
+
+// Present and absent ids, repeated, read through a cache with the flag and
+// one without: every round returns the same bytes, and with the flag the
+// absent ids stop missing after the first round.
+TEST_P(HbmGenerationTest, ZeroRowCacheReturnsTheSameRowsAsTheDefault) {
+  const auto ids = at::arange(96, at::kLong);
+  const auto present = ids.remainder(2).eq(1);
+  const auto present_ids = ids.masked_select(present);
+  const auto present_rows =
+      present_ids.remainder(250).add(1).to(at::kByte).unsqueeze(1).expand(
+          {present_ids.numel(), 72});
+  const auto keys =
+      at::cat({ids, ids.flip(0), at::tensor({7, 8, 7}, at::kLong)});
+  const auto make = [&] {
+    auto backend = std::make_shared<ControlledBackend>();
+    auto wrapper = make_wrapper(backend);
+    wrapper->set_embeddings(present_ids, present_rows.contiguous(), 1000);
+    // Creates the cache.
+    read_keys(wrapper, at::tensor({7}, at::kLong), 0);
+    return std::make_pair(backend, wrapper);
+  };
+  const auto [default_backend, without] = make();
+  const AdmitZeroRows admit_zero_rows;
+  const auto [zero_row_backend, with] = make();
+  auto expected = at::zeros({keys.numel(), 80}, at::kByte);
+  for (int64_t i = 0; i < keys.numel(); ++i) {
+    const auto key = keys[i].item<int64_t>();
+    if (key % 2 == 1) {
+      expected[i].narrow(0, 0, 72).fill_(key % 250 + 1);
+    }
+  }
+
+  for (int round = 0; round < 3; ++round) {
+    const auto misses = with->get_hbm_cache_stats()[1];
+    const auto default_rows = read_keys(without, keys, 0);
+    const auto zero_row_rows = read_keys(with, keys, 0);
+    EXPECT_TRUE(at::equal(default_rows, expected)) << round;
+    EXPECT_TRUE(at::equal(zero_row_rows, default_rows)) << round;
+    if (round > 0) {
+      EXPECT_EQ(with->get_hbm_cache_stats()[1], misses) << round;
+    }
+  }
+  // Without the flag the absent ids miss in every round.
+  EXPECT_EQ(without->get_hbm_cache_admission_policy_stats()[1], 3 * 48);
+  EXPECT_EQ(with->get_hbm_cache_admission_policy_stats()[1], 0);
+  EXPECT_EQ(with->get_hbm_cache_zero_row_stats()[0], 48);
+}
+
+// A fill gives an absent id its first row without the write guard; its cached
+// zero row must not outlive the fill, also when a lookup that read the zero
+// row admits it while the fill or a delta lands.
+TEST_P(HbmGenerationTest, WriteRacingAZeroRowAdmissionLeavesNoStaleZero) {
+  const AdmitZeroRows admit_zero_rows;
+  const auto fill = [&](int64_t key, uint8_t value) {
+    full_->fill_new_embeddings(
+        at::tensor({key}, at::kLong), at::full({1, 72}, value, at::kByte));
+  };
+  const auto delta = [&](int64_t key, uint8_t value) {
+    write(early_, key, value);
+  };
+  const std::vector<std::function<void(int64_t, uint8_t)>> writes{fill, delta};
+  int64_t key = 5;
+  for (const auto& write_row : writes) {
+    expect_rows(read(full_, key, 0), 0);
+    write_row(key, 40);
+    expect_rows(read(full_, key, 0), 40);
+
+    ++key;
+    auto gate = std::make_shared<Gate>();
+    backend_->pause_next_read(gate);
+    auto pending = std::async(
+        std::launch::async, [&, key] { return read(full_, key, 0); });
+    const ReleaseGate release{gate};
+    ASSERT_TRUE(gate->wait_entered());
+    write_row(key, 41);
+    gate->release();
+    expect_rows(pending.get(), 0);
+    expect_rows(read(full_, key, 0), 41);
+    expect_rows(read(full_, key, 0), 41);
+    ++key;
+  }
+}
+
 TEST_P(HbmGenerationTest, KeyMinusOneNeverMatchesInvalidatedSlots) {
   // Fill every set, then invalidate the rows so each empty way keeps the bytes
   // of the key it last held.
@@ -1227,6 +1411,17 @@ struct InvalidateDroppedKeysOnly {
   bool saved_;
 };
 
+// Sets --kv_hbm_cache_sweep_absent_off_lock and restores it.
+struct SweepAbsentOffLock {
+  SweepAbsentOffLock() : saved_{FLAGS_kv_hbm_cache_sweep_absent_off_lock} {
+    FLAGS_kv_hbm_cache_sweep_absent_off_lock = true;
+  }
+  ~SweepAbsentOffLock() {
+    FLAGS_kv_hbm_cache_sweep_absent_off_lock = saved_;
+  }
+  bool saved_;
+};
+
 // Pauses post-snapshot sweeps at their hook until released, and clears the
 // hook when it goes out of scope.
 struct PausedSweep {
@@ -1283,6 +1478,39 @@ class ServedSnapshotTest : public HbmGenerationTest {
 
   int64_t hits() {
     return full_->get_hbm_cache_stats()[0];
+  }
+
+  // A publish gives rows to an absent id and to an id the snapshot stored as
+  // an all-zero row, both cached as zero rows; lookups during and after it
+  // serve the new rows.
+  void expect_publish_replaces_cached_zero_rows(
+      int64_t zero_row_sweeps,
+      int64_t skipped_sweeps) {
+    write(full_, 3, 0);
+    expect_rows(read(full_, 3, 0), 0);
+    expect_rows(read(full_, 5, 0), 0);
+    const auto hits_before = hits();
+    expect_rows(read(full_, 3, 0), 0);
+    expect_rows(read(full_, 5, 0), 0);
+    ASSERT_EQ(hits(), hits_before + 2);
+    auto snapshot = begin_staged_snapshot();
+    write(early_, 1, 10);
+    write(early_, 2, 11);
+    write(early_, 3, 33);
+    write(early_, 5, 35);
+
+    full_->trigger_evict(1000);
+    expect_rows(read(full_, 3, 0), 33);
+    expect_rows(read(full_, 5, 0), 35);
+    full_->wait_evict_completion();
+    snapshot->complete();
+    snapshot.reset();
+
+    expect_rows(read(full_, 3, 0), 33);
+    expect_rows(read(full_, 5, 0), 35);
+    const auto stats = full_->get_hbm_cache_zero_row_stats();
+    EXPECT_EQ(stats[1], zero_row_sweeps);
+    EXPECT_EQ(stats[2], skipped_sweeps);
   }
 
   std::shared_ptr<StagedBackend> staged_;
@@ -1903,6 +2131,106 @@ TEST_P(ServedSnapshotTest, PublicationMakesNewIdVisible) {
   publish(std::move(snapshot));
 
   expect_rows(read(full_, 5, 0), 30);
+}
+
+TEST_P(ServedSnapshotTest, PublicationInvalidatesCachedZeroRows) {
+  const AdmitZeroRows admit_zero_rows;
+  // When the publish begins; it admits nothing, so the guard's end skips.
+  expect_publish_replaces_cached_zero_rows(1, 1);
+}
+
+TEST_P(ServedSnapshotTest, DroppedKeyPublicationInvalidatesCachedZeroRows) {
+  const AdmitZeroRows admit_zero_rows;
+  const InvalidateDroppedKeysOnly dropped_only(true);
+  expect_publish_replaces_cached_zero_rows(1, 1);
+}
+
+TEST_P(ServedSnapshotTest, BypassingPublicationInvalidatesCachedZeroRows) {
+  const AdmitZeroRows admit_zero_rows;
+  const InvalidateDroppedKeysOnly dropped_only(true);
+  const ServeDuringPublish bypass{false};
+  // Lookups bypass the caches while it publishes, so only the guard sweeps.
+  expect_publish_replaces_cached_zero_rows(1, 0);
+}
+
+// Lookups proceed between the chunks of a zero-row sweep.
+TEST_P(ServedSnapshotTest, ZeroRowSweepLocksOneChunkAtATime) {
+  const AdmitZeroRows admit_zero_rows;
+  const InvalidateDroppedKeysOnly dropped_only(true);
+  // Two chunks of make_wrapper's 1024 cache rows.
+  set_kv_hbm_cache_dropped_chunk_keys_for_testing(512);
+  expect_rows(read(full_, 1, 0), 10);
+  expect_rows(read(full_, 5, 0), 0);
+  auto snapshot = begin_staged_snapshot();
+  write(early_, 1, 10);
+  write(early_, 2, 11);
+  const PausedSweep paused;
+  auto publication =
+      std::async(std::launch::async, [&] { publish(std::move(snapshot)); });
+  ASSERT_TRUE(paused.gate->wait_entered());
+
+  auto lookup = std::async(std::launch::async, [&] {
+    const auto hits_before = hits();
+    expect_rows(read(full_, 1, 0), 10);
+    return hits() - hits_before;
+  });
+  ASSERT_EQ(
+      lookup.wait_for(std::chrono::seconds(30)), std::future_status::ready)
+      << "a lookup waited for a paused zero-row sweep";
+  EXPECT_EQ(lookup.get(), 1);
+
+  paused.gate->release();
+  publication.get();
+  EXPECT_EQ(full_->get_hbm_cache_zero_row_stats()[1], 1);
+  expect_rows(read(full_, 5, 0), 0);
+}
+
+// A sweep with nothing admitted since the previous one does no work, and a
+// sweep of a warm cache does not hold the cache lock for long. The bound is
+// loose because shared test GPUs are noisy.
+TEST_P(ServedSnapshotTest, ZeroRowSweepIsSkippedOrBrief) {
+  const AdmitZeroRows admit_zero_rows;
+  const auto absent = at::arange(100, 900, at::kLong);
+  for (int i = 0; i < 2; ++i) {
+    read_keys(full_, absent, 0);
+    auto snapshot = begin_staged_snapshot();
+    write(early_, 1, 10);
+    write(early_, 2, 11);
+    publish(std::move(snapshot));
+    // The first sweep of the cache too: it allocates and warms up outside the
+    // lock.
+    EXPECT_LT(full_->get_hbm_cache_zero_row_stats()[3], 500000) << i;
+  }
+
+  const auto stats = full_->get_hbm_cache_zero_row_stats();
+  // Each publish's begin sweeps; each guard's end has nothing new to sweep.
+  EXPECT_EQ(stats[1], 2);
+  EXPECT_EQ(stats[2], 2);
+}
+
+// The off-lock sweep invalidates the cached keys the snapshot dropped, keeps
+// the ones it kept, and holds the cache lock briefly.
+TEST_P(ServedSnapshotTest, OffLockSweepInvalidatesOnlyDroppedKeys) {
+  const SweepAbsentOffLock off_lock;
+  // Few enough keys that no set of make_wrapper's 1024 rows overflows.
+  const auto keys = at::arange(100, 500, at::kLong);
+  const auto kept = keys.narrow(0, 0, 200);
+  const auto dropped = keys.narrow(0, 200, 200);
+  full_->set_embeddings(keys, at::full({400, 72}, 15, at::kByte), 1000);
+  read_keys(full_, keys, 0);
+  ASSERT_EQ(full_->get_hbm_cache_stats()[2], 400);
+  auto snapshot = begin_staged_snapshot();
+  early_->set_embeddings(kept, at::full({200, 72}, 15, at::kByte), 1000);
+
+  publish(std::move(snapshot));
+
+  const auto sweep = full_->get_hbm_cache_snapshot_sweep_stats();
+  EXPECT_EQ(sweep[2], 200);
+  EXPECT_LT(sweep[5], 20000);
+  const auto hits_before = hits();
+  expect_rows(read_keys(full_, kept, 0), 15);
+  EXPECT_EQ(hits() - hits_before, 200);
+  expect_rows(read_keys(full_, dropped, 0), 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(F1F2, HbmGenerationTest, ::testing::Bool());

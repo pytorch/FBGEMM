@@ -3895,6 +3895,19 @@ def need_split_k(SIZE_M, SIZE_N, SIZE_K):
 FORCE_FAILURE_ON_EMPTY_CONFIGS = False
 
 
+def _is_gfx1250() -> bool:
+    """Return True when running on an AMD MI450X (gfx1250, wave32 WMMA) GPU."""
+    if torch.version.hip is None:
+        return False
+    try:
+        if not torch.cuda.is_available():
+            return False
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0]
+        return arch in ("gfx1250", "gfx1250-strict")
+    except RuntimeError:
+        return False
+
+
 def is_invalid_config(config, N, M, K, mfma, use_bias):
     """
     Contains all of the configuration checks for prune_configs
@@ -3908,7 +3921,7 @@ def is_invalid_config(config, N, M, K, mfma, use_bias):
     BLOCK_SIZE_K = config.kwargs.get("BLOCK_K")
     SPLIT_K = config.kwargs.get("SPLIT_K")
     matrix_instr_nonkdim = config.kwargs.get("matrix_instr_nonkdim")
-    if matrix_instr_nonkdim > mfma:
+    if matrix_instr_nonkdim is not None and matrix_instr_nonkdim > mfma:
         return True
     if mfma == 4 and BLOCK_SIZE_K < 64:
         return True
@@ -3916,12 +3929,13 @@ def is_invalid_config(config, N, M, K, mfma, use_bias):
     # number elements per thread is less 1
     if BLOCK_SIZE_M * BLOCK_SIZE_N < 64:
         return True
-    if BLOCK_SIZE_M < matrix_instr_nonkdim or BLOCK_SIZE_N < matrix_instr_nonkdim:
-        return True
-    if M <= matrix_instr_nonkdim and BLOCK_SIZE_M != matrix_instr_nonkdim:
-        return True
-    if N <= matrix_instr_nonkdim and BLOCK_SIZE_N != matrix_instr_nonkdim:
-        return True
+    if matrix_instr_nonkdim is not None:
+        if BLOCK_SIZE_M < matrix_instr_nonkdim or BLOCK_SIZE_N < matrix_instr_nonkdim:
+            return True
+        if M <= matrix_instr_nonkdim and BLOCK_SIZE_M != matrix_instr_nonkdim:
+            return True
+        if N <= matrix_instr_nonkdim and BLOCK_SIZE_N != matrix_instr_nonkdim:
+            return True
     # split_k cannot be used if there is a bias
     if use_bias and SPLIT_K != 1:
         return True
@@ -3974,7 +3988,8 @@ def prune_configs(configs, named_args, **kwargs):
             BLOCK_SIZE_K * BLOCK_SIZE_M * elemBytes_a
             + BLOCK_SIZE_K * BLOCK_SIZE_N * elemBytes_b
         )
-        if LDS > 65536:
+        max_lds = 131072 if _is_gfx1250() else 65536
+        if LDS > max_lds:
             continue
         pruned_configs.append(config)
 
@@ -4069,12 +4084,13 @@ _MATMUL_CONFIG_TUPLES_PINGPONG_4K_8K_16K = [
 
 
 def _should_skip_config(block_k, matrix_instr_nonkdim):
-    """Skip config if BLOCK_K=64 and matrix_instr_nonkdim=16 on GFX95+"""
+    """Skip config if BLOCK_K=64 and matrix_instr_nonkdim=16 on GFX950 (CDNA4)."""
     try:
         return (
             block_k == 64
             and matrix_instr_nonkdim == 16
             and torch.version.hip is not None
+            and not _is_gfx1250()
             and torch.cuda.get_device_capability() >= (9, 5)
         )
     except RuntimeError:
@@ -4082,6 +4098,45 @@ def _should_skip_config(block_k, matrix_instr_nonkdim):
         # so we don't skip any configs
         return False
 
+
+# Wave32 WMMA configs tuned for AMD MI450X (gfx1250) without CDNA MFMA hints
+# (matrix_instr_nonkdim, kpack, waves_per_eu).
+# (BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, SPLIT_K, num_warps, num_stages)
+_MATMUL_CONFIG_TUPLES_GFX1250_WAVE32 = [
+    (256, 256, 128, 4, 1, 8, 4),
+    (256, 256, 128, 4, 1, 8, 3),
+    (256, 256, 128, 2, 1, 8, 4),
+    (256, 256, 128, 2, 1, 8, 3),
+    (256, 256, 128, 2, 1, 8, 2),
+    (256, 256, 64, 4, 1, 8, 3),
+    (128, 256, 128, 8, 1, 8, 3),
+    (128, 256, 128, 4, 1, 8, 3),
+    (256, 128, 128, 4, 1, 8, 3),
+    (128, 256, 256, 4, 1, 8, 3),
+    (256, 128, 256, 4, 1, 8, 3),
+    (128, 128, 128, 8, 1, 4, 3),
+    (128, 128, 128, 8, 1, 4, 2),
+    (128, 128, 128, 4, 1, 4, 3),
+    (128, 128, 64, 4, 1, 4, 3),
+    (64, 64, 128, 4, 1, 4, 3),
+    (32, 64, 128, 1, 1, 4, 2),
+    (16, 16, 256, 1, 1, 2, 2),
+]
+
+MATMUL_CONFIGS_NON_PERSISTENT_GFX1250_WAVE32: list[Config] = [
+    triton.Config(
+        {
+            "BLOCK_M": block_m,
+            "BLOCK_N": block_n,
+            "BLOCK_K": block_k,
+            "GROUP_M": group_m,
+            "SPLIT_K": split_k,
+        },
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    for block_m, block_n, block_k, group_m, split_k, num_warps, num_stages in _MATMUL_CONFIG_TUPLES_GFX1250_WAVE32
+]
 
 MATMUL_CONFIGS_NON_PERSISTENT_PINGPONG_4K_8K_16K = [
     triton.Config(
@@ -4112,11 +4167,17 @@ MATMUL_CONFIGS_NON_PERSISTENT_PINGPONG_4K_8K_16K = [
 # MATMUL_CONFIGS_NON_PERSISTENT_PINGPONG_4K_8K_16K.
 
 FULL_NON_PERSISTENT_AUTOTUNING = False
-USED_MATMUL_NON_PERSISTENT_CONFIGS = (
-    MATMUL_CONFIGS_NON_PERSISTENT
-    if FULL_NON_PERSISTENT_AUTOTUNING
-    else MATMUL_CONFIGS_NON_PERSISTENT_PINGPONG_4K_8K_16K
-)
+
+
+def _get_non_persistent_configs() -> list[Config]:
+    if FULL_NON_PERSISTENT_AUTOTUNING:
+        return MATMUL_CONFIGS_NON_PERSISTENT
+    if _is_gfx1250():
+        return MATMUL_CONFIGS_NON_PERSISTENT_GFX1250_WAVE32
+    return MATMUL_CONFIGS_NON_PERSISTENT_PINGPONG_4K_8K_16K
+
+
+USED_MATMUL_NON_PERSISTENT_CONFIGS: list[Config] = _get_non_persistent_configs()
 
 
 @triton.autotune(

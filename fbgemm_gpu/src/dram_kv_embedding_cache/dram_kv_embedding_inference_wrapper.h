@@ -21,6 +21,9 @@
 DECLARE_int64(dram_kv_embedding_num_shards);
 DECLARE_bool(kv_embedding_async_get_set);
 DECLARE_bool(kv_hbm_cache_invalidate_dropped_keys_only);
+DECLARE_bool(kv_hbm_cache_direct_output);
+DECLARE_bool(kv_hbm_cache_admit_zero_rows);
+DECLARE_bool(kv_hbm_cache_sweep_absent_off_lock);
 
 namespace fbgemm_gpu {
 
@@ -183,11 +186,25 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   std::vector<int64_t> get_hbm_cache_stats();
 
   // Rows of this wrapper's HBM row cache, as planned at publish for a KV-ZCH
-  // GPU serving table. Without rows (the default) there is no HBM cache, and
-  // writes and lookups skip the GPU serving bookkeeping.
+  // GPU serving table, possibly scaled at serving (the predictor's
+  // --kv_hbm_cache_planned_bytes_scale). Without rows (the default) there is
+  // no HBM cache, and writes and lookups skip the GPU serving bookkeeping.
   void set_hbm_cache_rows(int64_t rows);
+  // The rows set_hbm_cache_rows last set; zero when none.
+  int64_t get_hbm_cache_rows() const;
   // Device bytes of the HBM row cache; zero when off.
   int64_t hbm_cache_footprint_bytes() const;
+  // hbm_cache_footprint_bytes of a cache of `rows` (> 0) cuda_row_bytes-byte
+  // rows.
+  static int64_t hbm_cache_bytes_for_rows(int64_t rows, int64_t cuda_row_bytes);
+  // The most rows, in whole sets, of an HBM row cache of cuda_row_bytes-byte
+  // rows whose hbm_cache_footprint_bytes fits in `bytes`; zero when not one
+  // set fits.
+  static int64_t hbm_cache_rows_for_bytes(
+      int64_t bytes,
+      int64_t cuda_row_bytes);
+  // Rows of an HBM row cache set; caches hold whole sets.
+  static constexpr int64_t kHbmCacheSetRows = 32;
   // Allocates the HBM row cache on device at load. It is then the only cache
   // of this KV table: lookups on any other device fail.
   void allocate_hbm_cache(const c10::Device& device);
@@ -204,7 +221,8 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   // failed snapshot they stay bypassed until a later snapshot completes.
   bool recover_hbm_caches();
 
-  // Fused lookup and admission are on and direct output is off by default.
+  // Fused lookup and admission are on by default; direct output starts at
+  // --kv_hbm_cache_direct_output.
   void set_hbm_cache_fused_lookup(bool enabled);
 
   void set_hbm_cache_fused_admission(bool enabled);
@@ -223,9 +241,17 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   // rows, all-zero rows not admitted].
   std::vector<int64_t> get_hbm_cache_admission_policy_stats();
 
+  // [zero rows admitted, estimated from sampled admissions, zero-row sweeps,
+  // sweeps skipped because nothing was admitted since the last one, longest
+  // cache lock hold of the last sweep in us] of this wrapper's HBM cache, which
+  // admits zero rows only if it was created with
+  // --kv_hbm_cache_admit_zero_rows.
+  std::vector<int64_t> get_hbm_cache_zero_row_stats();
+
   // [post-snapshot sweeps, keys checked, keys invalidated as absent, last
-  // refresh ms, refreshes that invalidated only the keys the snapshot dropped]
-  // of this wrapper's HBM cache.
+  // refresh ms, refreshes that invalidated only the keys the snapshot dropped,
+  // longest cache lock hold of the last off-lock sweep in us] of this
+  // wrapper's HBM cache.
   std::vector<int64_t> get_hbm_cache_snapshot_sweep_stats();
 
   // [backend generation, in-flight writers, bypassed lookups, rejected
@@ -390,7 +416,7 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   bool values_immutable_ = false;
   std::atomic<bool> hbm_cache_fused_lookup_{true};
   std::atomic<bool> hbm_cache_fused_admission_{true};
-  std::atomic<bool> hbm_cache_direct_output_{false};
+  std::atomic<bool> hbm_cache_direct_output_{FLAGS_kv_hbm_cache_direct_output};
   std::atomic<int64_t> random_init_bypasses_{0};
   std::atomic<int64_t> fill_written_rows_{0};
   std::atomic<int64_t> fill_existing_rows_{0};

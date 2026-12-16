@@ -387,6 +387,12 @@ function(gpu_cpp_library)
         ${CUDA_DRIVER_LIBRARIES}
         ${args_DEPS})
 
+    # Link cuBLAS explicitly; torch does not always load it before
+    # fbgemm_gpu (e.g. PyPI torch with CUDA 13)
+    if(FBGEMM_BUILD_VARIANT STREQUAL BUILD_VARIANT_CUDA)
+        list(APPEND library_dependencies CUDA::cublas CUDA::cublasLt)
+    endif()
+
     # Add NVML if available
     if(NVML_LIB_PATH)
         list(APPEND library_dependencies ${NVML_LIB_PATH})
