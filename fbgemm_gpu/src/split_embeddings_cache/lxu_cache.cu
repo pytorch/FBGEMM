@@ -131,7 +131,9 @@ constexpr int kKvAdmitWarps = 8;
 constexpr int kKvDirectThreads = 256;
 constexpr int64_t kKvDirectMaxKeys = 512 * 1024;
 constexpr int64_t kKvDirectRowBytes = 80;
-constexpr int64_t kKvPackedRowBytes = 72;
+// Rowwise INT4 rows of 128 dims pad to 72 bytes; group-wise INT4 rows of 128
+// dims are 80 bytes.
+constexpr int64_t kKvRowwisePackedRowBytes = 72;
 
 __device__ __forceinline__ uint64_t kv_hbm_direct_hash(int64_t key) {
   auto mixed = static_cast<uint64_t>(key ^ (key >> 31));
@@ -272,6 +274,7 @@ __launch_bounds__(kKvDirectThreads) void kv_hbm_cache_direct_rank_kernel(
 __device__ __forceinline__ void kv_hbm_copy_packed_row(
     const uint8_t* source,
     uint8_t* destination,
+    int64_t packed_row_bytes,
     int lane,
     int lanes) {
   if (reinterpret_cast<uintptr_t>(source) % sizeof(uint2) == 0 &&
@@ -282,13 +285,13 @@ __device__ __forceinline__ void kv_hbm_copy_packed_row(
          chunk < static_cast<int>(kKvDirectRowBytes / sizeof(uint2));
          chunk += lanes) {
       destination_vectors[chunk] =
-          chunk < static_cast<int>(kKvPackedRowBytes / sizeof(uint2))
+          chunk < static_cast<int>(packed_row_bytes / sizeof(uint2))
           ? source_vectors[chunk]
           : make_uint2(0, 0);
     }
   } else {
     for (int byte = lane; byte < kKvDirectRowBytes; byte += lanes) {
-      destination[byte] = byte < kKvPackedRowBytes ? source[byte] : 0;
+      destination[byte] = byte < packed_row_bytes ? source[byte] : 0;
     }
   }
 }
@@ -303,6 +306,7 @@ __device__ __forceinline__ void kv_hbm_write_direct_output(
     int64_t index,
     int64_t num_ranks,
     int64_t num_inputs,
+    int64_t packed_row_bytes,
     int lane,
     int lanes) {
   const auto source = kv_hbm_direct_source_row(
@@ -310,7 +314,11 @@ __device__ __forceinline__ void kv_hbm_write_direct_output(
   auto* destination = output_rows + index * kKvDirectRowBytes;
   if (source >= 0) {
     kv_hbm_copy_packed_row(
-        input_rows + source * kKvPackedRowBytes, destination, lane, lanes);
+        input_rows + source * packed_row_bytes,
+        destination,
+        packed_row_bytes,
+        lane,
+        lanes);
   } else if (source == kKvDirectBadMapping) {
     for (int byte = lane; byte < kKvDirectRowBytes; byte += lanes) {
       destination[byte] = 0;
@@ -328,6 +336,7 @@ __launch_bounds__(32 * kKvAdmitWarps) void kv_hbm_cache_pad_output_kernel(
     int64_t num_misses,
     int64_t num_outputs,
     int64_t num_ranks,
+    int64_t packed_row_bytes,
     int64_t padding_blocks) {
   const auto lane = threadIdx.x;
   const auto warp = threadIdx.y;
@@ -336,8 +345,9 @@ __launch_bounds__(32 * kKvAdmitWarps) void kv_hbm_cache_pad_output_kernel(
          index < num_misses;
          index += padding_blocks * blockDim.y) {
       kv_hbm_copy_packed_row(
-          input_rows + index * kKvPackedRowBytes,
+          input_rows + index * packed_row_bytes,
           padded_rows + index * kKvDirectRowBytes,
+          packed_row_bytes,
           lane,
           blockDim.x);
     }
@@ -356,6 +366,7 @@ __launch_bounds__(32 * kKvAdmitWarps) void kv_hbm_cache_pad_output_kernel(
           index,
           num_ranks,
           num_misses,
+          packed_row_bytes,
           lane,
           blockDim.x);
     }
@@ -537,6 +548,7 @@ __launch_bounds__(16 * kKvAdmitRows) void kv_hbm_cache_admission_write_kernel(
     int64_t num_outputs,
     int64_t num_ranks,
     int64_t num_inputs,
+    int64_t packed_row_bytes,
     int64_t cache_blocks) {
   __shared__ int32_t candidates[kKvAdmitRows][32];
   __shared__ int candidate_count[kKvAdmitRows];
@@ -561,6 +573,7 @@ __launch_bounds__(16 * kKvAdmitRows) void kv_hbm_cache_admission_write_kernel(
             index,
             num_ranks,
             num_inputs,
+            packed_row_bytes,
             lane,
             blockDim.x);
       }
@@ -602,11 +615,12 @@ __launch_bounds__(16 * kKvAdmitRows) void kv_hbm_cache_admission_write_kernel(
       const auto slot = set * assoc + ways[row][rank];
       const auto* source = input_rows +
           static_cast<int64_t>(source_index) *
-              (DirectOutput ? kKvPackedRowBytes : row_bytes);
+              (DirectOutput ? packed_row_bytes : row_bytes);
       auto* destination = cache_rows + slot * row_bytes;
       constexpr int64_t kVectorBytes = sizeof(uint4);
       if constexpr (DirectOutput) {
-        kv_hbm_copy_packed_row(source, destination, lane, blockDim.x);
+        kv_hbm_copy_packed_row(
+            source, destination, packed_row_bytes, lane, blockDim.x);
       } else {
         if (row_bytes % kVectorBytes == 0 &&
             reinterpret_cast<uintptr_t>(source) % kVectorBytes == 0 &&
@@ -868,8 +882,9 @@ void kv_hbm_check_direct_output(
   TORCH_CHECK(
       input_rows.dim() == 2 && input_rows.scalar_type() == at::kByte &&
           input_rows.is_contiguous() &&
-          input_rows.size(1) == kKvPackedRowBytes && output_rows.dim() == 2 &&
-          output_rows.scalar_type() == at::kByte &&
+          (input_rows.size(1) == kKvRowwisePackedRowBytes ||
+           input_rows.size(1) == kKvDirectRowBytes) &&
+          output_rows.dim() == 2 && output_rows.scalar_type() == at::kByte &&
           output_rows.is_contiguous() &&
           output_rows.size(1) == kKvDirectRowBytes &&
           output_rows.size(0) >= input_rows.size(0) && miss_slots.dim() == 1 &&
@@ -877,8 +892,8 @@ void kv_hbm_check_direct_output(
           miss_slots.numel() == output_rows.size(0) && miss_rank.dim() == 1 &&
           miss_rank.scalar_type() == at::kInt && miss_rank.is_contiguous() &&
           miss_rank.numel() >= input_rows.size(0),
-      "KV HBM direct output requires packed 72-byte rows, 80-byte output rows, "
-      "and int32 miss-slot and rank mappings");
+      "KV HBM direct output requires packed 72- or 80-byte rows, 80-byte "
+      "output rows, and int32 miss-slot and rank mappings");
 }
 
 } // namespace
@@ -953,6 +968,7 @@ DLL_PUBLIC Tensor kv_hbm_cache_pad_output_cuda(
       num_misses,
       output_rows.size(0),
       miss_rank.numel(),
+      input_rows.size(1),
       padding_blocks);
   return padded_rows;
 }
@@ -1008,8 +1024,7 @@ std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(
           cache_rows.is_contiguous() && cache_rows.size(0) == tags.numel() &&
           input_rows.dim() == 2 && input_rows.scalar_type() == at::kByte &&
           input_rows.is_contiguous() && input_rows.size(0) == keys.numel() &&
-          input_rows.size(1) ==
-              (direct ? kKvPackedRowBytes : cache_rows.size(1)) &&
+          (direct || input_rows.size(1) == cache_rows.size(1)) &&
           (!direct || cache_rows.size(1) == kKvDirectRowBytes),
       "KV HBM admission rows must match the input and cache capacity");
   CUDA_DEVICE_GUARD(keys);
@@ -1121,6 +1136,7 @@ std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(
         output_rows->size(0),
         miss_rank->numel(),
         num_keys,
+        input_rows.size(1),
         cache_blocks);
   } else {
     FBGEMM_LAUNCH_KERNEL(
@@ -1144,6 +1160,7 @@ std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(
         nullptr,
         nullptr,
         nullptr,
+        0,
         0,
         0,
         0,
