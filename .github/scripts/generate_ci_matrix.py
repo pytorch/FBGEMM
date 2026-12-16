@@ -280,6 +280,7 @@ class BuildConfigScheme:
         return self
 
     def python_versions(self) -> list[str]:
+        return ["3.11"]  # TEST ONLY: skbuild1-test branch
         if GitRepo.ref() == REFS_MAIN and GitRepo.event_name() == EVENT_NAME_PUSH:
             return ["3.14"]
         if self.repo_owner != REPO_OWNER_PYTORCH:
@@ -294,6 +295,7 @@ class BuildConfigScheme:
         return ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     def compilers(self) -> list[str]:
+        return ["gcc"]  # TEST ONLY: skbuild1-test branch
         if GitRepo.ref() == REFS_MAIN and GitRepo.event_name() == EVENT_NAME_PUSH:
             return ["gcc"]
         if self.repo_owner != REPO_OWNER_PYTORCH:
@@ -304,6 +306,7 @@ class BuildConfigScheme:
             return ["gcc", "clang"]
 
     def cuda_versions(self) -> list[str]:
+        return ["13.2.2"]  # TEST ONLY: skbuild1-test branch
         if GitRepo.ref() == REFS_MAIN and GitRepo.event_name() == EVENT_NAME_PUSH:
             return ["13.2.2"]
         if self.repo_owner != REPO_OWNER_PYTORCH:
