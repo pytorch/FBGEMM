@@ -353,7 +353,7 @@ Install the other necessary build tools such as ``ninja``, ``cmake``, etc:
       ncurses \
       ninja \
       numpy \
-      scikit-build \
+      'scikit-build<1' \
       tbb \
       wheel
 

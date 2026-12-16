@@ -369,7 +369,7 @@ install_build_tools () {
     openblas \
     patchelf \
     rhash \
-    scikit-build \
+    'scikit-build<1' \
     'tbb>=2021' \
     wheel \
     xz \
