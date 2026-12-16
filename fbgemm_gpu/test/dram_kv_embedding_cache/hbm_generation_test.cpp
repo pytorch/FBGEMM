@@ -1341,6 +1341,17 @@ struct InvalidateDroppedKeysOnly {
   bool saved_;
 };
 
+// Sets --kv_hbm_cache_sweep_absent_off_lock and restores it.
+struct SweepAbsentOffLock {
+  SweepAbsentOffLock() : saved_{FLAGS_kv_hbm_cache_sweep_absent_off_lock} {
+    FLAGS_kv_hbm_cache_sweep_absent_off_lock = true;
+  }
+  ~SweepAbsentOffLock() {
+    FLAGS_kv_hbm_cache_sweep_absent_off_lock = saved_;
+  }
+  bool saved_;
+};
+
 // Pauses post-snapshot sweeps at their hook until released, and clears the
 // hook when it goes out of scope.
 struct PausedSweep {
@@ -2125,6 +2136,31 @@ TEST_P(ServedSnapshotTest, ZeroRowSweepIsSkippedOrBrief) {
   // Each publish's begin sweeps; each guard's end has nothing new to sweep.
   EXPECT_EQ(stats[1], 2);
   EXPECT_EQ(stats[2], 2);
+}
+
+// The off-lock sweep invalidates the cached keys the snapshot dropped, keeps
+// the ones it kept, and holds the cache lock briefly.
+TEST_P(ServedSnapshotTest, OffLockSweepInvalidatesOnlyDroppedKeys) {
+  const SweepAbsentOffLock off_lock;
+  // Few enough keys that no set of make_wrapper's 1024 rows overflows.
+  const auto keys = at::arange(100, 500, at::kLong);
+  const auto kept = keys.narrow(0, 0, 200);
+  const auto dropped = keys.narrow(0, 200, 200);
+  full_->set_embeddings(keys, at::full({400, 72}, 15, at::kByte), 1000);
+  read_keys(full_, keys, 0);
+  ASSERT_EQ(full_->get_hbm_cache_stats()[2], 400);
+  auto snapshot = begin_staged_snapshot();
+  early_->set_embeddings(kept, at::full({200, 72}, 15, at::kByte), 1000);
+
+  publish(std::move(snapshot));
+
+  const auto sweep = full_->get_hbm_cache_snapshot_sweep_stats();
+  EXPECT_EQ(sweep[2], 200);
+  EXPECT_LT(sweep[5], 20000);
+  const auto hits_before = hits();
+  expect_rows(read_keys(full_, kept, 0), 15);
+  EXPECT_EQ(hits() - hits_before, 200);
+  expect_rows(read_keys(full_, dropped, 0), 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(F1F2, HbmGenerationTest, ::testing::Bool());
