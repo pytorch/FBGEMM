@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -31,7 +32,7 @@ from fbgemm_gpu.tbe.ssd.ssd_config import (
     KVFound,
     RowStoragePolicy,
 )
-from fbgemm_gpu.tbe.ssd.training import BackendType, KVZCHParams
+from fbgemm_gpu.tbe.ssd.training import BackendType, KVZCHParams, RocksDBInfoLogLevel
 from fbgemm_gpu.tbe.utils import round_up
 from hypothesis import given, settings, Verbosity
 from torch.overrides import TorchFunctionMode
@@ -84,6 +85,18 @@ def _write_counts(
         "skipped_zero": skipped_zero,
         "rescored": rescored,
     }
+
+
+def _rocksdb_info_log_levels(ssd_directory: str) -> dict[str, str]:
+    """The `info_log_level` of each RocksDB shard under `ssd_directory`, keyed
+    by shard directory, from the newest OPTIONS file RocksDB wrote there."""
+    levels: dict[str, str] = {}
+    for options_file in sorted(Path(ssd_directory).rglob("OPTIONS-*")):
+        for line in options_file.read_text().splitlines():
+            key, _, value = line.strip().partition("=")
+            if key == "info_log_level":
+                levels[str(options_file.parent)] = value
+    return levels
 
 
 class _HoldStreamBeforeFill(TorchFunctionMode):
@@ -3638,12 +3651,17 @@ class SSDCheckpointTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "loses data in training mode"):
                 emb.invalidate_l1_cache()
 
-    def test_dram_ssd_tbe_construction(self) -> None:
-        """Test that SSDTableBatchedEmbeddingBags can be constructed with BackendType.DRAM_SSD."""
+    def test_rocksdb_backend_tbe_construction(self) -> None:
+        """Test that SSDTableBatchedEmbeddingBags can be constructed with the
+        SSD and DRAM_SSD backends, that it opens every RocksDB shard at
+        ssd_rocksdb_info_log_level (the RocksDB default, INFO, when unset), and
+        that the DRAM backend, which has no RocksDB, ignores the level with a
+        warning."""
         T = 2
         D = 16
         E = 100
         bucket_size = 50
+        num_shards = 2
         kv_zch_params = KVZCHParams(
             bucket_offsets=[(0, E // bucket_size)] * T,
             bucket_sizes=[bucket_size] * T,
@@ -3654,20 +3672,72 @@ class SSDCheckpointTest(unittest.TestCase):
                 meta_header_lens=[16 // (SparseType.FP32.bit_rate() // 8)] * T,
             ),
         )
-        with tempfile.TemporaryDirectory() as ssd_directory:
-            emb = SSDTableBatchedEmbeddingBags(
-                embedding_specs=[(E, D)] * T,
-                feature_table_map=list(range(T)),
-                ssd_storage_directory=ssd_directory,
-                cache_sets=1,
-                ssd_uniform_init_lower=-0.1,
-                ssd_uniform_init_upper=0.1,
-                weights_precision=SparseType.FP32,
-                kv_zch_params=kv_zch_params,
-                backend_type=BackendType.DRAM_SSD,
-                use_passed_in_path=True,
-            )
+
+        def tbe_args(backend_type: BackendType, ssd_directory: str) -> dict[str, Any]:
+            return {
+                "embedding_specs": [(E, D)] * T,
+                "feature_table_map": list(range(T)),
+                "ssd_storage_directory": ssd_directory,
+                "cache_sets": 1,
+                "ssd_uniform_init_lower": -0.1,
+                "ssd_uniform_init_upper": 0.1,
+                "weights_precision": SparseType.FP32,
+                # SSD rejects backend_return_whole_row, which DRAM_SSD needs.
+                "kv_zch_params": (
+                    None if backend_type == BackendType.SSD else kv_zch_params
+                ),
+                "backend_type": backend_type,
+                "use_passed_in_path": True,
+                "ssd_rocksdb_shards": num_shards,
+            }
+
+        # RocksDB records rocksdb::InfoLogLevel X as "X_LEVEL", so every name
+        # must reach RocksDB as the level of the same name.
+        info_log_levels = [
+            (None, "INFO_LEVEL"),
+            ("warn", "WARN_LEVEL"),
+            (RocksDBInfoLogLevel.ERROR, "ERROR_LEVEL"),
+        ] + [(name, f"{name}_LEVEL") for name in RocksDBInfoLogLevel.__members__]
+        for backend_type in (BackendType.SSD, BackendType.DRAM_SSD):
+            for info_log_level, expected_level in info_log_levels:
+                with self.subTest(
+                    backend_type=backend_type, info_log_level=info_log_level
+                ), tempfile.TemporaryDirectory() as ssd_directory:
+                    # None leaves the argument at its default.
+                    level_args = (
+                        {}
+                        if info_log_level is None
+                        else {"ssd_rocksdb_info_log_level": info_log_level}
+                    )
+                    emb = SSDTableBatchedEmbeddingBags(
+                        **tbe_args(backend_type, ssd_directory), **level_args
+                    )
+                    self.assertIsNotNone(emb.ssd_db)
+                    self.assertEqual(
+                        list(_rocksdb_info_log_levels(ssd_directory).values()),
+                        [expected_level] * num_shards,
+                    )
+            with self.subTest(
+                backend_type=backend_type, info_log_level="VERBOSE"
+            ), tempfile.TemporaryDirectory() as ssd_directory:
+                with self.assertRaisesRegex(ValueError, "ssd_rocksdb_info_log_level"):
+                    SSDTableBatchedEmbeddingBags(
+                        **tbe_args(backend_type, ssd_directory),
+                        ssd_rocksdb_info_log_level="VERBOSE",
+                    )
+        with self.subTest(
+            backend_type=BackendType.DRAM, info_log_level="WARN"
+        ), tempfile.TemporaryDirectory() as ssd_directory:
+            with self.assertLogs(level="WARNING") as logs:
+                emb = SSDTableBatchedEmbeddingBags(
+                    **tbe_args(BackendType.DRAM, ssd_directory),
+                    ssd_rocksdb_info_log_level="WARN",
+                )
             self.assertIsNotNone(emb.ssd_db)
+            self.assertIn(
+                "Ignoring ssd_rocksdb_info_log_level=WARN", "\n".join(logs.output)
+            )
+            self.assertEqual(_rocksdb_info_log_levels(ssd_directory), {})
 
     def _build_dram_ssd_tbe(
         self,

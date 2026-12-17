@@ -19,11 +19,14 @@
 #include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -161,7 +164,8 @@ class MockEmbeddingRocksDB : public ssd::EmbeddingRocksDB {
       std::vector<int64_t> table_offsets = {},
       const std::vector<int64_t>& table_sizes = {},
       bool enable_metadata_cf = false,
-      int64_t metadata_dim = 0)
+      int64_t metadata_dim = 0,
+      int64_t info_log_level = -1)
       : ssd::EmbeddingRocksDB(
             path,
             num_shards,
@@ -195,7 +199,9 @@ class MockEmbeddingRocksDB : public ssd::EmbeddingRocksDB {
             /*disable_random_init=*/false,
             /*enable_blob_db=*/false,
             /*enable_metadata_cf=*/enable_metadata_cf,
-            /*metadata_dim=*/metadata_dim) {}
+            /*metadata_dim=*/metadata_dim,
+            /*stats_dump_period_sec=*/600,
+            /*info_log_level=*/info_log_level) {}
   MOCK_METHOD(
       rocksdb::Status,
       set_rocksdb_option,
@@ -244,7 +250,8 @@ std::unique_ptr<MockEmbeddingRocksDB> getMockEmbeddingRocksDB(
     bool enable_metadata_cf = false,
     int64_t metadata_dim = 0,
     int64_t l2_cache_size_gb = 0,
-    int64_t row_storage_bitwidth = 32) {
+    int64_t row_storage_bitwidth = 32,
+    int64_t info_log_level = -1) {
   std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
   std::filesystem::path rocksdb_dir = temp_dir / dir;
   std::filesystem::create_directories(rocksdb_dir);
@@ -277,7 +284,8 @@ std::unique_ptr<MockEmbeddingRocksDB> getMockEmbeddingRocksDB(
       table_offsets, // table_offsets
       table_sizes, // table_sizes
       enable_metadata_cf, // enable_metadata_cf
-      metadata_dim); // metadata_dim
+      metadata_dim, // metadata_dim
+      info_log_level); // info_log_level
 }
 
 namespace {
@@ -320,6 +328,37 @@ float decode_feature_score(int64_t raw_metadata) {
   float score = 0.0f;
   std::memcpy(&score, &score_bits, sizeof(score));
   return score;
+}
+
+// The info_log_level of each RocksDB shard under `dir`, ordered by shard
+// directory, from the newest OPTIONS file RocksDB wrote in that directory.
+std::vector<std::string> rocksdb_info_log_levels(
+    const std::filesystem::path& dir) {
+  std::vector<std::filesystem::path> options_files;
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
+    if (entry.path().filename().string().starts_with("OPTIONS-")) {
+      options_files.push_back(entry.path());
+    }
+  }
+  std::sort(options_files.begin(), options_files.end());
+  constexpr std::string_view kKey = "info_log_level=";
+  std::map<std::string, std::string> levels;
+  for (const auto& options_file : options_files) {
+    std::ifstream in(options_file);
+    for (std::string line; std::getline(in, line);) {
+      const auto start = line.find_first_not_of(' ');
+      if (start != std::string::npos &&
+          line.compare(start, kKey.size(), kKey) == 0) {
+        levels[options_file.parent_path().string()] =
+            line.substr(start + kKey.size());
+      }
+    }
+  }
+  std::vector<std::string> result;
+  for (const auto& shard_level : levels) {
+    result.push_back(shard_level.second);
+  }
+  return result;
 }
 } // namespace
 
@@ -434,6 +473,45 @@ TEST(SSDTableBatchedEmbeddingsTest, TestMetadataCfInitialization) {
             /*metadata_dim=*/0);
       },
       "enable_metadata_cf_ is true but metadata_dim_ is not positive");
+}
+
+TEST(SSDTableBatchedEmbeddingsTest, TestInfoLogLevel) {
+  constexpr int64_t kNumShards = 2;
+  const auto temp_dir = std::filesystem::temp_directory_path();
+  const auto open_shards = [](const std::string& dir, int64_t info_log_level) {
+    return getMockEmbeddingRocksDB(
+        /*num_shards=*/kNumShards,
+        dir,
+        /*enable_raw_embedding_streaming=*/false,
+        /*table_names=*/{},
+        /*table_offsets=*/{},
+        /*table_sizes=*/{},
+        /*enable_metadata_cf=*/false,
+        /*metadata_dim=*/0,
+        /*l2_cache_size_gb=*/0,
+        /*row_storage_bitwidth=*/32,
+        info_log_level);
+  };
+
+  // The default (-1) keeps the RocksDB default level.
+  {
+    auto db = getMockEmbeddingRocksDB(kNumShards, "infoLogLevelDefault");
+    EXPECT_EQ(
+        rocksdb_info_log_levels(temp_dir / "infoLogLevelDefault"),
+        std::vector<std::string>(kNumShards, "INFO_LEVEL"));
+  }
+  {
+    auto db =
+        open_shards("infoLogLevelWarn", rocksdb::InfoLogLevel::WARN_LEVEL);
+    EXPECT_EQ(
+        rocksdb_info_log_levels(temp_dir / "infoLogLevelWarn"),
+        std::vector<std::string>(kNumShards, "WARN_LEVEL"));
+  }
+  for (const int64_t info_log_level :
+       {int64_t{-2}, int64_t{rocksdb::InfoLogLevel::NUM_INFO_LOG_LEVELS}}) {
+    EXPECT_THROW(open_shards("infoLogLevelInvalid", info_log_level), c10::Error)
+        << "info_log_level=" << info_log_level;
+  }
 }
 
 TEST(SSDTableBatchedEmbeddingsTest, TestGetKvZchEvictionMetadataBySnapshot) {

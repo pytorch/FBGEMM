@@ -51,7 +51,8 @@ class EmbeddingRocksDBWrapper : public torch::jit::CustomClassHolder {
       int64_t flushing_block_size = 2000000000 /*2GB*/,
       bool disable_random_init = false,
       bool enable_blob_db = false,
-      int64_t stats_dump_period_sec = 600)
+      int64_t stats_dump_period_sec = 600,
+      int64_t info_log_level = -1)
       : impl_(
             std::make_shared<ssd::EmbeddingRocksDB>(
                 /*path=*/path,
@@ -88,7 +89,8 @@ class EmbeddingRocksDBWrapper : public torch::jit::CustomClassHolder {
                 /*enable_blob_db=*/enable_blob_db,
                 /*enable_metadata_cf=*/false,
                 /*metadata_dim=*/0,
-                /*stats_dump_period_sec=*/stats_dump_period_sec)) {}
+                /*stats_dump_period_sec=*/stats_dump_period_sec,
+                /*info_log_level=*/info_log_level)) {}
 
   void set_cuda(
       at::Tensor indices,

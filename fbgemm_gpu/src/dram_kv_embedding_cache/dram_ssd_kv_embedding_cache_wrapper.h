@@ -76,7 +76,8 @@ class DramSsdKVEmbeddingCacheWrapper : public torch::jit::CustomClassHolder {
       bool ssd_enable_async_update = false,
       int64_t flushing_block_size = 2000000000 /*2GB*/,
       bool enable_blob_db = false,
-      int64_t stats_dump_period_sec = 600) {
+      int64_t stats_dump_period_sec = 600,
+      int64_t info_log_level = -1) {
     row_storage_bitwidth_ = row_storage_bitwidth;
     writeback_queue_size_ = writeback_queue_size;
     writeback_batch_size_ = writeback_batch_size;
@@ -118,7 +119,8 @@ class DramSsdKVEmbeddingCacheWrapper : public torch::jit::CustomClassHolder {
           ssd_enable_async_update,
           flushing_block_size,
           enable_blob_db,
-          stats_dump_period_sec);
+          stats_dump_period_sec,
+          info_log_level);
     } else if (row_storage_bitwidth == 32) {
       init_composite<float>(
           max_D,
@@ -156,7 +158,8 @@ class DramSsdKVEmbeddingCacheWrapper : public torch::jit::CustomClassHolder {
           ssd_enable_async_update,
           flushing_block_size,
           enable_blob_db,
-          stats_dump_period_sec);
+          stats_dump_period_sec,
+          info_log_level);
     } else {
       throw std::runtime_error(
           fmt::format(
@@ -436,7 +439,8 @@ class DramSsdKVEmbeddingCacheWrapper : public torch::jit::CustomClassHolder {
       bool ssd_enable_async_update,
       int64_t flushing_block_size,
       bool enable_blob_db,
-      int64_t stats_dump_period_sec) {
+      int64_t stats_dump_period_sec,
+      int64_t info_log_level) {
     // DRAM (L2) cache. enable_ssd_backend=true turns on dirty-bit tracking so
     // the composite can write back dirty DRAM blocks to SSD.
     auto dram_cache =
@@ -509,7 +513,8 @@ class DramSsdKVEmbeddingCacheWrapper : public torch::jit::CustomClassHolder {
         enable_blob_db,
         /*enable_metadata_cf=*/true,
         /*metadata_dim=*/metaheader_dim,
-        /*stats_dump_period_sec=*/stats_dump_period_sec);
+        /*stats_dump_period_sec=*/stats_dump_period_sec,
+        /*info_log_level=*/info_log_level);
 
     // Assemble the composite (DRAM L2 + RocksDB L3).
     auto composite =
