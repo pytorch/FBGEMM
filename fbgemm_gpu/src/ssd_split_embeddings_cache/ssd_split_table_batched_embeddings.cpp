@@ -1434,6 +1434,7 @@ auto embedding_rocks_db_wrapper =
                 int64_t,
                 bool,
                 bool,
+                int64_t,
                 int64_t>(),
             "",
             {
@@ -1469,6 +1470,7 @@ auto embedding_rocks_db_wrapper =
                 torch::arg("disable_random_init") = false,
                 torch::arg("enable_blob_db") = false,
                 torch::arg("stats_dump_period_sec") = 600,
+                torch::arg("info_log_level") = -1,
             })
         .def(
             "set_cuda",
@@ -2025,6 +2027,7 @@ auto dram_ssd_kv_embedding_cache_wrapper =
                 bool,
                 int64_t,
                 bool,
+                int64_t,
                 int64_t>(),
             "",
             {
@@ -2066,6 +2069,7 @@ auto dram_ssd_kv_embedding_cache_wrapper =
                 torch::arg("flushing_block_size") = 2000000000,
                 torch::arg("enable_blob_db") = false,
                 torch::arg("stats_dump_period_sec") = 600,
+                torch::arg("info_log_level") = -1,
             })
         .def(
             "set_cuda",
