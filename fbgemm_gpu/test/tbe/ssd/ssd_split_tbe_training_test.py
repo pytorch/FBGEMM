@@ -8,6 +8,7 @@
 # pyre-ignore-all-errors[3,6,56]
 
 import itertools
+import math
 import os
 import tempfile
 import unittest
@@ -23,10 +24,14 @@ from fbgemm_gpu.tbe.config.embedding_config import BoundsCheckMode, PoolingMode
 from fbgemm_gpu.tbe.ssd import SSDTableBatchedEmbeddingBags
 from fbgemm_gpu.tbe.ssd.ssd_config import BackendType
 from fbgemm_gpu.tbe.ssd.training import (
+    _DEFAULT_INSERTED_ROWS_POOL_RESIZE_FACTOR,
     _INSERTED_ROWS_POOL_DEPTH_ENV_VAR,
     _inserted_rows_pool_depth_from_env,
+    _INSERTED_ROWS_POOL_RESIZE_FACTOR_ENV_VAR,
+    _inserted_rows_pool_resize_factor_from_env,
+    _MAX_INSERTED_ROWS_POOL_RESIZE_FACTOR,
 )
-from hypothesis import assume, given, note, settings, Verbosity
+from hypothesis import assume, example, given, note, settings, Verbosity
 
 from .. import common  # noqa E402
 from ..common import gpu_unavailable, running_in_oss
@@ -49,6 +54,7 @@ VIRTUAL_TABLE_ROWS = int(
 # and m2_dtype only apply to the Adam family.
 _POOL_STRATEGIES: dict[str, Any] = {
     "pool_depth": st.sampled_from([3, 4]),
+    "resize_factor": st.sampled_from([1.0, 1.5]),
     "uvm_host_mapped": st.booleans(),
     "optimizer": st.sampled_from(
         [
@@ -63,8 +69,8 @@ _POOL_STRATEGIES: dict[str, Any] = {
 
 # The pooled-pad matrix tests enumerate cache_set_scale and mixed_B, so they
 # draw the other default strategies. Every example builds a TBE for each of
-# its 48 combinations, hence the small example count and tables of at most
-# 10^4 rows.
+# its 48 to 64 combinations, hence the small example count and tables of at
+# most 10^4 rows.
 _MATRIX_STRATEGIES: dict[str, Any] = {
     **{
         k: v
@@ -721,16 +727,17 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
         )
 
     def _execute_ssd_cache_pipeline_with_pool_(
-        self, pool_depth: int | None, **kwargs: Any
+        self, pool_depth: int | None, resize_factor: float = 1.0, **kwargs: Any
     ) -> int:
         """
         `execute_ssd_cache_pipeline_` with the inserted_rows scratch pad pool
         enabled via `FBGEMM_SSD_TBE_INSERTED_ROWS_POOL_DEPTH` (`pool_depth=None`
-        keeps it off as the control). Off, no pad may be reused. On, when
-        every prefetch acquires a pad (L > 0), the iterations must wrap the
-        pool without a retained-slot fallback, and with a fixed batch shape
-        every pad after the first pass must be reused. Returns how many times
-        a pooled slot grew, which only VBE can cause.
+        keeps it off as the control) and `resize_factor` as
+        `FBGEMM_SSD_TBE_INSERTED_ROWS_POOL_RESIZE_FACTOR`. Off, no pad may be
+        reused. On, when every prefetch acquires a pad (L > 0), the iterations
+        must wrap the pool without a retained-slot fallback, and with a fixed
+        batch shape every pad after the first pass must be reused. Returns how
+        many times a pooled slot grew, which only VBE can cause.
         """
         tbes: list[SSDTableBatchedEmbeddingBags] = []
         reused: list[bool] = []
@@ -756,6 +763,7 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
                 os.environ.pop(_INSERTED_ROWS_POOL_DEPTH_ENV_VAR, None)
             else:
                 os.environ[_INSERTED_ROWS_POOL_DEPTH_ENV_VAR] = str(pool_depth)
+            os.environ[_INSERTED_ROWS_POOL_RESIZE_FACTOR_ENV_VAR] = str(resize_factor)
             self.execute_ssd_cache_pipeline_(**kwargs)
 
         if pool_depth is None:
@@ -766,6 +774,7 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
         self.assertGreater(len(reused), pool_depth)
         tbe = tbes[0]
         self.assertEqual(tbe._inserted_rows_pool_depth, pool_depth)
+        self.assertEqual(tbe._inserted_rows_pool_resize_factor, resize_factor)
         self.assertEqual(len(tbe._inserted_rows_pool), pool_depth)
         self.assertEqual(tbe._inserted_rows_pool_fallback_count, 0)
         # Every slot exists after the first pass, so a later fresh pad is a
@@ -779,6 +788,7 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
         self,
         optimizer: OptimType,
         pool_depth: int,
+        resize_factor: float,
         uvm_host_mapped: bool,
         m1_dtype: SparseType,
         m2_dtype: SparseType,
@@ -787,9 +797,10 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
         """
         Shared body of the prefetch workflow tests. Every example runs twice
         on the same inputs: first the shipped default (rowwise Adagrad,
-        managed pads, pool off), then with the pool at the sampled depth, pad
-        type and optimizer. Inputs the Adam family cannot check (see
-        `_adam_family_supports_`) run the pooled pass with rowwise Adagrad.
+        managed pads, pool off), then with the pool at the sampled depth,
+        resize factor, pad type and optimizer. Inputs the Adam family cannot
+        check (see `_adam_family_supports_`) run the pooled pass with rowwise
+        Adagrad.
         """
         self._assume_supported_inputs_(**kwargs)
         note("default pass")
@@ -803,6 +814,7 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
         note(f"pooled pass: {optimizer=}")
         self._execute_ssd_cache_pipeline_with_pool_(
             pool_depth=pool_depth,
+            resize_factor=resize_factor,
             uvm_host_mapped=uvm_host_mapped,
             optimizer=optimizer,
             optimizer_state_dtypes=(
@@ -850,18 +862,25 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
         misses) and an ample one (cold misses only); each momentum dtype in
         `state_dtypes`; and, for rowwise Adagrad, a fixed batch shape and
         variable batch sizes (VBE, run with SUM pooling where NONE was
-        drawn). With a fixed batch shape pooled pads must be reused; across
-        the VBE runs some pooled slot must grow. L > 0 so that every prefetch
-        acquires a pad.
+        drawn). Fixed-shape runs use a resize factor of 1.5, so prefetch and
+        lookup run on pads narrowed from larger slots; VBE runs use 1.5 and 1.
+        With a fixed batch shape pooled pads must be reused; across the VBE
+        runs at factor 1 some pooled slot must grow. L > 0 so that every
+        prefetch acquires a pad.
         """
         assume(kwargs["L"] > 0)
         self._assume_supported_inputs_(mixed_B=False, **kwargs)
+        # (mixed_B, resize_factor) of the runs.
         if optimizer == OptimType.EXACT_ROWWISE_ADAGRAD:
-            mixed_Bs: tuple[bool, ...] = (False, True)
+            batch_modes: tuple[tuple[bool, float], ...] = (
+                (False, 1.5),
+                (True, 1.5),
+                (True, 1.0),
+            )
         else:
             # The Adam family runs without VBE (see _adam_family_supports_).
             assume(self._adam_family_supports_(mixed_B=False, **kwargs))
-            mixed_Bs = (False,)
+            batch_modes = ((False, 1.5),)
         pooling_mode = kwargs.pop("pooling_mode")
         vbe_growths = 0
         for (
@@ -870,21 +889,25 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
             use_prefetch_stream,
             cache_set_scale,
             state_dtype,
-            mixed_B,
+            (mixed_B, resize_factor),
         ) in itertools.product(
             (None, 3, 4),
             (False, True),
             (False, True),
             (0.0, 1.0),
             state_dtypes,
-            mixed_Bs,
+            batch_modes,
         ):
+            if pool_depth is None and mixed_B and resize_factor != 1.0:
+                # Without the pool the factor is not read.
+                continue
             note(
                 f"{pool_depth=} {uvm_host_mapped=} {use_prefetch_stream=} "
-                f"{cache_set_scale=} {state_dtype=} {mixed_B=}"
+                f"{cache_set_scale=} {state_dtype=} {mixed_B=} {resize_factor=}"
             )
             growths = self._execute_ssd_cache_pipeline_with_pool_(
                 pool_depth=pool_depth,
+                resize_factor=resize_factor,
                 optimizer=optimizer,
                 optimizer_state_dtypes=(
                     None
@@ -906,16 +929,16 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
                 flush_location=None,
                 **kwargs,
             )
-            if mixed_B:
+            if mixed_B and resize_factor == 1.0:
                 vbe_growths += growths
-        if True in mixed_Bs:
+        if (True, 1.0) in batch_modes:
             self.assertGreater(
                 vbe_growths,
                 0,
-                "No pooled slot grew in the VBE runs. Pads are allocated at the "
-                "requested size and VBE draws new batch sizes every iteration, "
-                "so some slot should grow; update this check if pads get "
-                "headroom or the VBE inputs stop varying.",
+                "No pooled slot grew in the VBE runs at resize factor 1. VBE "
+                "draws new batch sizes and rank counts every iteration, so some "
+                "slot should grow; update this check if the VBE inputs stop "
+                "varying.",
             )
 
     @given(**_MATRIX_STRATEGIES)
@@ -3245,7 +3268,7 @@ class InsertedRowsScratchPoolTest(SSDSplitTableBatchedEmbeddingsTestCommon):
         )
         return emb
 
-    def test_pool_depth_from_env_parsing(self) -> None:
+    def test_pool_env_parsing(self) -> None:
         cases = [
             ("4", 4),
             ("3", 3),
@@ -3265,6 +3288,61 @@ class InsertedRowsScratchPoolTest(SSDSplitTableBatchedEmbeddingsTestCommon):
         with patch.dict(os.environ):
             os.environ.pop(_INSERTED_ROWS_POOL_DEPTH_ENV_VAR, None)
             self.assertIsNone(_inserted_rows_pool_depth_from_env())
+        for raw, expected in [
+            ("1", 1.0),
+            ("1.25", 1.25),
+            ("2", 2.0),
+            ("4", 4.0),
+            ("", _DEFAULT_INSERTED_ROWS_POOL_RESIZE_FACTOR),
+        ]:
+            with self.subTest(resize_factor=raw):
+                with patch.dict(
+                    os.environ, {_INSERTED_ROWS_POOL_RESIZE_FACTOR_ENV_VAR: raw}
+                ):
+                    self.assertEqual(
+                        _inserted_rows_pool_resize_factor_from_env(), expected
+                    )
+        for raw in ("4.01", "5", "1e308", "0.99", "0", "-2", "abc", "inf", "nan"):
+            with self.subTest(resize_factor=raw):
+                with patch.dict(
+                    os.environ, {_INSERTED_ROWS_POOL_RESIZE_FACTOR_ENV_VAR: raw}
+                ), self.assertRaisesRegex(ValueError, r"in \[1, 4\]"):
+                    _inserted_rows_pool_resize_factor_from_env()
+        with patch.dict(os.environ):
+            os.environ.pop(_INSERTED_ROWS_POOL_RESIZE_FACTOR_ENV_VAR, None)
+            self.assertEqual(
+                _inserted_rows_pool_resize_factor_from_env(),
+                _DEFAULT_INSERTED_ROWS_POOL_RESIZE_FACTOR,
+            )
+
+    def test_pool_resize_factor_env_at_construction(self) -> None:
+        # An invalid factor fails the construction of a pooled TBE; without
+        # the pool the factor is not read.
+        with patch.dict(
+            os.environ,
+            {
+                _INSERTED_ROWS_POOL_DEPTH_ENV_VAR: "4",
+                _INSERTED_ROWS_POOL_RESIZE_FACTOR_ENV_VAR: "0.5",
+            },
+        ), self.assertRaisesRegex(ValueError, r"in \[1, 4\]"):
+            self._generate_ssd_emb()
+        with patch.dict(os.environ, {_INSERTED_ROWS_POOL_RESIZE_FACTOR_ENV_VAR: "0.5"}):
+            os.environ.pop(_INSERTED_ROWS_POOL_DEPTH_ENV_VAR, None)
+            emb = self._generate_ssd_emb()
+        self.assertIsNone(emb._inserted_rows_pool_depth)
+        self.assertEqual(
+            emb._inserted_rows_pool_resize_factor,
+            _DEFAULT_INSERTED_ROWS_POOL_RESIZE_FACTOR,
+        )
+        with patch.dict(
+            os.environ,
+            {
+                _INSERTED_ROWS_POOL_DEPTH_ENV_VAR: "4",
+                _INSERTED_ROWS_POOL_RESIZE_FACTOR_ENV_VAR: "1.5",
+            },
+        ):
+            emb = self._generate_ssd_emb()
+        self.assertEqual(emb._inserted_rows_pool_resize_factor, 1.5)
 
     def test_pool_env_unset_uses_fresh_pads(self) -> None:
         with patch.dict(os.environ):
@@ -3316,30 +3394,69 @@ class InsertedRowsScratchPoolTest(SSDSplitTableBatchedEmbeddingsTestCommon):
             )
         self.assertEqual(len(emb._inserted_rows_pool), 3)
 
-    def test_pool_rotor_growth_empty_and_eval(self) -> None:
-        # Rotor semantics of _get_inserted_rows_scratch: same-slot storage
-        # is reused every depth iters, growth replaces the slot, empty
-        # requests are safe, and eval always takes a fresh pad (no fence).
-        depth = 4
-        with patch.dict(os.environ, {_INSERTED_ROWS_POOL_DEPTH_ENV_VAR: str(depth)}):
+    @given(
+        depth=st.integers(min_value=3, max_value=8),
+        resize_factor=st.floats(
+            min_value=1.0, max_value=_MAX_INSERTED_ROWS_POOL_RESIZE_FACTOR
+        ),
+        requests=st.lists(
+            st.integers(min_value=1, max_value=512), min_size=8, max_size=32
+        ),
+    )
+    # Factor 1 (the default): a grown slot is exactly its request.
+    @example(depth=4, resize_factor=1.0, requests=[16, 8, 24, 8, 8, 8, 8, 9])
+    # A fractional size rounds up: 1.5 x 17 = 25.5 -> 26.
+    @example(depth=3, resize_factor=1.5, requests=[17] * 4)
+    # Constant requests give every slot the factor times the request at any
+    # depth (eight 5,120-row slots): no compounding across slots.
+    @example(depth=8, resize_factor=1.25, requests=[4096] * 16)
+    @settings(verbosity=Verbosity.verbose, max_examples=10, deadline=None)
+    def test_pool_rotor_growth_empty_and_eval(
+        self, depth: int, resize_factor: float, requests: list[int]
+    ) -> None:
+        # Rotor semantics of _get_inserted_rows_scratch: request i takes slot
+        # i % depth and gets the request's rows of that slot; a slot grows only
+        # when it is smaller than the request, to ceil(factor x request), and
+        # a reuse leaves every slot as it was, so no slot exceeds the factor
+        # times the largest request. Empty requests are safe, and eval always
+        # takes a fresh pad (no fence).
+        with patch.dict(
+            os.environ,
+            {
+                _INSERTED_ROWS_POOL_DEPTH_ENV_VAR: str(depth),
+                _INSERTED_ROWS_POOL_RESIZE_FACTOR_ENV_VAR: str(resize_factor),
+            },
+        ):
             emb = self._generate_ssd_emb()
         self.assertTrue(emb.training)
         self.assertEqual(emb._inserted_rows_pool_depth, depth)
-        n = 16
-        got = [emb._get_inserted_rows_scratch(n) for _ in range(depth * 2 + 1)]
-        pads = [p for (p, _) in got]
-        self.assertEqual([r for (_, r) in got], [False] * depth + [True] * (depth + 1))
-        for p in pads:
-            self.assertEqual(p.shape, (n, emb.cache_row_dim))
-        for i in range(depth + 1):
-            self.assertEqual(
-                pads[i].untyped_storage().data_ptr(),
-                pads[i + depth].untyped_storage().data_ptr(),
-            )
-        # Growth replaces the slot with an exact-size pad.
-        big, big_reused = emb._get_inserted_rows_scratch(n * 4)
-        self.assertFalse(big_reused)
-        self.assertEqual(big.shape, (n * 4, emb.cache_row_dim))
+        self.assertEqual(emb._inserted_rows_pool_resize_factor, resize_factor)
+
+        def slots() -> list[tuple[int, int]]:
+            return [
+                (p.size(0), p.untyped_storage().data_ptr())
+                for p in emb._inserted_rows_pool
+            ]
+
+        for i, n in enumerate(requests):
+            idx = i % depth
+            before = slots()
+            pad, reused = emb._get_inserted_rows_scratch(n)
+            after = slots()
+            self.assertEqual(pad.shape, (n, emb.cache_row_dim))
+            self.assertEqual(pad.untyped_storage().data_ptr(), after[idx][1])
+            self.assertEqual(reused, idx < len(before) and before[idx][0] >= n)
+            if reused:
+                self.assertEqual(after, before)
+            else:
+                self.assertEqual(after[idx][0], math.ceil(n * resize_factor))
+                self.assertEqual(
+                    after[:idx] + after[idx + 1 :], before[:idx] + before[idx + 1 :]
+                )
+            largest = math.ceil(max(requests[: i + 1]) * resize_factor)
+            for size, _ in after:
+                self.assertLessEqual(size, largest)
+        self.assertEqual(len(emb._inserted_rows_pool), depth)
         # Empty requests are safe.
         empty, empty_reused = emb._get_inserted_rows_scratch(0)
         self.assertEqual(empty.numel(), 0)
@@ -3347,8 +3464,8 @@ class InsertedRowsScratchPoolTest(SSDSplitTableBatchedEmbeddingsTestCommon):
         self.assertTrue(empty_reused)
         # Eval bypasses the pool: fresh storage every call.
         emb.eval()
-        e1, re1 = emb._get_inserted_rows_scratch(n)
-        e2, re2 = emb._get_inserted_rows_scratch(n)
+        e1, re1 = emb._get_inserted_rows_scratch(16)
+        e2, re2 = emb._get_inserted_rows_scratch(16)
         self.assertFalse(re1)
         self.assertFalse(re2)
         self.assertNotEqual(
@@ -3803,7 +3920,10 @@ class InsertedRowsScratchPoolTest(SSDSplitTableBatchedEmbeddingsTestCommon):
         self.assertNotEqual(ptr, old_ptr)
         new_pad = emb._inserted_rows_pool[0]
         self.assertEqual(new_pad.untyped_storage().data_ptr(), ptr)
-        self.assertEqual(new_pad.size(0), num_rows)
+        self.assertEqual(
+            new_pad.size(0),
+            math.ceil(num_rows * emb._inserted_rows_pool_resize_factor),
+        )
         self.assertIn(old_ptr, fifo_ptrs())
         self.assertEqual(emb._inserted_rows_pool_fallback_count, 0)
         with torch.no_grad():
