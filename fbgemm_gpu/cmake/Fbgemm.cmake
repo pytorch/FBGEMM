@@ -27,6 +27,11 @@ set(fbgemm_sources_normal
 if(NOT DISABLE_FBGEMM_AUTOVEC)
   list(APPEND fbgemm_sources_normal
     "${FBGEMM}/src/EmbeddingSpMDMAutovec.cc"
+    "${FBGEMM}/src/EmbeddingSpMDMAutovecBFloat16.cc"
+    "${FBGEMM}/src/EmbeddingSpMDMAutovecFloat16.cc"
+    "${FBGEMM}/src/EmbeddingSpMDMAutovecNBitFP8Int32.cc"
+    "${FBGEMM}/src/EmbeddingSpMDMAutovecNBitFP8Int64.cc"
+    "${FBGEMM}/src/EmbeddingSpMDMAutovecUInt8.cc"
     "${FBGEMM}/src/EmbeddingStatsTracker.cc")
 endif()
 

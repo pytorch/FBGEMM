@@ -172,7 +172,7 @@ Install the relevant Python libraries for working with FBGEMM_GPU:
   conda install -n ${env_name} -c conda-forge --override-channels -y \
       hypothesis \
       numpy \
-      scikit-build
+      'scikit-build<1'
 
 
 Install PyTorch
