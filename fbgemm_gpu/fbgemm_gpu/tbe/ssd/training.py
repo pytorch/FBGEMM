@@ -1738,6 +1738,22 @@ _REQUIRED_DRAM_KV_PERF_COUNT: int = len(DramKvPerfStat) - len(
 _INSERTED_ROWS_POOL_DEPTH_ENV_VAR: str = "FBGEMM_SSD_TBE_INSERTED_ROWS_POOL_DEPTH"
 
 
+class RocksDBInfoLogLevel(str, Enum):
+    """Values of `ssd_rocksdb_info_log_level`: the minimum level RocksDB writes
+    to each shard's info LOG file.
+
+    The order of members MUST match `rocksdb::InfoLogLevel`: a member's index
+    is the value passed to the C++ backend.
+    """
+
+    DEBUG = "DEBUG"
+    INFO = "INFO"
+    WARN = "WARN"
+    ERROR = "ERROR"
+    FATAL = "FATAL"
+    HEADER = "HEADER"
+
+
 def _inserted_rows_pool_depth_from_env() -> int | None:
     raw = os.environ.get(_INSERTED_ROWS_POOL_DEPTH_ENV_VAR, "")
     if not raw:
@@ -1864,6 +1880,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         device: torch.device | int | None = None,
         max_physical_l1_cache_size_mb: int | None = None,
         ssd_rocksdb_stats_dump_period_sec: int | None = None,
+        ssd_rocksdb_info_log_level: RocksDBInfoLogLevel | str | None = None,
     ) -> None:
         super().__init__()
         if ssd_rocksdb_stats_dump_period_sec is not None:
@@ -1878,6 +1895,27 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             elif not 0 <= ssd_rocksdb_stats_dump_period_sec <= 2**32 - 1:
                 raise ValueError(
                     "ssd_rocksdb_stats_dump_period_sec must fit an unsigned 32-bit integer"
+                )
+        rocksdb_info_log_level: RocksDBInfoLogLevel | None = None
+        if ssd_rocksdb_info_log_level is not None:
+            if backend_type not in (BackendType.SSD, BackendType.DRAM_SSD):
+                logging.warning(
+                    "Ignoring ssd_rocksdb_info_log_level=%s for backend %s, "
+                    "which does not use RocksDB",
+                    ssd_rocksdb_info_log_level,
+                    backend_type,
+                )
+            elif (
+                ssd_rocksdb_info_log_level.upper()
+                not in RocksDBInfoLogLevel.__members__
+            ):
+                raise ValueError(
+                    f"ssd_rocksdb_info_log_level must be one of {list(RocksDBInfoLogLevel.__members__)}, "
+                    f"got {ssd_rocksdb_info_log_level!r}"
+                )
+            else:
+                rocksdb_info_log_level = RocksDBInfoLogLevel(
+                    ssd_rocksdb_info_log_level.upper()
                 )
 
         # Set the optimizer
@@ -2513,11 +2551,15 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         self._ssd_disable_random_init: bool = (
             self._embedding_cache_mode or self.bulk_init_chunk_size > 0
         )
-        stats_dump_options = (
+        rocksdb_options = (
             {"stats_dump_period_sec": ssd_rocksdb_stats_dump_period_sec}
             if ssd_rocksdb_stats_dump_period_sec is not None
             else {}
         )
+        if rocksdb_info_log_level is not None:
+            rocksdb_options["info_log_level"] = list(RocksDBInfoLogLevel).index(
+                rocksdb_info_log_level
+            )
         if self.backend_type == BackendType.SSD:
             logging.info(
                 f"Logging SSD offloading setup, tbe_unique_id:{tbe_unique_id}, l2_cache_size:{l2_cache_size}GB, "
@@ -2534,6 +2576,11 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 f"use_passed_in_path:{use_passed_in_path}, real_path will be printed in EmbeddingRocksDB, "
                 f"enable_raw_embedding_streaming:{self.enable_raw_embedding_streaming}, flushing_block_size:{flushing_block_size}, "
                 f"stats_dump_period_sec={ssd_rocksdb_stats_dump_period_sec if ssd_rocksdb_stats_dump_period_sec is not None else 600}"
+                + (
+                    f", info_log_level={rocksdb_info_log_level.value}"
+                    if rocksdb_info_log_level is not None
+                    else ""
+                )
             )
             # pyre-fixme[4]: Attribute must be annotated.
             self._ssd_db = torch.classes.fbgemm.EmbeddingRocksDBWrapper(
@@ -2575,7 +2622,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 ),
                 flushing_block_size,
                 self._ssd_disable_random_init,  # disable_random_init
-                **stats_dump_options,
+                **rocksdb_options,
             )
             if self.bulk_init_chunk_size > 0:
                 self.ssd_uniform_init_lower: float = ssd_uniform_init_lower
@@ -2713,6 +2760,11 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 f"backend_return_whole_row={self.backend_return_whole_row},"
                 f"ssd_directory={ssd_directory},"
                 f"stats_dump_period_sec={ssd_rocksdb_stats_dump_period_sec if ssd_rocksdb_stats_dump_period_sec is not None else 600}"
+                + (
+                    f",info_log_level={rocksdb_info_log_level.value}"
+                    if rocksdb_info_log_level is not None
+                    else ""
+                )
             )
 
             assert (
@@ -2812,7 +2864,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 l2_cache_size_gb=l2_cache_size,
                 ssd_enable_async_update=enable_async_update,
                 flushing_block_size=flushing_block_size,
-                **stats_dump_options,
+                **rocksdb_options,
             )
         else:
             raise AssertionError(f"Invalid backend type {self.backend_type}")

@@ -176,7 +176,8 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
       bool enable_blob_db = false,
       bool enable_metadata_cf = false,
       int64_t metadata_dim = 0,
-      int64_t stats_dump_period_sec = 600)
+      int64_t stats_dump_period_sec = 600,
+      int64_t info_log_level = -1)
       : kv_db::EmbeddingKVDB(
             num_shards,
             max_D,
@@ -199,6 +200,11 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
         stats_dump_period_sec >= 0 &&
             std::cmp_less_equal(stats_dump_period_sec, UINT32_MAX),
         "stats_dump_period_sec must fit an unsigned 32-bit integer");
+    TORCH_CHECK(
+        info_log_level >= -1 &&
+            info_log_level < rocksdb::InfoLogLevel::NUM_INFO_LOG_LEVELS,
+        "info_log_level must be -1 (RocksDB default) or a rocksdb::InfoLogLevel value, got ",
+        info_log_level);
     class Int64Comparator : public rocksdb::Comparator {
      public:
       const char* Name() const override {
@@ -293,6 +299,10 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
 #endif
     options.stats_dump_period_sec =
         static_cast<uint32_t>(stats_dump_period_sec);
+    if (info_log_level >= 0) {
+      options.info_log_level =
+          static_cast<rocksdb::InfoLogLevel>(info_log_level);
+    }
 
     // no bloom filter on the last level, checkout https://fburl.com/ne99girf
     options.optimize_filters_for_hits = true;
