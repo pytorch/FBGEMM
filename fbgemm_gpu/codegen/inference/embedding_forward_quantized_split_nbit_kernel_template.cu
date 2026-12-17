@@ -351,12 +351,33 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
   VecNT<{{ (32 // emb_weight_type.bit_width) }}, PrimitiveType::{{ emb_weight_type.primitive_type }}> accumulators[OutputRowsPerThread][AccumulateStoreRequests];
   {% endif %}
 
-  for (int64_t L_start = 0; L_start < max_Ls;
+  {%- if nobag %}
+  // Block blockIdx.y covers one slice of [0, max_Ls). Each output row comes from
+  // exactly one index, so slices never overlap and need no synchronisation.
+  int64_t l_begin = 0;
+  int64_t l_end = max_Ls;
+  if (gridDim.y > 1) {
+    const int64_t l_per_slice = (l_end + gridDim.y - 1) / gridDim.y;
+    const int64_t l_chunk =
+        (l_per_slice + InputRowsInFlight - 1) / InputRowsInFlight * InputRowsInFlight;
+    l_begin = blockIdx.y * l_chunk;
+    l_end = min(l_end, l_begin + l_chunk);
+  }
+  {%- set loop_begin = "l_begin" %}
+  {%- set loop_end = "l_end" %}
+  {%- set loop_remaining = "l_end" %}
+  {%- else %}
+  {%- set loop_begin = "0" %}
+  {%- set loop_end = "max_Ls" %}
+  {%- set loop_remaining = "static_cast<int64_t>(max_Ls)" %}
+  {%- endif %}
+
+  for (int64_t L_start = {{ loop_begin }}; L_start < {{ loop_end }};
        L_start += InputRowsInFlight) {
     const int32_t input_rows_in_flight =
         static_cast<int32_t>(min(
             static_cast<int64_t>(InputRowsInFlight),
-            static_cast<int64_t>(max_Ls) - L_start));
+            {{ loop_remaining }} - L_start));
 
     using AllBuffers = uint4[WarpsPerBlock][OutputRowsPerThread][InputRowsInFlight][NumUint4LoadsPerRow];
     __shared__ AllBuffers buffers;
