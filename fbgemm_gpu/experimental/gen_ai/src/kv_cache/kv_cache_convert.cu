@@ -26,6 +26,7 @@
 
 #include "fbgemm_gpu/utils/check_product_with_limit.h"
 #include "fbgemm_gpu/utils/cuda_block_count.h"
+#include "fbgemm_gpu/utils/cuda_utilities.cuh"
 #include "fbgemm_gpu/utils/kernel_launcher.cuh"
 #include "fbgemm_gpu/utils/vec_quant.cuh"
 
@@ -43,9 +44,7 @@ namespace fbgemm_gpu {
  *
  * This in an inplace operation.
  *
- * It is assumed that inputs will have been generated with scale_ub = max(fp16)
- * / 2 to avoid overflow. Some debug mode assertions are in place, but there are
- * no runtime guarantees.
+ * The host validates that each scale can be doubled without FP16 overflow.
  *
  * As written, this kernel is only valid on AMD, because it relies on threads
  * 32-63 to convert the V tensors. NV only has threads 0-31 per warp.
@@ -59,63 +58,58 @@ __global__ void convert_e4m3fn_kv_cache_to_e4m3fnuz_inplace_kernel(
     pta::PackedTensorAccessor64<int32_t, 5, at::RestrictPtrTraits> qparam_V) {
   auto N_KVH = cache_K.size(3);
   auto MAX_T = cache_K.size(2);
-  auto head_dim = cache_K.size(4);
-  CUDA_KERNEL_ASSERT(
-      head_dim == 128 && "FP8 cache conversion requires head dimension 128");
 
-  auto l = blockIdx.x;
   auto b = blockIdx.y;
-  int h = 0, t = 0;
-  uint8_t* head;
-  __half2* shift_scale;
+  for (int64_t l = blockIdx.x; l < cache_K.size(0); l += gridDim.x) {
+    int h = 0, t = 0;
+    uint8_t* head;
+    __half2* shift_scale;
 
-  for (auto t_h = threadIdx.y + blockIdx.z * blockDim.y; t_h < MAX_T * N_KVH;
-       t_h += blockDim.y * gridDim.z) {
-    h = t_h % N_KVH;
-    t = t_h / N_KVH;
+    for (auto t_h = threadIdx.y + blockIdx.z * blockDim.y; t_h < MAX_T * N_KVH;
+         t_h += blockDim.y * gridDim.z) {
+      h = t_h % N_KVH;
+      t = t_h / N_KVH;
 
-    auto tidx = threadIdx.x;
-    if (threadIdx.x < 32) {
-      head = &cache_K[l][b][t][h][0];
-      shift_scale = reinterpret_cast<__half2*>(&qparam_K[l][b][t][h][0]);
-    } else {
-      head = &cache_V[l][b][t][h][0];
-      shift_scale = reinterpret_cast<__half2*>(&qparam_V[l][b][t][h][0]);
-      tidx -= 32;
-    }
-    auto D_H_idx = tidx * 4; // Reading 4 bytes at once.
-    auto negative_zero = 0x80;
+      auto tidx = threadIdx.x;
+      if (threadIdx.x < 32) {
+        head = &cache_K[l][b][t][h][0];
+        shift_scale = reinterpret_cast<__half2*>(&qparam_K[l][b][t][h][0]);
+      } else {
+        head = &cache_V[l][b][t][h][0];
+        shift_scale = reinterpret_cast<__half2*>(&qparam_V[l][b][t][h][0]);
+        tidx -= 32;
+      }
+      auto D_H_idx = tidx * 4; // Reading 4 bytes at once.
+      auto negative_zero = 0x80;
 
-    // Our only goal here is to detect negative zeros that are valid
-    // in e4m3fn, but not valid in e4m3fnuz, and overwrite them with positive
-    // zeros.
-    uint32_t packed_fp8x4_vals = *reinterpret_cast<uint32_t*>(&head[D_H_idx]);
-    if (((packed_fp8x4_vals >> 24) & 0xff) == negative_zero) {
-      packed_fp8x4_vals &= 0x00ffffff;
-    }
-    if (((packed_fp8x4_vals >> 16) & 0xff) == negative_zero) {
-      packed_fp8x4_vals &= 0xff00ffff;
-    }
-    if (((packed_fp8x4_vals >> 8) & 0xff) == negative_zero) {
-      packed_fp8x4_vals &= 0xffff00ff;
-    }
-    if ((packed_fp8x4_vals & 0xff) == negative_zero) {
-      packed_fp8x4_vals &= 0xffffff00;
-    }
-    *reinterpret_cast<uint32_t*>(&head[D_H_idx]) = packed_fp8x4_vals;
+      // Our only goal here is to detect negative zeros that are valid
+      // in e4m3fn, but not valid in e4m3fnuz, and overwrite them with positive
+      // zeros.
+      uint32_t packed_fp8x4_vals = *reinterpret_cast<uint32_t*>(&head[D_H_idx]);
+      if (((packed_fp8x4_vals >> 24) & 0xff) == negative_zero) {
+        packed_fp8x4_vals &= 0x00ffffff;
+      }
+      if (((packed_fp8x4_vals >> 16) & 0xff) == negative_zero) {
+        packed_fp8x4_vals &= 0xff00ffff;
+      }
+      if (((packed_fp8x4_vals >> 8) & 0xff) == negative_zero) {
+        packed_fp8x4_vals &= 0xffff00ff;
+      }
+      if ((packed_fp8x4_vals & 0xff) == negative_zero) {
+        packed_fp8x4_vals &= 0xffffff00;
+      }
+      *reinterpret_cast<uint32_t*>(&head[D_H_idx]) = packed_fp8x4_vals;
 
-    // Multiply qparam scale (member x) by 2 to compensate for the exponent
-    // bias difference (1) between e4m3fn and e4m3fnuz. We only need to do
-    // this once per row. In debug mode, assert that 2.0*scale as a float would
-    // not exceed the max value of __half.
-    if (tidx == 0) {
-      __half shift = __high2half(*shift_scale);
-      __half scale = __low2half(*shift_scale);
+      // Multiply qparam scale (member x) by 2 to compensate for the exponent
+      // bias difference (1) between e4m3fn and e4m3fnuz. We only need to do
+      // this once per row.
+      if (tidx == 0) {
+        __half shift = __high2half(*shift_scale);
+        __half scale = __low2half(*shift_scale);
 
-      CUDA_KERNEL_ASSERT(__half2float(scale) * 2.0f <= 65504.0f);
-
-      __half new_scale = __hmul(scale, __float2half(2.0f));
-      *shift_scale = __half2(new_scale, shift);
+        __half new_scale = __hmul(scale, __float2half(2.0f));
+        *shift_scale = __half2(new_scale, shift);
+      }
     }
   }
 }
@@ -129,13 +123,21 @@ void convert_e4m3fn_kv_cache_to_e4m3fnuz_inplace(
   TORCH_CHECK(cache_V.is_cuda());
   TORCH_CHECK(qparam_K.is_cuda());
   TORCH_CHECK(qparam_V.is_cuda());
+  TORCH_CHECK(
+      cache_K.size(4) == 128 && cache_V.size(4) == 128,
+      "FP8 cache conversion requires head dimension 128");
+  constexpr double kMaxScale = 65504.0 / 2.0;
+  TORCH_CHECK(
+      at::logical_and(
+          qparam_K.view(at::kHalf).select(-1, 0).abs().le(kMaxScale).all(),
+          qparam_V.view(at::kHalf).select(-1, 0).abs().le(kMaxScale).all())
+          .item<bool>(),
+      "doubled KV cache scale must fit in FP16");
 
   auto N_H_L = cache_K.size(0);
   auto B = cache_K.size(1);
 
   constexpr int32_t kMaxBlocks = 512;
-  constexpr uint64_t kMaxLaunchThreads =
-      std::numeric_limits<uint32_t>::max() - uint64_t{1};
   constexpr uint64_t kMaxGridDimX = std::numeric_limits<int32_t>::max();
   constexpr uint64_t kMaxGridDimY = std::numeric_limits<uint16_t>::max();
   TORCH_CHECK(
@@ -152,19 +154,14 @@ void convert_e4m3fn_kv_cache_to_e4m3fnuz_inplace(
       B,
       N_H_L);
   const auto grid_z = std::max<int64_t>(1, kMaxBlocks / batch_head_pairs);
-#ifdef __HIP_PLATFORM_AMD__
-  utils::check_product_with_limit(
-      "KV cache conversion launch",
-      "B * N_H_L * grid.z * kThreadsPerWarp * kWarpsPerBlock",
-      kMaxLaunchThreads,
-      batch_head_pairs,
-      grid_z,
-      kThreadsPerWarp,
-      kWarpsPerBlock);
-#endif
   // Blocks: (N_H_L, B, residual from max blocks)
-  dim3 blocks(N_H_L, B, grid_z);
   dim3 threads(kThreadsPerWarp, kWarpsPerBlock);
+  const auto blocks_x = utils::cuda::cap_grid_dim_x_with_yz_blocks(
+      N_H_L,
+      static_cast<int64_t>(threads.x) * threads.y * threads.z,
+      B * grid_z,
+      at::cuda::getCurrentCUDAStream());
+  dim3 blocks(blocks_x, B, grid_z);
 
   FBGEMM_LAUNCH_KERNEL(
       (convert_e4m3fn_kv_cache_to_e4m3fnuz_inplace_kernel),
