@@ -7,6 +7,7 @@
 # pyre-strict
 # pyre-ignore-all-errors[3,6,56]
 
+import io
 import itertools
 import math
 import os
@@ -85,6 +86,304 @@ _MAX_POOL_MATRIX_EXAMPLES = 2
 @unittest.skipIf(*running_in_oss)
 @unittest.skipIf(*gpu_unavailable)
 class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommon):
+    def _runtime_pending_rows(
+        self, tbe: SSDTableBatchedEmbeddingBags
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.assertEqual(len(tbe.ssd_prefetch_data), 1)
+        self.assertEqual(len(tbe.ssd_scratch_pad_eviction_data), 1)
+        self.assertFalse(tbe.ssd_location_update_data)
+        current = tbe.current_iter_data
+        assert current is not None
+        pad, pending_ids, count, _ = tbe.ssd_scratch_pad_eviction_data[0]
+        self.assertTrue(pad.is_contiguous())
+        linear_ids = torch.ops.fbgemm.linearize_cache_indices(
+            tbe.hash_size_cumsum,
+            current.indices,
+            current.offsets,
+            current.B_offsets,
+            current.max_B,
+        )
+        pointers = current.lxu_cache_ptrs
+        self.assertEqual(pointers.numel(), linear_ids.numel())
+        row_bytes = pad.stride(0) * pad.element_size()
+        delta = pointers - pad.data_ptr()
+        in_pad = (delta >= 0) & (delta < pad.size(0) * row_bytes)
+        relative_addresses = delta[in_pad]
+        self.assertFalse((relative_addresses.remainder(row_bytes) != 0).any())
+        slots = relative_addresses.div(row_bytes, rounding_mode="floor").cpu()
+        row_ids = linear_ids[in_pad].cpu().long()
+        self.assertFalse((slots >= int(count[0])).any())
+        self.assertFalse((row_ids < 0).any())
+        # The kernel's final backward address and the queued row ID must agree.
+        torch.testing.assert_close(pending_ids[slots].long(), row_ids)
+        unique_slots = slots.unique()
+        unique_ids = pending_ids[unique_slots].long()
+        self.assertFalse(torch.isin(unique_ids, tbe.lxu_cache_state.cpu()).any())
+        return unique_ids, pad.cpu()[unique_slots].contiguous()
+
+    def _live_snapshot_boundary_probe(
+        self,
+        overlap: bool,
+        cache_sets: int,
+        *,
+        copy_pending_updates: bool = False,
+        l2_cache_size: int = 1,
+        tables: int = 1,
+        optimizer: OptimType = OptimType.EXACT_ROWWISE_ADAGRAD,
+        prototype: bool = False,
+    ) -> None:
+        self.assertTrue(overlap or not copy_pending_updates)
+        rows, batch_size, dim = 112, 96, 32
+        rows_per_table, batch_per_table = rows // tables, batch_size // tables
+        device = torch.accelerator.current_accelerator()
+        self.assertIsNotNone(device)
+        # Create indices and offsets directly on the device.
+        current = torch.arange(batch_per_table, dtype=torch.long, device=device).repeat(
+            tables
+        )
+        following = torch.arange(
+            rows_per_table - 1,
+            rows_per_table - batch_per_table - 1,
+            -1,
+            dtype=torch.long,
+            device=device,
+        ).repeat(tables)
+        if tables > 1:
+            # Shared local IDs across physical tables and duplicates in a batch.
+            current[::batch_per_table] = 1
+            following[::batch_per_table] = rows_per_table - 2
+        table_offsets = (
+            torch.arange(tables).repeat_interleave(batch_per_table) * rows_per_table
+        )
+        current_global = current.cpu() + table_offsets
+        following_global = following.cpu() + table_offsets
+        offsets = torch.arange(batch_size + 1, dtype=torch.long, device=device)
+        old = (2 + torch.arange(rows, dtype=torch.float32) / 16).view(-1, 1)
+        old = old.expand(rows, dim).contiguous()
+        updated = old.clone()
+        updated[current_global.unique()] -= 0.25
+        with tempfile.TemporaryDirectory() as storage:
+            tbe = SSDTableBatchedEmbeddingBags(
+                embedding_specs=[(rows_per_table, dim)] * tables,
+                feature_table_map=list(range(tables)),
+                ssd_storage_directory=storage,
+                cache_sets=cache_sets,
+                prefetch_pipeline=True,
+                optimizer=optimizer,
+                learning_rate=0.25,
+                eps=1.0e-8,
+                pooling_mode=PoolingMode.NONE,
+                weights_precision=SparseType.FP32,
+                stochastic_rounding=False,
+                l2_cache_size=l2_cache_size,
+            )
+            tbe._experimental_live_snapshot = prototype
+            seed = torch.classes.fbgemm.KVTensorWrapper(
+                [rows, dim], old.dtype, 0, is_plain_kv=True
+            )
+            seed.set_embedding_rocks_dp_wrapper(tbe.ssd_db)
+            seed.set_range(0, 0, rows, old)
+            tbe.ssd_db.flush()
+            forward = torch.cuda.current_stream()
+            prefetch = torch.cuda.Stream()
+
+            def enqueue_prefetch(indices: torch.Tensor) -> None:
+                with torch.cuda.stream(prefetch):
+                    tbe.prefetch(indices, offsets, forward_stream=forward)
+
+            enqueue_prefetch(current)
+            if overlap:
+                enqueue_prefetch(following)
+            forward.wait_stream(prefetch)
+            first_output = tbe(current, offsets)
+            torch.testing.assert_close(first_output.cpu(), old[current_global])
+            if prototype:
+                with self.assertRaisesRegex(RuntimeError, "completed backward"):
+                    tbe._experimental_flush_for_live_snapshot()
+            first_output.sum().backward()
+            forward.wait_stream(prefetch)
+            forward.wait_stream(tbe.ssd_eviction_stream)
+            forward.synchronize()
+            self.assertEqual(len(tbe.ssd_prefetch_data), int(overlap))
+            self.assertEqual(len(tbe.ssd_scratch_pad_eviction_data), int(overlap))
+            self.assertFalse(tbe.ssd_location_update_data)
+
+            expected = updated.clone()
+            copied_rows = None
+            if overlap:
+                _, pending_ids, count, _ = tbe.ssd_scratch_pad_eviction_data[0]
+                valid = pending_ids[: int(count[0])].long()
+                # Test oracle only: the fixture knows exactly which rows got a gradient.
+                oracle = valid[torch.isin(valid, current_global)].unique()
+                if cache_sets == 1:
+                    self.assertGreater(oracle.numel(), 0)
+                    self.assertLess(oracle.numel(), current_global.unique().numel())
+                else:
+                    self.assertEqual(oracle.numel(), 0)
+                if copy_pending_updates:
+                    redirected, copied_rows = self._runtime_pending_rows(tbe)
+                    torch.testing.assert_close(
+                        redirected.sort().values, oracle.sort().values
+                    )
+                    torch.testing.assert_close(copied_rows, updated[redirected])
+                    original_prefetch = tbe.ssd_prefetch_data[0]
+                    original_evict = tbe.ssd_scratch_pad_eviction_data[0]
+                    original_locks = tbe.lxu_cache_locking_counter.clone()
+                else:
+                    expected[oracle] = old[oracle]
+
+            def capture_anchor_splits() -> Any:
+                splits, _, _, _ = tbe.split_embedding_weights(no_snapshot=False)
+                return splits
+
+            def read_anchor_splits(splits: Any) -> torch.Tensor:
+                return torch.cat(
+                    [tensor.narrow(0, 0, rows_per_table) for tensor in splits]
+                )
+
+            if prototype:
+                self.assertIsNone(tbe.ssd_db.get_active_checkpoint_uuid(tbe.step))
+                if overlap:
+                    old_anchor = capture_anchor_splits()
+                    stale_expected = updated.clone()
+                    stale_expected[oracle] = old[oracle]
+                    torch.testing.assert_close(
+                        read_anchor_splits(old_anchor), stale_expected
+                    )
+                    self.assertIsNotNone(copied_rows)
+                    entry = tbe.ssd_scratch_pad_eviction_data[0]
+                    tbe.ssd_scratch_pad_eviction_data[0] = (*entry[:3], not entry[3])
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, "stale.*scratch pad"):
+                            tbe._experimental_flush_for_live_snapshot()
+                    finally:
+                        tbe.ssd_scratch_pad_eviction_data[0] = entry
+                    tbe.ssd_prefetch_data.append(tbe.ssd_prefetch_data[0])
+                    try:
+                        with self.assertRaisesRegex(
+                            RuntimeError, "unverified.*lookahead"
+                        ):
+                            tbe._experimental_flush_for_live_snapshot()
+                    finally:
+                        tbe.ssd_prefetch_data.pop()
+                    tbe.step += 1
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, "stale.*generation"):
+                            tbe._experimental_flush_for_live_snapshot()
+                    finally:
+                        tbe.step -= 1
+                tbe._experimental_flush_for_live_snapshot()
+                new_anchor = capture_anchor_splits()
+                torch.testing.assert_close(read_anchor_splits(new_anchor), updated)
+                self.assertIsNone(tbe.ssd_db.get_active_checkpoint_uuid(tbe.step))
+                if overlap:
+                    torch.testing.assert_close(
+                        read_anchor_splits(old_anchor), stale_expected
+                    )
+            else:
+                tbe.flush(force=True)
+                if copied_rows is not None:
+                    tbe.ssd_db.set(
+                        redirected, copied_rows, torch.tensor([len(redirected)])
+                    )
+                    tbe.ssd_db.flush()
+            if copied_rows is not None:
+                self.assertIs(tbe.ssd_prefetch_data[0], original_prefetch)
+                self.assertIs(tbe.ssd_scratch_pad_eviction_data[0], original_evict)
+                torch.testing.assert_close(
+                    tbe.lxu_cache_locking_counter, original_locks
+                )
+
+            def open_checkpoint() -> tuple[Any, tuple[str, ...]]:
+                tbe.create_rocksdb_hard_link_snapshot()
+                checkpoint = tbe.ssd_db.get_active_checkpoint_uuid(tbe.step)
+                self.assertIsNotNone(checkpoint)
+                view = torch.classes.fbgemm.KVTensorWrapper(
+                    [rows, dim],
+                    old.dtype,
+                    0,
+                    checkpoint_handle=checkpoint,
+                    read_only=True,
+                    is_plain_kv=True,
+                )
+                view.set_embedding_rocks_dp_wrapper(tbe.ssd_db)
+                metadata = tuple(view.get_kvtensor_serializable_metadata())
+                self.assertTrue(metadata)
+                buffer = io.BytesIO()
+                torch.save(view, buffer)
+                buffer.seek(0)
+                return torch.load(buffer, weights_only=False), metadata
+
+            readonly, meta = open_checkpoint()
+            torch.testing.assert_close(readonly.narrow(0, 0, rows), expected)
+            if prototype:
+                tbe._experimental_flush_for_live_snapshot()
+                retry, retry_meta = open_checkpoint()
+                self.assertNotEqual(retry_meta, meta)
+                torch.testing.assert_close(retry.narrow(0, 0, rows), expected)
+                torch.testing.assert_close(readonly.narrow(0, 0, rows), expected)
+            if not overlap:
+                enqueue_prefetch(following)
+            forward.wait_stream(prefetch)
+            next_output = tbe(following, offsets)
+            torch.testing.assert_close(next_output.cpu(), updated[following_global])
+            next_output.sum().backward()
+            forward.wait_stream(tbe.ssd_eviction_stream)
+            forward.synchronize()
+            self.assertFalse(tbe.ssd_prefetch_data)
+            if prototype:
+                torch.testing.assert_close(readonly.narrow(0, 0, rows), expected)
+                torch.testing.assert_close(retry.narrow(0, 0, rows), expected)
+                if optimizer is OptimType.EXACT_ROWWISE_ADAGRAD:
+                    first_counts = current_global.bincount(minlength=rows).float()
+                    next_counts = following_global.bincount(minlength=rows).float()
+                    norm = (first_counts.square() + next_counts.square()).sqrt()
+                    after_next = updated - (
+                        0.25 * next_counts / norm.clamp_min(1)
+                    ).view(-1, 1)
+                    tbe._experimental_flush_for_live_snapshot()
+                    newer, _ = open_checkpoint()
+                    torch.testing.assert_close(newer.narrow(0, 0, rows), after_next)
+                    torch.testing.assert_close(readonly.narrow(0, 0, rows), expected)
+
+    def test_live_snapshot_publish_cut_preserves_prefetched_rows(self) -> None:
+        for overlap, cache_sets in ((True, 1), (False, 1), (True, 128)):
+            with self.subTest(overlap=overlap, cache_sets=cache_sets):
+                self._live_snapshot_boundary_probe(overlap, cache_sets)
+
+    def test_live_snapshot_late_snapshot_writes_back_pending_scratch_rows(self) -> None:
+        optimizers = (OptimType.EXACT_ROWWISE_ADAGRAD, OptimType.PARTIAL_ROWWISE_ADAM)
+        for l2_cache_size, tables, optimizer in itertools.product(
+            (0, 1), (1, 2), optimizers
+        ):
+            with self.subTest(
+                l2_cache_size=l2_cache_size, tables=tables, optimizer=optimizer
+            ):
+                self._live_snapshot_boundary_probe(
+                    overlap=True,
+                    cache_sets=1,
+                    copy_pending_updates=True,
+                    l2_cache_size=l2_cache_size,
+                    tables=tables,
+                    optimizer=optimizer,
+                )
+
+    def test_live_snapshot_native_generation_tagged_snapshot_writeback(self) -> None:
+        for overlap, optimizer in (
+            (False, OptimType.EXACT_ROWWISE_ADAGRAD),
+            (True, OptimType.EXACT_ROWWISE_ADAGRAD),
+            (True, OptimType.PARTIAL_ROWWISE_ADAM),
+        ):
+            with self.subTest(overlap=overlap, optimizer=optimizer):
+                self._live_snapshot_boundary_probe(
+                    overlap=overlap,
+                    cache_sets=1,
+                    copy_pending_updates=overlap,
+                    tables=2,
+                    optimizer=optimizer,
+                    prototype=True,
+                )
+
     def test_physical_l1_budget_opt_in(self) -> None:
         for optimizer in (OptimType.EXACT_ROWWISE_ADAGRAD, OptimType.ADAM):
             with self.subTest(
