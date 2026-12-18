@@ -620,6 +620,311 @@ std::vector<std::string> CheckpointHandle::get_shard_checkpoints() const {
   return shard_checkpoints_;
 }
 
+struct PublishCheckpointReaderGate {
+  // Guarded by the registry lock, independent of any cross-process protocol.
+  bool accepts_readers{false};
+};
+
+namespace {
+
+using PublishReaderGates = folly::Synchronized<
+    folly::F14FastMap<std::string, std::weak_ptr<PublishCheckpointReaderGate>>>;
+
+PublishReaderGates& publish_reader_gates() {
+  static PublishReaderGates gates;
+  return gates;
+}
+
+std::shared_ptr<PublishCheckpointReaderGate> register_publish_reader_gate(
+    const std::string& uuid) {
+  auto gate = std::make_shared<PublishCheckpointReaderGate>();
+  auto gates = publish_reader_gates().wlock();
+  auto& record = (*gates)[uuid];
+  TORCH_CHECK(record.expired(), "Duplicate publish checkpoint UUID: ", uuid);
+  record = gate;
+  return gate;
+}
+
+void unregister_publish_reader_gate(
+    const std::string& uuid,
+    const std::shared_ptr<PublishCheckpointReaderGate>& gate) {
+  if (gate != nullptr) {
+    publish_reader_gates().wlock()->erase(uuid);
+  }
+}
+
+constexpr char kPublishCheckpointRoot[] = "publish_checkpoints";
+constexpr std::string_view kShardPrefix = "shard_";
+
+std::string publish_checkpoint_uuid_from_path(const std::string& path) {
+  if (path.find(kPublishCheckpointRoot) == std::string::npos) {
+    return {};
+  }
+  auto shard_path = std::filesystem::path(path).lexically_normal();
+  if (!shard_path.has_filename()) {
+    shard_path = shard_path.parent_path();
+  }
+  const auto uuid_path = shard_path.parent_path();
+  if (uuid_path.parent_path().filename() != kPublishCheckpointRoot) {
+    return {};
+  }
+  const auto shard = shard_path.filename().string();
+  if (!shard.starts_with(kShardPrefix)) {
+    return {};
+  }
+  const auto shard_number = std::string_view(shard).substr(kShardPrefix.size());
+  const auto uuid = uuid_path.filename().string();
+  if (shard_number.empty() ||
+      (shard_number.size() > 1 && shard_number.front() == '0') ||
+      !std::ranges::all_of(
+          shard_number, [](char c) { return c >= '0' && c <= '9'; }) ||
+      uuid.size() != 32 || !std::ranges::all_of(uuid, [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F');
+      })) {
+    return {};
+  }
+  return uuid;
+}
+
+void create_publish_shard(
+    rocksdb::DB* db,
+    const std::string& path,
+    const std::string& uuid,
+    size_t shard) {
+  rocksdb::Checkpoint* raw_checkpoint = nullptr;
+  auto status = rocksdb::Checkpoint::Create(db, &raw_checkpoint);
+  const std::unique_ptr<rocksdb::Checkpoint> checkpoint(raw_checkpoint);
+  TORCH_CHECK(
+      status.ok(),
+      "Could not initialize publish checkpoint ",
+      uuid,
+      " shard ",
+      shard,
+      ": ",
+      status.ToString());
+  status = checkpoint->CreateCheckpoint(path);
+  TORCH_CHECK(
+      status.ok(),
+      "Could not create publish checkpoint ",
+      uuid,
+      " shard ",
+      shard,
+      ": ",
+      status.ToString());
+}
+
+} // namespace
+
+std::string EmbeddingRocksDB::create_publish_checkpoint() {
+  namespace fs = std::filesystem;
+  TORCH_CHECK(
+      !dbs_.empty() && db_paths_.size() == dbs_.size() && !tbe_uuid_.empty(),
+      "Publish checkpoints require the recorded live RocksDB shard paths");
+  auto checkpoints = publish_checkpoints_.wlock();
+  for (const auto& [uuid, checkpoint] : *checkpoints) {
+    TORCH_CHECK(
+        checkpoint.readable,
+        "Cannot create a publish checkpoint while cleanup is pending for ",
+        uuid);
+  }
+
+  auto uuid = facebook::strings::generateUUID();
+  const auto [it, inserted] = checkpoints->try_emplace(uuid);
+  TORCH_CHECK(inserted, "Duplicate publish checkpoint UUID: ", uuid);
+  auto& entry = it->second;
+  try {
+    entry.reader_gate = register_publish_reader_gate(uuid);
+    entry.owned_roots.reserve(dbs_.size());
+    entry.shard_paths.reserve(dbs_.size());
+    for (const auto shard : c10::irange(dbs_.size())) {
+      const auto live_path = fs::path(db_paths_[shard]);
+      const auto tbe_dir = fs::canonical(live_path.parent_path());
+      TORCH_CHECK(
+          tbe_dir.filename() == tbe_uuid_ &&
+              fs::is_directory(fs::symlink_status(live_path)),
+          "Cannot prove the live RocksDB path for publish shard ",
+          shard,
+          ": ",
+          live_path.string());
+      if (use_default_ssd_path_) {
+        const auto drive = fs::path(
+            ssd_mount_point +
+            std::to_string(shard % kv_db_utils::num_ssd_drives));
+        TORCH_CHECK(
+            live_path.parent_path().parent_path() == drive &&
+                tbe_dir.parent_path() == drive,
+            "Publish checkpoint shard ",
+            shard,
+            " requires its default SSD path, not ",
+            live_path.string());
+      }
+      const auto publish_root = tbe_dir / kPublishCheckpointRoot;
+      auto uuid_root = publish_root / uuid;
+      auto shard_path =
+          kv_db_utils::get_rocksdb_shard_path(shard, uuid_root.string());
+      if (std::ranges::find(entry.owned_roots, uuid_root) ==
+          entry.owned_roots.end()) {
+        fs::create_directory(publish_root);
+        TORCH_CHECK(
+            fs::is_directory(fs::symlink_status(publish_root)),
+            "Not a publish checkpoint directory: ",
+            publish_root.string());
+        TORCH_CHECK(
+            fs::create_directory(uuid_root),
+            "Publish checkpoint directory already exists: ",
+            uuid_root.string());
+        entry.owned_roots.push_back(std::move(uuid_root));
+      }
+      create_publish_shard(dbs_[shard].get(), shard_path, uuid, shard);
+      entry.shard_paths.push_back(std::move(shard_path));
+    }
+    // Serialize metadata only once all shards exist and new readers can open.
+    const auto gates = publish_reader_gates().wlock();
+    entry.reader_gate->accepts_readers = true;
+    entry.readable = true;
+  } catch (const std::exception& e) {
+    const auto error = remove_publish_checkpoint_roots(entry);
+    if (!error) {
+      unregister_publish_reader_gate(uuid, entry.reader_gate);
+      checkpoints->erase(it);
+      throw;
+    }
+    TORCH_CHECK(
+        false,
+        "Create failed for publish checkpoint ",
+        uuid,
+        ": ",
+        e.what(),
+        "; rollback failed: ",
+        error.message());
+  }
+  return uuid;
+}
+
+std::vector<std::string> EmbeddingRocksDB::get_publish_checkpoint_paths(
+    const std::string& uuid) const {
+  const auto checkpoints = publish_checkpoints_.rlock();
+  const auto it = checkpoints->find(uuid);
+  TORCH_CHECK(
+      it != checkpoints->end() && it->second.readable,
+      "Publish checkpoint is not available on this RocksDB: ",
+      uuid);
+  return it->second.shard_paths;
+}
+
+std::error_code EmbeddingRocksDB::remove_publish_checkpoint_roots(
+    PublishCheckpoint& checkpoint) {
+  namespace fs = std::filesystem;
+  std::error_code first_error;
+  for (auto& root : checkpoint.owned_roots) {
+    if (root.empty()) {
+      continue;
+    }
+    std::error_code error;
+    const auto parent_status = fs::symlink_status(root.parent_path(), error);
+    if (error == std::errc::no_such_file_or_directory) {
+      error.clear();
+    } else if (!error && fs::is_directory(parent_status)) {
+      fs::remove_all(root, error);
+    } else if (!error) {
+      error = std::make_error_code(std::errc::not_a_directory);
+    }
+    if (error) {
+      if (!first_error) {
+        first_error = error;
+      }
+      LOG(ERROR) << "Could not remove publish checkpoint directory " << root
+                 << ": " << error.message();
+    } else {
+      root.clear();
+    }
+  }
+  return first_error;
+}
+
+void EmbeddingRocksDB::delete_publish_checkpoint(const std::string& uuid) {
+  auto checkpoints = publish_checkpoints_.wlock();
+  const auto it = checkpoints->find(uuid);
+  if (it == checkpoints->end()) {
+    return;
+  }
+  auto& entry = it->second;
+  if (entry.reader_gate != nullptr) {
+    const auto gates = publish_reader_gates().wlock();
+    TORCH_CHECK(
+        entry.reader_gate.use_count() == 1,
+        "Cannot delete publish checkpoint ",
+        uuid,
+        " while a local read-only RocksDB handle is open");
+    entry.reader_gate->accepts_readers = false;
+  }
+  entry.readable = false;
+  const auto error = remove_publish_checkpoint_roots(entry);
+  TORCH_CHECK(
+      !error,
+      "Could not delete publish checkpoint ",
+      uuid,
+      ": ",
+      error.message());
+  unregister_publish_reader_gate(uuid, entry.reader_gate);
+  checkpoints->erase(it);
+}
+
+ReadOnlyEmbeddingKVDB::PublishReaderLeases
+ReadOnlyEmbeddingKVDB::acquire_publish_reader_leases(
+    const std::vector<std::string>& paths) {
+  PublishReaderLeases leases;
+  for (const auto& path : paths) {
+    const auto uuid = publish_checkpoint_uuid_from_path(path);
+    if (uuid.empty()) {
+      continue;
+    }
+    const auto gates = publish_reader_gates().rlock();
+    const auto it = gates->find(uuid);
+    if (it == gates->end()) {
+      continue;
+    }
+    if (const std::shared_ptr<const PublishCheckpointReaderGate> gate =
+            it->second.lock()) {
+      TORCH_CHECK(
+          gate->accepts_readers,
+          "Publish checkpoint is not available to open: ",
+          uuid);
+      if (std::ranges::find(leases, gate) == leases.end()) {
+        leases.push_back(gate);
+      }
+    }
+  }
+  return leases;
+}
+
+void ReadOnlyEmbeddingKVDB::check_checkpoint_open_status(
+    const std::string& path,
+    const rocksdb::Status& status) {
+  if (!status.ok() && !publish_checkpoint_uuid_from_path(path).empty()) {
+    TORCH_CHECK(
+        false,
+        "Could not open read-only publish shard ",
+        path,
+        ": ",
+        status.ToString());
+  }
+  CHECK(status.ok()) << "Failed to open checkpoint db for read only, error: "
+                     << status.ToString();
+}
+
+void ReadOnlyEmbeddingKVDB::delete_rocksdb_checkpoint_dir() {
+  std::lock_guard<std::mutex> lock(checkpoint_delete_mutex_);
+  for (const auto shard : c10::irange(dbs_.size())) {
+    const auto& path = rdb_shard_checkpoint_paths_[shard];
+    if (!publish_checkpoint_uuid_from_path(path).empty()) {
+      continue;
+    }
+    LOG(INFO) << "removing checkpoint directories: " << path;
+    kv_db_utils::remove_dir(path);
+  }
+}
+
 EmbeddingSnapshotHandleWrapper::EmbeddingSnapshotHandleWrapper(
     const SnapshotHandle* handle,
     std::shared_ptr<EmbeddingRocksDB> db)
@@ -696,6 +1001,9 @@ std::string KVTensorWrapper::serialize() const {
 
 void KVTensorWrapper::delete_rocksdb_checkpoint_dir() const {
   std::scoped_lock lock(mtx);
+  if (publish_checkpoint_uuid_.has_value()) {
+    return;
+  }
   if (readonly_db_ != nullptr) {
     LOG(INFO) << "deleting checkpoint dir for " << checkpoint_uuid;
     readonly_db_->delete_rocksdb_checkpoint_dir();
@@ -714,6 +1022,20 @@ void KVTensorWrapper::delete_rocksdb_checkpoint_dir() const {
   }
 }
 
+std::optional<KVTensorWrapper::CheckpointMetadata>
+KVTensorWrapper::resolve_checkpoint(const EmbeddingRocksDB& db) const {
+  if (publish_checkpoint_uuid_.has_value()) {
+    return CheckpointMetadata{
+        *publish_checkpoint_uuid_,
+        db.get_publish_checkpoint_paths(*publish_checkpoint_uuid_)};
+  }
+  if (checkpoint_handle_ != nullptr) {
+    return CheckpointMetadata{
+        checkpoint_handle_->uuid, db.get_checkpoints(checkpoint_handle_->uuid)};
+  }
+  return std::nullopt;
+}
+
 std::vector<std::string> KVTensorWrapper::get_kvtensor_serializable_metadata()
     const {
   std::vector<std::string> metadata;
@@ -726,16 +1048,16 @@ std::vector<std::string> KVTensorWrapper::get_kvtensor_serializable_metadata()
 
   auto* db = dynamic_cast<EmbeddingRocksDB*>(db_.get());
   if (db != nullptr) {
-    // Return empty metadata if checkpoint_handle_ is not initialized yet
-    if (checkpoint_handle_ == nullptr) {
+    auto checkpoint = resolve_checkpoint(*db);
+    if (!checkpoint.has_value()) {
       return metadata;
     }
-    checkpoint_paths = db->get_checkpoints(checkpoint_handle_->uuid);
+    checkpoint_paths = std::move(checkpoint->paths);
     checkpoint_tbe_uuid = db->get_tbe_uuid();
     checkpoint_num_shards = db->num_shards();
     checkpoint_num_threads = db->num_threads();
     checkpoint_max_D = db->get_max_D();
-    checkpoint_uuid_str = checkpoint_handle_->uuid;
+    checkpoint_uuid_str = std::move(checkpoint->uuid);
   } else if (readonly_db_ != nullptr) {
     checkpoint_paths = readonly_db_->get_rdb_shard_checkpoint_paths();
     checkpoint_tbe_uuid = readonly_db_->get_tbe_uuid();
@@ -776,7 +1098,10 @@ std::string KVTensorWrapper::logs() const {
     // Required to cast as the KVTensorWrapper.db_ is a pointer for the
     // EmbeddingKVDB class which is inherited by the EmbeddingRocksDB class
     auto* db = dynamic_cast<EmbeddingRocksDB*>(db_.get());
-    auto ckpts = db->get_checkpoints(checkpoint_handle_->uuid);
+    TORCH_CHECK(db != nullptr, "RocksDB is required for checkpoint logs");
+    const auto checkpoint = resolve_checkpoint(*db);
+    TORCH_CHECK(checkpoint.has_value(), "No RocksDB checkpoint is attached");
+    const auto& ckpts = checkpoint->paths;
     for (size_t i = 0; i < ckpts.size(); i++) {
       ss << "  shard:" << i << ", ckpt_path:" << ckpts[i] << '\n';
     }
@@ -788,7 +1113,7 @@ std::string KVTensorWrapper::logs() const {
     ss << "  shape: " << shape_ << '\n';
     ss << "  dtype: " << static_cast<int64_t>(options_.dtype().toScalarType())
        << '\n';
-    ss << "  checkpoint_uuid: " << checkpoint_handle_->uuid << '\n';
+    ss << "  checkpoint_uuid: " << checkpoint->uuid << '\n';
   } else {
     CHECK(readonly_db_) << "ro_rdb logs, ro_rdb must be valid";
     ss << "from ckpt paths: " << '\n';
@@ -822,16 +1147,38 @@ KVTensorWrapper::KVTensorWrapper(const std::string& serialized) {
 
 void KVTensorWrapper::set_embedding_rocks_dp_wrapper(
     c10::intrusive_ptr<EmbeddingRocksDBWrapper> db) {
+  TORCH_CHECK(
+      !publish_checkpoint_uuid_.has_value(),
+      "Cannot change the backend of a publish checkpoint view");
   db_ = db->impl_;
+}
+
+void KVTensorWrapper::set_publish_checkpoint_uuid(std::string uuid) {
+  const auto* db = dynamic_cast<EmbeddingRocksDB*>(db_.get());
+  TORCH_CHECK(
+      db != nullptr && readonly_db_ == nullptr,
+      "Attach the live EmbeddingRocksDBWrapper before binding a publish checkpoint");
+  TORCH_CHECK(
+      checkpoint_handle_ == nullptr,
+      "Cannot mix a publish checkpoint UUID with a legacy checkpoint handle");
+  // Validate now, and resolve again at serialization to reject a deleted UUID.
+  db->get_publish_checkpoint_paths(uuid);
+  publish_checkpoint_uuid_ = std::move(uuid);
 }
 
 void KVTensorWrapper::set_dram_db_wrapper(
     c10::intrusive_ptr<kv_mem::DramKVEmbeddingCacheWrapper> db) {
+  TORCH_CHECK(
+      !publish_checkpoint_uuid_.has_value(),
+      "Cannot change the backend of a publish checkpoint view");
   db_ = db->impl_;
 }
 
 void KVTensorWrapper::set_dram_ssd_db_wrapper(
     c10::intrusive_ptr<kv_mem::DramSsdKVEmbeddingCacheWrapper> db) {
+  TORCH_CHECK(
+      !publish_checkpoint_uuid_.has_value(),
+      "Cannot change the backend of a publish checkpoint view");
   db_ = db->impl_;
   rocksdb_for_serialization_ = db->rocksdb_impl_;
   LOG(INFO) << "[DRAM_SSD] set_dram_ssd_db_wrapper: db_=" << db_.get()
@@ -874,6 +1221,7 @@ c10::intrusive_ptr<KVTensorWrapper> KVTensorWrapper::fp16_publish_view() const {
       /*read_only=*/true);
   view->db_ = db_;
   view->rocksdb_for_serialization_ = rocksdb_for_serialization_;
+  view->publish_checkpoint_uuid_ = publish_checkpoint_uuid_;
   return view;
 }
 
@@ -1197,10 +1545,9 @@ void to_json(ssd::json& j, const KVTensorWrapper& kvt) {
 
   if (db != nullptr) {
     // Use EmbeddingRocksDB for serialization
-    if (kvt.checkpoint_handle_ != nullptr) {
-      rdb_shard_checkpoint_paths =
-          db->get_checkpoints(kvt.checkpoint_handle_->uuid);
-      checkpoint_uuid_str = kvt.checkpoint_handle_->uuid;
+    if (auto checkpoint = kvt.resolve_checkpoint(*db)) {
+      rdb_shard_checkpoint_paths = std::move(checkpoint->paths);
+      checkpoint_uuid_str = std::move(checkpoint->uuid);
     }
     tbe_uuid = db->get_tbe_uuid();
     num_shards = db->num_shards();
@@ -1594,6 +1941,14 @@ auto embedding_rocks_db_wrapper =
         .def(
             "create_rocksdb_hard_link_snapshot",
             &EmbeddingRocksDBWrapper::create_rocksdb_hard_link_snapshot)
+        .def(
+            "create_publish_checkpoint",
+            &EmbeddingRocksDBWrapper::create_publish_checkpoint)
+        .def(
+            "delete_publish_checkpoint",
+            &EmbeddingRocksDBWrapper::delete_publish_checkpoint,
+            "",
+            {torch::arg("uuid")})
         .def(
             "get_active_checkpoint_uuid",
             &EmbeddingRocksDBWrapper::get_active_checkpoint_uuid);
@@ -2260,6 +2615,11 @@ auto kv_tensor_wrapper =
             &KVTensorWrapper::set_embedding_rocks_dp_wrapper,
             "",
             {torch::arg("db")})
+        .def(
+            "set_publish_checkpoint_uuid",
+            &KVTensorWrapper::set_publish_checkpoint_uuid,
+            "",
+            {torch::arg("uuid")})
         .def(
             "set_dram_db_wrapper",
             &KVTensorWrapper::set_dram_db_wrapper,

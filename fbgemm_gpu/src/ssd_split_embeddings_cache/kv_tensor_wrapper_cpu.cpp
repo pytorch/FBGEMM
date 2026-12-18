@@ -50,6 +50,10 @@ void KVTensorWrapper::set_embedding_rocks_dp_wrapper(
   FBEXCEPTION("Not implemented");
 }
 
+void KVTensorWrapper::set_publish_checkpoint_uuid(std::string /*uuid*/) {
+  FBEXCEPTION("Not implemented");
+}
+
 void KVTensorWrapper::set_dram_db_wrapper(
     c10::intrusive_ptr<kv_mem::DramKVEmbeddingCacheWrapper> /*db*/) {
   FBEXCEPTION("Not implemented");

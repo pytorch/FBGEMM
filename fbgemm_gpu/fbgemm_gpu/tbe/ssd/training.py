@@ -79,6 +79,9 @@ from .common import (
 from .eviction_coordinator import AUTOMATIC_TRIGGER_MODES, EvictionCoordinator
 from .utils.partially_materialized_tensor import PartiallyMaterializedTensor
 
+# Publish capture is synchronous; concurrent checkpoint threads must not see its UUID.
+_live_publish_checkpoint_scope = threading.local()
+
 # Batches between coordinated eviction checks. FREE_MEM's threshold is headroom
 # (~100 GB free on a ~1.5-2 TB host), and that headroom is itself the slack that
 # absorbs a thousand batches of growth, so a coarse cadence is safe.
@@ -6436,10 +6439,17 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                     where for the i th element, we have i + bucket_id_start = global bucket id
             4th arg: kvzch eviction metadata for each input id sorted in bucket id ascending order
         """
-        snapshot_handle, checkpoint_handle = self._may_create_snapshot_for_state_dict(
-            no_snapshot=no_snapshot,
-            should_flush=should_flush,
-        )
+        publish_uuid = self._experimental_get_live_publish_checkpoint()
+        if publish_uuid is None:
+            snapshot_handle, checkpoint_handle = (
+                self._may_create_snapshot_for_state_dict(
+                    no_snapshot=no_snapshot,
+                    should_flush=should_flush,
+                )
+            )
+        else:
+            # The publisher already wrote back this completed step and froze the files.
+            snapshot_handle, checkpoint_handle = None, None
 
         dtype = self.weights_precision.as_dtype()
         if self.load_state_dict and self.kv_zch_params:
@@ -6600,16 +6610,15 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             )
             if self.backend_type == BackendType.SSD:
                 tensor_wrapper.set_embedding_rocks_dp_wrapper(self.ssd_db)
+                if publish_uuid is not None:
+                    tensor_wrapper.set_publish_checkpoint_uuid(publish_uuid)
             elif self.backend_type == BackendType.DRAM_SSD:
                 tensor_wrapper.set_dram_ssd_db_wrapper(self.ssd_db)
             else:
                 tensor_wrapper.set_dram_db_wrapper(self.ssd_db)
 
-            # When rocksdb snapshot and checkpoint handle are available, serialize and
-            # deserialize the KVTensor to create a ReadOnlyEmbeddingKVDB-backed
-            # tensor for cross-process checkpoint reading.
-            # ReadOnlyEmbeddingKVDB is used for multiple processes reading for checkpointing
-            if (
+            # Reopen an immutable checkpoint for cross-process readers.
+            if publish_uuid is not None or (
                 snapshot_handle is not None
                 and checkpoint_handle is not None
                 and self.backend_type == BackendType.SSD
@@ -7200,25 +7209,51 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         self.ssd_db.flush()
         self.last_flush_step = self.step
 
+    def _experimental_live_snapshot_ineligibility(self) -> str | None:
+        if self.backend_type != BackendType.SSD or self.kv_zch_params is not None:
+            return "requires a plain RocksDB SSD table"
+        if not self.prefetch_pipeline:
+            return "requires prefetch_pipeline"
+        if self._external_write_cache:
+            return "does not support an external write cache"
+        if self._embedding_cache_mode:
+            return "does not support embedding cache mode"
+        if self._no_backward_lookup:
+            return "does not support no-backward lookup"
+        if self.enable_optimizer_offloading:
+            return "does not support optimizer offloading"
+        return None
+
+    def _validate_experimental_live_snapshot_eligibility(self) -> None:
+        reason = self._experimental_live_snapshot_ineligibility()
+        if reason is not None:
+            raise RuntimeError(f"Live SSD snapshot {reason}")
+
+    def _enable_experimental_live_snapshot(self) -> bool:
+        if self._experimental_live_snapshot_ineligibility() is not None:
+            return False
+        self._experimental_live_snapshot = True
+        return True
+
     def _experimental_flush_for_live_snapshot(self) -> None:
-        """Prototype: persist the completed iteration without consuming lookahead.
+        """Persist the completed iteration without consuming lookahead.
 
         The caller owns the training boundary and must stop issuing new GPU
-        work until capture. No normal flush or state-dict path calls this yet.
+        work until capture.
         """
-        if (
-            not self._experimental_live_snapshot
-            or self.backend_type != BackendType.SSD
-            or self.kv_zch_params is not None
-            or not self.training
-            or not self.prefetch_pipeline
-            or self._external_write_cache
-            or self._embedding_cache_mode
-            or self._no_backward_lookup
-            or self.enable_optimizer_offloading
-        ):
-            raise RuntimeError("unsupported live snapshot writeback configuration")
+        self._validate_experimental_live_snapshot_eligibility()
+        if not self._experimental_live_snapshot or not self.training:
+            raise RuntimeError("Live SSD snapshot requires opt-in and training mode")
         iteration = self.current_iter_data
+        if (
+            iteration is None
+            and self.step == 0
+            and not self.ssd_prefetch_data
+            and not self.ssd_scratch_pad_eviction_data
+            and not self.timesteps_prefetched
+            and not self.ssd_location_update_data
+        ):
+            return  # A fresh or just-restored table has no training writeback.
         if iteration is None or self._live_snapshot_completed is not iteration:
             raise RuntimeError("live snapshot requires a completed backward generation")
         entries = self.ssd_scratch_pad_eviction_data
@@ -7290,6 +7325,40 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         ):
             raise RuntimeError("unverified live snapshot scratch-pad row mapping")
         return expected_ids, pad.cpu()[slots].contiguous()
+
+    @torch.jit.ignore
+    def _experimental_get_live_publish_checkpoint(self) -> str | None:
+        active = getattr(_live_publish_checkpoint_scope, "active", None)
+        return None if active is None else active.get(id(self))
+
+    @torch.jit.ignore
+    def _experimental_use_live_publish_checkpoint(self, uuid: str | None) -> None:
+        active = getattr(_live_publish_checkpoint_scope, "active", None)
+        if uuid is None:
+            if active is not None:
+                active.pop(id(self), None)
+            return
+        self._validate_experimental_live_snapshot_eligibility()
+        if not self._experimental_live_snapshot or not self.training:
+            raise RuntimeError("Live SSD snapshot requires opt-in and training mode")
+        if active is None:
+            active = {}
+            _live_publish_checkpoint_scope.active = active
+        if id(self) in active:
+            raise RuntimeError("Live SSD publish capture scope is already active")
+        active[id(self)] = uuid
+
+    @torch.jit.ignore
+    def _experimental_create_live_publish_checkpoint(self) -> str:
+        self._validate_experimental_live_snapshot_eligibility()
+        if not self._experimental_live_snapshot or not self.training:
+            raise RuntimeError("Live SSD snapshot requires opt-in and training mode")
+        return self.ssd_db.create_publish_checkpoint()
+
+    @torch.jit.ignore
+    def _experimental_delete_live_publish_checkpoint(self, uuid: str) -> None:
+        self._validate_experimental_live_snapshot_eligibility()
+        self.ssd_db.delete_publish_checkpoint(uuid)
 
     def create_rocksdb_hard_link_snapshot(self) -> None:
         """
