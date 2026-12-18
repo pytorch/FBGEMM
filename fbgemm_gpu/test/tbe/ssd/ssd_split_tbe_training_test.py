@@ -32,6 +32,9 @@ from fbgemm_gpu.tbe.ssd.training import (
     _inserted_rows_pool_resize_factor_from_env,
     _MAX_INSERTED_ROWS_POOL_RESIZE_FACTOR,
 )
+from fbgemm_gpu.tbe.ssd.utils.partially_materialized_tensor import (
+    PartiallyMaterializedTensor,
+)
 from hypothesis import assume, example, given, note, settings, Verbosity
 
 from .. import common  # noqa E402
@@ -177,7 +180,8 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
                 stochastic_rounding=False,
                 l2_cache_size=l2_cache_size,
             )
-            tbe._experimental_live_snapshot = prototype
+            if prototype:
+                self.assertTrue(tbe._enable_experimental_live_snapshot())
             seed = torch.classes.fbgemm.KVTensorWrapper(
                 [rows, dim], old.dtype, 0, is_plain_kv=True
             )
@@ -345,6 +349,83 @@ class SSDSplitTableBatchedEmbeddingsTest(SSDSplitTableBatchedEmbeddingsTestCommo
                     newer, _ = open_checkpoint()
                     torch.testing.assert_close(newer.narrow(0, 0, rows), after_next)
                     torch.testing.assert_close(readonly.narrow(0, 0, rows), expected)
+
+    def test_live_snapshot_rejects_non_prefetch_table_before_enabling(self) -> None:
+        with tempfile.TemporaryDirectory() as storage:
+            tbe = SSDTableBatchedEmbeddingBags(
+                embedding_specs=[(16, 16)],
+                feature_table_map=[0],
+                ssd_storage_directory=storage,
+                cache_sets=1,
+                prefetch_pipeline=False,
+            )
+            with self.assertRaisesRegex(RuntimeError, "requires prefetch_pipeline"):
+                tbe._validate_experimental_live_snapshot_eligibility()
+            self.assertFalse(tbe._enable_experimental_live_snapshot())
+            self.assertFalse(tbe._experimental_live_snapshot)
+            with self.assertRaisesRegex(RuntimeError, "requires prefetch_pipeline"):
+                tbe._experimental_flush_for_live_snapshot()
+
+    def test_live_publish_scope_does_not_use_legacy_step_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as storage:
+            tbe = SSDTableBatchedEmbeddingBags(
+                embedding_specs=[(16, 16)],
+                feature_table_map=[0],
+                ssd_storage_directory=storage,
+                cache_sets=1,
+                prefetch_pipeline=True,
+            )
+            self.assertTrue(tbe._enable_experimental_live_snapshot())
+            weights = torch.arange(16 * 16, dtype=torch.float32).view(16, 16)
+            seed = torch.classes.fbgemm.KVTensorWrapper(
+                [16, 16], weights.dtype, 0, is_plain_kv=True
+            )
+            seed.set_embedding_rocks_dp_wrapper(tbe.ssd_db)
+            seed.set_range(0, 0, 16, weights)
+            tbe.ssd_db.flush()
+
+            def legacy_checkpoint_metadata() -> tuple[str, ...]:
+                checkpoint = tbe.ssd_db.get_active_checkpoint_uuid(tbe.step)
+                self.assertIsNotNone(checkpoint)
+                view = torch.classes.fbgemm.KVTensorWrapper(
+                    [16, 16],
+                    weights.dtype,
+                    0,
+                    checkpoint_handle=checkpoint,
+                    read_only=True,
+                    is_plain_kv=True,
+                )
+                view.set_embedding_rocks_dp_wrapper(tbe.ssd_db)
+                metadata = tuple(view.get_kvtensor_serializable_metadata())
+                self.assertGreaterEqual(len(metadata), 2)
+                self.assertEqual(metadata[-1], "plain_kv")
+                self.assertTrue(metadata[-2])
+                return metadata
+
+            tbe.create_rocksdb_hard_link_snapshot()
+            legacy_metadata = legacy_checkpoint_metadata()
+            publish_uuid = tbe._experimental_create_live_publish_checkpoint()
+            self.assertNotEqual(publish_uuid, legacy_metadata[-2])
+            self.assertEqual(legacy_checkpoint_metadata(), legacy_metadata)
+            tbe._experimental_use_live_publish_checkpoint(publish_uuid)
+            try:
+                live, _, _, _ = tbe.split_embedding_weights(no_snapshot=True)
+                weight = live[0]
+                if not isinstance(weight, PartiallyMaterializedTensor):
+                    self.fail("Expected a partially materialized publish weight")
+                serialized = weight.get_kvtensor_serializable_metadata()
+                self.assertEqual(serialized[-2:], [publish_uuid, "plain_kv"])
+                torch.testing.assert_close(weight.narrow(0, 0, 16), weights)
+                del weight, live
+            finally:
+                tbe._experimental_use_live_publish_checkpoint(None)
+                tbe._experimental_delete_live_publish_checkpoint(publish_uuid)
+            regular, _, _, _ = tbe.split_embedding_weights(no_snapshot=True)
+            weight = regular[0]
+            if not isinstance(weight, PartiallyMaterializedTensor):
+                self.fail("Expected a partially materialized training weight")
+            self.assertFalse(weight.get_kvtensor_serializable_metadata())
+            self.assertEqual(legacy_checkpoint_metadata(), legacy_metadata)
 
     def test_live_snapshot_publish_cut_preserves_prefetched_rows(self) -> None:
         for overlap, cache_sets in ((True, 1), (False, 1), (True, 128)):
