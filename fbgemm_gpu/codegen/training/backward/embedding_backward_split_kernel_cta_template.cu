@@ -130,7 +130,7 @@ batch_index_select_dim0_codegen_backward_kernel_cta_per_row(
     bool stochastic_rounding,
     at::PhiloxCudaState stochastic_rounding_philox_args,
     {%- else %}
-    pta::PackedTensorAccessor64<emb_t, 1, at::RestrictPtrTraits> grad_dev_weights,
+    pta::PackedTensorAccessor64<{{ "float" if optimizer == "none" else "emb_t" }}, 1, at::RestrictPtrTraits> grad_dev_weights,
     {%- if optimizer == "none" %}
     const int32_t max_D [[maybe_unused]],
     {%- endif %}
@@ -451,7 +451,7 @@ batch_index_select_dim0_codegen_backward_kernel_cta_per_row(
         idx = 0;
         {%- endif %}
         store_grad_sum<
-          emb_t,
+          {{ "float" if optimizer == "none" else "emb_t" }},
           cache_t,
           kFixedMaxVecsPerThread,
           kThreadGroupSize,
@@ -547,7 +547,7 @@ batch_index_select_dim0_codegen_backward_kernel_cta_per_row
     bool stochastic_rounding,
     at::PhiloxCudaState stochastic_rounding_philox_args,
     {%- else %}
-    pta::PackedTensorAccessor64<{{ emb_type }}, 1, at::RestrictPtrTraits> grad_dev_weights,
+    pta::PackedTensorAccessor64<{{ "float" if optimizer == "none" else emb_type }}, 1, at::RestrictPtrTraits> grad_dev_weights,
     {%- if optimizer == "none" %}
     const int32_t max_D,
     {%- endif %}

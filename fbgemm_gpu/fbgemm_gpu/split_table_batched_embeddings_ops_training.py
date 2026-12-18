@@ -1379,6 +1379,16 @@ class SplitTableBatchedEmbeddingBagsCodegen(nn.Module):
             ),
             dev_init_on_cpu=self.weight_init_on_cpu,
         )
+        if optimizer == OptimType.NONE:
+            # The OptimType.NONE backward emits FP32 gradients for any weight dtype.
+            self.weights_dev.grad_dtype = None
+        self._none_deferred_unique_count: bool = False
+        # Pinned host slots for deferred counts. A slot goes back to this list
+        # only after its count has been read, so a lookup never reuses a slot
+        # whose count is still pending.
+        self._none_free_count_slots: list[Tensor] = []
+        self._none_ready_counts: list[tuple[Tensor, torch.cuda.Event, int]] = []
+        self._none_trimmed_rows: int = 0
 
         assert optimizer not in (
             OptimType.SGD,
@@ -3163,6 +3173,133 @@ class SplitTableBatchedEmbeddingBagsCodegen(nn.Module):
             self._writeback_precomputed_index,
         )
 
+    def enable_none_deferred_unique_count(self) -> None:
+        """Avoid the per-lookup host sync of the ``OptimType.NONE`` path.
+
+        The lookup sizes the sparse gradient for an upper bound of unique rows
+        and counts the exact number on the device. Once backward accumulates
+        that gradient, a hook trims it to its valid rows (the first ``count``
+        rows, sorted, exactly what the exact allocation would hold), so
+        ``weights_dev.grad`` never exposes the unused tail.
+        """
+        if self.optimizer != OptimType.NONE:
+            raise ValueError("deferred unique counts require OptimType.NONE")
+        if not self._none_deferred_unique_count:
+            self._none_deferred_unique_count = True
+            self.weights_dev.register_post_accumulate_grad_hook(self._trim_none_grad)
+
+    @torch.jit.ignore
+    def _count_none_unique_indices(
+        self,
+        indices: Tensor,
+        offsets: Tensor,
+        vbe_metadata: invokers.lookup_args.VBEMetadata | None,
+    ) -> tuple[int, Tensor | None]:
+        linear_indices = torch.ops.fbgemm.linearize_cache_indices(
+            self.hash_size_cumsum,
+            indices,
+            offsets,
+            vbe_metadata.B_offsets if vbe_metadata is not None else None,
+            vbe_metadata.max_B if vbe_metadata is not None else -1,
+        )
+        if self._none_deferred_unique_count:
+            # Allocate the sparse gradient for every row that can appear
+            # and resolve the exact count on the device; the consumer of
+            # the gradient reads it after backward instead of syncing here.
+            return min(indices.numel(), self.total_hash_size), linear_indices
+        return int(linear_indices.unique().numel()), None
+
+    def _start_none_unique_count(
+        self, linear_indices: Tensor
+    ) -> tuple[Tensor, torch.cuda.Event]:
+        presence = torch.zeros(
+            self.total_hash_size + 1, dtype=torch.uint8, device=linear_indices.device
+        )
+        # linearize_cache_indices maps invalid indices to total_hash_size.
+        presence.index_fill_(0, linear_indices, 1)
+        count = presence.narrow(0, 0, self.total_hash_size).sum()
+        if self._none_free_count_slots:
+            slot = self._none_free_count_slots.pop()
+        else:
+            slot = torch.empty((), dtype=torch.int64, pin_memory=True)
+        slot.copy_(count, non_blocking=True)
+        event = torch.cuda.Event()
+        event.record()
+        return slot, event
+
+    @torch.jit.ignore
+    def _register_none_count_hook(
+        self,
+        output: Tensor,
+        linear_indices: Tensor,
+        allocated_rows: int,
+    ) -> None:
+        slot, event = self._start_none_unique_count(linear_indices)
+
+        def _mark_ready(grad: Tensor) -> None:
+            self._none_ready_counts.append((slot, event, allocated_rows))
+
+        output.register_hook(_mark_ready)
+
+    def _trim_none_grad(self, param: Tensor) -> None:
+        grad = param.grad
+        if grad is None or not grad.is_sparse or not self._none_ready_counts:
+            return
+        nnz = grad._nnz()
+        kept = self._none_trimmed_rows
+        added = nnz - kept
+        match = next(
+            (i for i, ready in enumerate(self._none_ready_counts) if ready[2] == added),
+            None,
+        )
+        if match is None:
+            # The gradient was reset without discard_none_unique_counts().
+            kept, added = 0, nnz
+            match = next(
+                (
+                    i
+                    for i, ready in enumerate(self._none_ready_counts)
+                    if ready[2] == nnz
+                ),
+                None,
+            )
+        if match is None:
+            raise RuntimeError(
+                f"no deferred unique count matches {added} accumulated gradient rows"
+            )
+        slot, event, _ = self._none_ready_counts.pop(match)
+        event.synchronize()
+        unique_rows = int(slot.item())
+        self._none_free_count_slots.append(slot)
+        if unique_rows > added:
+            raise RuntimeError(f"unique rows {unique_rows} exceed allocation {added}")
+        indices = grad._indices()
+        values = grad._values()
+        new_indices = indices.narrow(1, kept, unique_rows)
+        new_values = values.narrow(0, kept, unique_rows)
+        if unique_rows > 1:
+            rows = new_indices[0]
+            torch._assert_async(
+                (rows[1:] > rows[:-1]).all()
+                & (rows[0] >= 0)
+                & (rows[-1] < self.total_hash_size)
+            )
+        if kept > 0:
+            new_indices = torch.cat([indices.narrow(1, 0, kept), new_indices], dim=1)
+            new_values = torch.cat([values.narrow(0, 0, kept), new_values], dim=0)
+        param.grad = torch.sparse_coo_tensor(
+            new_indices, new_values, grad.shape, is_coalesced=kept == 0
+        )
+        self._none_trimmed_rows = kept + unique_rows
+
+    def discard_none_unique_counts(self) -> None:
+        """Forget deferred counts and trim state when the gradient is reset."""
+        self._none_free_count_slots.extend(
+            slot for slot, _, _ in self._none_ready_counts
+        )
+        self._none_ready_counts.clear()
+        self._none_trimmed_rows = 0
+
     def forward(  # noqa: C901
         self,
         indices: Tensor,
@@ -3447,16 +3584,23 @@ class SplitTableBatchedEmbeddingBagsCodegen(nn.Module):
         )
 
         if self.optimizer == OptimType.NONE:
+            deferred_indices: Tensor | None = None
+            if total_unique_indices is None:
+                total_unique_indices, deferred_indices = (
+                    self._count_none_unique_indices(indices, offsets, vbe_metadata)
+                )
             assert (
                 total_unique_indices is not None
                 and total_unique_indices <= indices.numel()
             ), f"OptimType.NONE requires total_unique_indices. Please pass it or check the value (total_unique_indices = {total_unique_indices})"
-            return self._report_io_size_count(
-                "fwd_output",
-                invokers.lookup_none.invoke(
-                    common_args, self.optimizer_args, total_unique_indices
-                ),
+            output = invokers.lookup_none.invoke(
+                common_args, self.optimizer_args, total_unique_indices
             )
+            if deferred_indices is not None and output.requires_grad:
+                self._register_none_count_hook(
+                    output, deferred_indices, total_unique_indices
+                )
+            return self._report_io_size_count("fwd_output", output)
         elif self.optimizer == OptimType.EXACT_SGD:
             return self._report_io_size_count(
                 "fwd_output",
@@ -4279,6 +4423,8 @@ class SplitTableBatchedEmbeddingBagsCodegen(nn.Module):
         Get the optimizer state dict that matches the OSS Pytorch optims
         TODO: populate the supported list of optimizers
         """
+        if self.optimizer == OptimType.NONE:
+            return [{} for _ in self.embedding_specs]
         split_optimizer_states = self.split_optimizer_states()
         if (
             self.optimizer == OptimType.EXACT_ROWWISE_ADAGRAD
@@ -4415,9 +4561,7 @@ class SplitTableBatchedEmbeddingBagsCodegen(nn.Module):
 
         """
         if self.optimizer == OptimType.NONE:
-            raise NotImplementedError(
-                f"Getting optimizer states is not supported for {self.optimizer}"
-            )
+            return [[] for _ in self.embedding_specs]
 
         def get_optimizer_states(
             state_dev: Tensor,
@@ -4563,9 +4707,7 @@ class SplitTableBatchedEmbeddingBagsCodegen(nn.Module):
             lr (float): The learning rate value to set to
         """
         if self.optimizer == OptimType.NONE:
-            raise NotImplementedError(
-                f"Setting learning rate is not supported for {self.optimizer}"
-            )
+            return
         self._set_learning_rate(lr)
 
     def get_learning_rate(self) -> float:
@@ -4584,9 +4726,7 @@ class SplitTableBatchedEmbeddingBagsCodegen(nn.Module):
                 hyper-parameter names and their values
         """
         if self.optimizer == OptimType.NONE:
-            raise NotImplementedError(
-                f"Setting learning rate is not supported for {self.optimizer}"
-            )
+            return
         for parameter_name, value in params_dict.items():
             if parameter_name == "lr":
                 self._set_learning_rate(value)
@@ -4622,11 +4762,9 @@ class SplitTableBatchedEmbeddingBagsCodegen(nn.Module):
         Args:
             step (int): The step value to set to
         """
-        self.log(f"set_optimizer_step from {self.iter[0]=} to {step=}")
         if self.optimizer == OptimType.NONE:
-            raise NotImplementedError(
-                f"Setting optimizer step is not supported for {self.optimizer}"
-            )
+            return
+        self.log(f"set_optimizer_step from {self.iter[0]=} to {step=}")
         self.iter[0] = step
         self.iter_cpu.fill_(step)
 
