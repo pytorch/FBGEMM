@@ -2773,6 +2773,15 @@ transpose_embedding_input_pooled(
     int64_t info_B_mask,
     bool narrow_sort_keys,
     const std::optional<Tensor>& vbe_B_offsets) {
+#ifndef USE_ROCM
+  // The CUDA pooled sort reserves two bits in each lookback entry for state.
+  // This bound also keeps the CUDA run extractor's tile arithmetic in range.
+  // ROCm uses rocPRIM sorting and the generic run-length encoder.
+  TORCH_CHECK(
+      indices.numel() < (int64_t{1} << 30),
+      "CUDA pooled transpose requires fewer than 2^30 indices because radix "
+      "lookback counts use 30 bits.");
+#endif
   Tensor weights;
   if (per_sample_weights.has_value()) {
     const auto& supplied = *per_sample_weights;
