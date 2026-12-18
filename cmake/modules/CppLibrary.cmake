@@ -192,6 +192,10 @@ function(fbgemm_get_warning_flags)
   # CXX path uses the version of the host clang. The hipcc path uses all of
   # the lines, because hipcc is always a recent clang.
   set(_cc_suppressions_clang_base
+    -Wno-c++1z-compat
+    -Wno-constant-logical-operand
+    -Wno-defaulted-function-deleted
+    -Wno-extra-semi-stmt
     -Wno-unused-command-line-argument
     -Wno-c99-extensions
     -Wno-gnu-zero-variadic-macro-arguments
