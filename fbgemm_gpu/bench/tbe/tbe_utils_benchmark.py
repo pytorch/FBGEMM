@@ -263,6 +263,33 @@ def pruned_array_lookup(  # noqa C901
     )
 
 
+def skew_offsets(
+    offsets: torch.Tensor, Bs: list[int], skew_factor: int
+) -> torch.Tensor:
+    """Move each group of `skew_factor` bags' indices into the group's first bag.
+
+    Groups are formed within each table, so every table and the whole request
+    keep their own index counts; a final partial group keeps its own indices.
+    """
+    assert (
+        offsets.numel() == sum(Bs) + 1
+    ), "offsets must have one entry per bag plus one"
+    lengths = offsets.diff()
+    skewed = torch.zeros_like(lengths)
+    bag_start = 0
+    for B_t in Bs:
+        table_lengths = lengths[bag_start : bag_start + B_t]
+        padded = table_lengths.new_zeros(-(-B_t // skew_factor) * skew_factor)
+        padded[:B_t] = table_lengths
+        skewed[bag_start : bag_start + B_t : skew_factor] = padded.view(
+            -1, skew_factor
+        ).sum(dim=1)
+        bag_start += B_t
+    return torch.cat(
+        (offsets[:1], offsets[:1] + skewed.cumsum(dim=0, dtype=offsets.dtype))
+    )
+
+
 @cli.command()
 @click.option("--bag-size", default=20)
 @click.option("--batch-size", default=512)
@@ -306,6 +333,14 @@ def pruned_array_lookup(  # noqa C901
     help="Percentage of indices to set out of bounds (0 to 100). "
     "Use with WARNING or IGNORE mode (FATAL will crash).",
 )
+@click.option(
+    "--skew-factor",
+    type=click.IntRange(min=1),
+    default=1,
+    help="Concentrate each N bags' indices in one bag within each table. "
+    "A final partial group keeps its own indices. "
+    "N=1 keeps uniform bag sizes.",
+)
 def bounds_check_indices(  # noqa C901
     bag_size: int,
     batch_size: int,
@@ -320,6 +355,7 @@ def bounds_check_indices(  # noqa C901
     export_trace: bool,
     trace_url: str,
     oob: int,
+    skew_factor: int,
 ) -> None:
     np.random.seed(42)
     torch.manual_seed(42)
@@ -365,6 +401,17 @@ def bounds_check_indices(  # noqa C901
             index_dtype=torch.long,
             offset_dtype=torch.long,
         )
+
+    if skew_factor > 1:
+        requests = [
+            TBERequest(
+                req.indices,
+                skew_offsets(req.offsets, Bs, skew_factor),
+                req.per_sample_weights,
+                req.Bs_per_feature_per_rank,
+            )
+            for req in requests
+        ]
 
     if oob > 0:
         for req in requests:
@@ -450,12 +497,14 @@ def bounds_check_indices(  # noqa C901
             num_warmups=warmup_runs,
         )
 
+    skew_label = f", skew: {skew_factor}" if skew_factor > 1 else ""
+    vbe_label = f", vbe: {str(is_vbe).lower()}"
     logging.info(
         f"Bounds Check Indices:  Bs: {Bs}, "
         f"E: {E}, T: {T}, L: {L}, "
         f"mode: {bc_mode.name}, v: {bounds_check_version}, "
         f"BW: {(8 * total_B * L + 8 * (total_B + 1)) / time_per_iter / 1.0e9: .2f} GB/s, "  # noqa: B950
-        f"T: {time_per_iter * 1.0e6:.0f}us"
+        f"T: {time_per_iter * 1.0e6:.0f}us{skew_label}{vbe_label}"
     )
 
 
