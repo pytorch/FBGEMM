@@ -566,6 +566,73 @@ class KVCacheTests(unittest.TestCase):
             )
             assert torch.equal(qparam_fp16x2_v, qparam_fp16x2_v_expected)
 
+    @unittest.skipUnless(torch.version.hip, "FP8 cache conversion requires AMD")
+    def test_fp8_kv_conversion_rejects_invalid_scale(self) -> None:
+        for cache_index in (0, 1):
+            for scale in (65504.0, -65504.0, float("inf"), float("nan")):
+                with self.subTest(cache_index=cache_index, scale=scale):
+                    caches = [
+                        torch.full(
+                            (2, 1, 2, 1, 128),
+                            0x80,
+                            dtype=torch.uint8,
+                            device=self.device,
+                        )
+                        for _ in range(2)
+                    ]
+                    qparams = [
+                        torch.ones(
+                            (2, 1, 2, 1, 2),
+                            dtype=torch.float16,
+                            device=self.device,
+                        )
+                        for _ in range(2)
+                    ]
+                    qparams[cache_index][1, 0, 1, 0, 0] = scale
+                    before = [tensor.clone() for tensor in caches + qparams]
+                    with self.assertRaisesRegex(
+                        RuntimeError, "doubled KV cache scale must fit in FP16"
+                    ):
+                        torch.ops.fbgemm.convert_e4m3fn_kv_cache_to_e4m3fnuz_inplace(
+                            *caches, *(tensor.view(torch.int32) for tensor in qparams)
+                        )
+                    for actual, expected in zip(caches + qparams, before):
+                        self.assertTrue(
+                            torch.equal(
+                                actual.view(torch.uint8), expected.view(torch.uint8)
+                            )
+                        )
+                    qparams[cache_index][1, 0, 1, 0, 0] = 1.0
+                    torch.ops.fbgemm.convert_e4m3fn_kv_cache_to_e4m3fnuz_inplace(
+                        *caches, *(tensor.view(torch.int32) for tensor in qparams)
+                    )
+                    for cache, qparam in zip(caches, qparams):
+                        self.assertTrue(torch.equal(cache, torch.zeros_like(cache)))
+                        self.assertTrue(torch.all(qparam[..., 0] == 2.0).item())
+                        self.assertTrue(torch.all(qparam[..., 1] == 1.0).item())
+
+    @unittest.skipUnless(torch.version.hip, "FP8 cache conversion requires AMD")
+    def test_fp8_kv_conversion_scale_boundary(self) -> None:
+        caches = [
+            torch.full((1, 1, 1, 1, 128), 0x80, dtype=torch.uint8, device=self.device)
+            for _ in range(2)
+        ]
+        qparams = [
+            torch.tensor(
+                [scale, 65504.0], dtype=torch.float16, device=self.device
+            ).reshape(1, 1, 1, 1, 2)
+            for scale in (32752.0, -32752.0)
+        ]
+        expected = [qparam.clone() for qparam in qparams]
+        for qparam in expected:
+            qparam[..., 0] *= 2
+        torch.ops.fbgemm.convert_e4m3fn_kv_cache_to_e4m3fnuz_inplace(
+            *caches, *(tensor.view(torch.int32) for tensor in qparams)
+        )
+        for cache, qparam, reference in zip(caches, qparams, expected):
+            self.assertTrue(torch.equal(cache, torch.zeros_like(cache)))
+            torch.testing.assert_close(qparam, reference)
+
     @unittest.skipUnless(
         torch._dynamo.is_dynamo_supported(), "torch.compile is unavailable"
     )
