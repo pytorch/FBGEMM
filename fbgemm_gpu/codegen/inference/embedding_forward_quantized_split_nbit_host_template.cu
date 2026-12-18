@@ -10,6 +10,9 @@
 {%- set wdesc =  "weighted" if weighted else "unweighted" %}
 #include "fbgemm_gpu/embedding_forward_template_helpers.cuh"
 #include "fbgemm_gpu/utils/cuda_utilities.cuh"
+{%- if nobag %}
+#include "fbgemm_gpu/utils/embedding_nobag_l_split.h"
+{%- endif %}
 #include "fbgemm_gpu/utils/kernel_launcher.cuh"
 #include "fbgemm_gpu/utils/tensor_accessor_builder.h"
 #include "fbgemm_gpu/config/feature_gates.h"
@@ -94,14 +97,16 @@ __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_no
     #ifdef X
     #undef X
     #endif
-
+{# grid_arg expands inside a multi-line #define, so it must be one physical line. #}
+{%- if nobag %}
+{%- set grid_arg = "dim3(utils::cuda::cap_grid_dim_x_with_yz_blocks(nbit::div_round_up(T * nbit::div_round_up(B, num_packed_bags * OutputRowsPerThread), kWarpsPerBlock), warp_size * kWarpsPerBlock, nobag_l_split(), at::cuda::getCurrentCUDAStream()), nobag_l_split())" %}
+{%- else %}
+{%- set grid_arg = "utils::cuda::cap_grid_dim_x( \\\n            nbit::div_round_up(T * nbit::div_round_up(B, num_packed_bags * OutputRowsPerThread), kWarpsPerBlock), \\\n            warp_size * kWarpsPerBlock, \\\n            at::cuda::getCurrentCUDAStream())" %}
+{%- endif %}
     #define X(DeviceOnly, PackedMode, OutputRowsPerThread, InputRowsInFlight, MinNum128BRows, MaxNum128BRows) \
       FBGEMM_LAUNCH_KERNEL( \
         ({{ func_name }}<index_t, output_t, OutputRowsPerThread, kWarpsPerBlock, InputRowsInFlight, MinNum128BRows, MaxNum128BRows, DeviceOnly, PackedMode>), \
-        utils::cuda::cap_grid_dim_x( \
-            nbit::div_round_up(T * nbit::div_round_up(B, num_packed_bags * OutputRowsPerThread), kWarpsPerBlock), \
-            warp_size * kWarpsPerBlock, \
-            at::cuda::getCurrentCUDAStream()), \
+        {{ grid_arg }}, \
         dim3(warp_size, kWarpsPerBlock), \
         0, \
         at::cuda::getCurrentCUDAStream(), \

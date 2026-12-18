@@ -8,6 +8,7 @@
 
 #include "fbgemm_gpu/embedding_forward_template_helpers.cuh"
 #include "fbgemm_gpu/utils/cuda_utilities.cuh"
+#include "fbgemm_gpu/utils/embedding_nobag_l_split.h"
 #include "fbgemm_gpu/utils/kernel_launcher.cuh"
 #include "fbgemm_gpu/utils/tensor_accessor_builder.h"
 
@@ -231,8 +232,19 @@ __launch_bounds__(kWarpSize* kInt4GatherWarpsPerBlock) void int4_sequence_output
         (placement == PlacementType::DEVICE) ? &dev_weights[weights_offsets[t]]
                                              : &uvm_weights[weights_offsets[t]];
 
-    for (int64_t l = indices_start + threadIdx.y; l < indices_end;
-         l += blockDim.y) {
+    // FBGEMM_TBE_NOBAG_GPU_ROW_SPLITS: block (x, y) handles slice y of the
+    // sequence. The slices partition [indices_start, indices_end) and every row
+    // has a single writer, so no synchronisation is needed.
+    int64_t l_begin = indices_start;
+    int64_t l_end = indices_end;
+    if (gridDim.y > 1) {
+      const int64_t l_per_slice =
+          (indices_end - indices_start + gridDim.y - 1) / gridDim.y;
+      l_begin = indices_start + static_cast<int64_t>(blockIdx.y) * l_per_slice;
+      l_end = min(indices_end, l_begin + l_per_slice);
+    }
+
+    for (int64_t l = l_begin + threadIdx.y; l < l_end; l += blockDim.y) {
       const auto idx = static_cast<int64_t>(indices[l]);
       const int32_t cache_idx =
           (has_cache && placement == PlacementType::MANAGED_CACHING)
@@ -335,10 +347,13 @@ Tensor nbit::int4_sequence_output_gather_cuda(
       indices.scalar_type(), "int4_sequence_output_gather_cuda", [&] {
         FBGEMM_LAUNCH_KERNEL(
             (int4_sequence_output_gather_kernel<index_t>),
-            utils::cuda::cap_grid_dim_x(
-                B * T,
-                warp_size * kInt4GatherWarpsPerBlock,
-                at::cuda::getCurrentCUDAStream()),
+            dim3(
+                utils::cuda::cap_grid_dim_x_with_yz_blocks(
+                    B * T,
+                    warp_size * kInt4GatherWarpsPerBlock,
+                    nobag_l_split(),
+                    at::cuda::getCurrentCUDAStream()),
+                nobag_l_split()),
             dim3(warp_size, kInt4GatherWarpsPerBlock),
             0,
             at::cuda::getCurrentCUDAStream(),

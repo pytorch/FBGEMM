@@ -19,7 +19,7 @@ import torch
 from fbgemm_gpu.split_table_batched_embeddings_ops_training import DEFAULT_ASSOC
 from fbgemm_gpu.tbe.cache.cache_config import CacheAlgorithm
 from fbgemm_gpu.tbe.utils import generate_requests, TBERequest, to_device
-from hypothesis import given, settings, Verbosity
+from hypothesis import example, given, settings, Verbosity
 from torch import Tensor
 
 from ..common import MAX_EXAMPLES  # noqa E402
@@ -487,10 +487,18 @@ class LXUCacheTest(unittest.TestCase):
             self.assertIsInstance(output, torch.Tensor)
             self.assertGreater(output.numel(), 0)
 
-
-class PrefetchPipelineLockTest(unittest.TestCase):
     @unittest.skipIf(*gpu_unavailable)
-    def test_forward_without_backward_releases_cache_locks(self) -> None:
+    @optests.dontGenerateOpCheckTests("Exercises the eager prefetch/backward lifecycle")
+    @given(
+        cache_sets=st.integers(min_value=1, max_value=4),
+        batch_a_size=st.integers(min_value=1, max_value=WARP_SIZE // 2),
+        batch_b_size=st.integers(min_value=1, max_value=WARP_SIZE // 2),
+    )
+    @example(cache_sets=1, batch_a_size=WARP_SIZE // 2, batch_b_size=WARP_SIZE // 2)
+    @settings(deadline=None, max_examples=MAX_EXAMPLES)
+    def test_forward_without_backward_releases_cache_locks(
+        self, cache_sets: int, batch_a_size: int, batch_b_size: int
+    ) -> None:
         # prefetch_pipeline locks the cache slots of a batch until its backward.
         # Eval (no_grad) has no backward: without a release in forward, the slots
         # stayed locked, and after reset_cache_states no row could be cached.
@@ -501,15 +509,19 @@ class PrefetchPipelineLockTest(unittest.TestCase):
             mixed=False,
             prefetch_pipeline=True,
             use_int_weight=True,
-            cache_sets=1,
+            cache_sets=cache_sets,
         )
         counter = cc.lxu_cache_locking_counter
         assert isinstance(counter, Tensor)
-        # Batches a and b of WARP_SIZE // 2 distinct rows fill the single set
-        rows = torch.randperm(E, device=counter.device)[:WARP_SIZE]
-        offsets = torch.arange(WARP_SIZE // 2 + 1, device=counter.device)
-        a = (rows[: WARP_SIZE // 2], offsets)
-        b = (rows[WARP_SIZE // 2 :], offsets)
+        rows = torch.randperm(E, device=counter.device)[: batch_a_size + batch_b_size]
+        a = (
+            rows[:batch_a_size],
+            torch.arange(batch_a_size + 1, device=counter.device),
+        )
+        b = (
+            rows[batch_a_size:],
+            torch.arange(batch_b_size + 1, device=counter.device),
+        )
 
         # Eval pipeline order (prefetch(i + 1) right after forward(i)), with the
         # cache reset (in-place checkpoint reload) while b is prefetched
@@ -518,17 +530,17 @@ class PrefetchPipelineLockTest(unittest.TestCase):
             torch.testing.assert_close(cc(*a), cc_ref(*a))
             cc.prefetch(*b)
             cc.reset_cache_states()
-            self.assertEqual(counter.sum().item(), WARP_SIZE // 2)  # b's locks
+            self.assertEqual(counter.sum().item(), batch_b_size)
             torch.testing.assert_close(cc(*b), cc_ref(*b))
             cc.prefetch(*a)
             self.assertTrue(torch.all(cc.lxu_cache_locations_list[-1] >= 0).item())
             torch.testing.assert_close(cc(*a), cc_ref(*a))
         self.assertTrue(torch.all(counter == 0).item())
 
-        # Training is unchanged: forward keeps the locks, backward releases them
+        # Training forward keeps the locks until backward.
         cc.prefetch(*b)
         output = cc(*b)
-        self.assertEqual(counter.sum().item(), WARP_SIZE // 2)
+        self.assertEqual(counter.sum().item(), batch_b_size)
         output.backward(torch.zeros_like(output))
         self.assertTrue(torch.all(counter == 0).item())
 
