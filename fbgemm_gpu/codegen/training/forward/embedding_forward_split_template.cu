@@ -887,11 +887,28 @@ batch_index_select_dim0_codegen_forward_cuda(
             // forward
             constexpr auto kMaxVecsPerThread = kFixedMaxVecsPerThread;
 
-            const auto grid = utils::cuda::cap_grid_dim_x(
+            auto grid = utils::cuda::cap_grid_dim_x(
               cuda_calc_xblock_count(total_B, kForwardMaxThreads / kThreadGroupSize),
               kForwardMaxThreads,
               at::cuda::getCurrentCUDAStream(),
               utils::cuda::BlockCapPolicy::Always);
+
+            {%- if not dense %}
+            // For the UVM case, the maximum number of thread blocks to launch is
+            // configurable via the FBGEMM_FORWARD_UVM_BLOCK_LIMIT env var. The
+            // kernel grid-strides over the workload, so capping the grid is
+            // correctness-preserving.
+            if (uvm_weights.numel() > 0) {
+              static const int32_t uvm_block_limit = [] {
+                const char* const value =
+                    std::getenv("FBGEMM_FORWARD_UVM_BLOCK_LIMIT");
+                return value != nullptr ? std::atoi(value) : 0;
+              }();
+              if (uvm_block_limit > 0) {
+                grid = min(grid, uvm_block_limit);
+              }
+            }
+            {%- endif %}
 
             {%- set pooled_tparams %}
                 <emb_t,
