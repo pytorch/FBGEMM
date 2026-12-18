@@ -2111,6 +2111,152 @@ class NBitFowardTest(NBitFowardTestCommon):
                     f"pruned rows are not zero on the cached table at D={D}",
                 )
 
+    @unittest.skipIf(*gpu_unavailable)
+    @given(
+        weights_ty=st.sampled_from([SparseType.INT4, SparseType.INT8]),
+        D=st.sampled_from([32, 130, 512]),
+        B=st.integers(min_value=8, max_value=32),
+        T=st.integers(min_value=10, max_value=20),
+        L=st.integers(min_value=10, max_value=100),
+        cache_algorithm=st.sampled_from([CacheAlgorithm.LRU, CacheAlgorithm.LFU]),
+        do_pruning=st.booleans(),
+        indices_dtype=st.sampled_from([torch.int32, torch.int64]),
+        output_dtype=st.sampled_from([SparseType.FP32, SparseType.FP16]),
+    )
+    @settings(
+        verbosity=VERBOSITY,
+        max_examples=MAX_EXAMPLES_LONG_RUNNING,
+        deadline=None,
+    )
+    def test_nbit_forward_gpu_nobag_cached(
+        self,
+        weights_ty: SparseType,
+        D: int,
+        B: int,
+        T: int,
+        L: int,
+        cache_algorithm: CacheAlgorithm,
+        do_pruning: bool,
+        indices_dtype: torch.dtype,
+        output_dtype: SparseType,
+    ) -> None:
+        """test_nbit_forward_gpu_seq_int4_cached with dequantised output, so
+        the dequantising nobag kernel reads rows from lxu_cache_weights."""
+        self.execute_nbit_forward_(
+            T,
+            D,
+            B,
+            log_E=4,
+            L=L,
+            weighted=False,
+            mixed=False,
+            pooling_mode=PoolingMode.NONE,
+            weights_ty=weights_ty,
+            use_cache=True,
+            cache_algorithm=cache_algorithm,
+            use_cpu=False,
+            use_array_for_index_remapping=True,
+            do_pruning=do_pruning,
+            mixed_weights_ty=False,
+            indices_dtype=indices_dtype,
+            output_dtype=output_dtype,
+        )
+
+    @unittest.skipIf(*gpu_unavailable)
+    @given(
+        weights_ty=st.sampled_from([SparseType.INT4, SparseType.INT8]),
+        output_dtype=st.sampled_from(
+            [SparseType.FP32, SparseType.FP16, SparseType.BF16]
+        ),
+        indices_dtype=st.sampled_from([torch.int32, torch.int64]),
+    )
+    @settings(verbosity=VERBOSITY, max_examples=MAX_EXAMPLES, deadline=None)
+    def test_nbit_forward_gpu_nobag_cache_matches_device_bytewise(
+        self,
+        weights_ty: SparseType,
+        output_dtype: SparseType,
+        indices_dtype: torch.dtype,
+    ) -> None:
+        """test_nbit_forward_gpu_seq_int4_cache_matches_device_bytewise for the
+        dequantising nobag kernel, with several bags of uneven length per
+        table.
+
+        The cache holds far fewer rows than the batch touches, so one forward
+        mixes hits with misses; both are asserted to occur. Pruned (-1) indices
+        must still come back as zero rows on a cached table.
+        """
+        T, B, E, max_L = 3, 4, 1000, 600
+        device = torch.accelerator.current_accelerator()
+
+        def storage_bytes(t: torch.Tensor) -> torch.Tensor:
+            flat = torch.empty(0, dtype=torch.uint8, device=t.device)
+            flat.set_(t.untyped_storage(), 0, (t.untyped_storage().nbytes(),))
+            return flat
+
+        def make_op(
+            location: EmbeddingLocation, D: int
+        ) -> IntNBitTableBatchedEmbeddingBagsCodegen:
+            return IntNBitTableBatchedEmbeddingBagsCodegen(
+                embedding_specs=[("", E, D, weights_ty, location) for _ in range(T)],
+                pooling_mode=PoolingMode.NONE,
+                output_dtype=output_dtype,
+                device="cuda",
+                cache_load_factor=0.05,
+            )
+
+        # 130 is not a multiple of 8, so it dispatches a different kernel
+        # instantiation.
+        for D in (32, 130):
+            with self.subTest(D=D):
+                ref_op = make_op(EmbeddingLocation.DEVICE, D)
+                ref_op.fill_random_weights()
+                cached_op = make_op(EmbeddingLocation.MANAGED_CACHING, D)
+                cached_op.initialize_weights()
+                for t in range(T):
+                    cached_op.split_embedding_weights(split_scale_shifts=False)[t][
+                        0
+                    ].copy_(
+                        ref_op.split_embedding_weights(split_scale_shifts=False)[t][0]
+                    )
+                cached_op.reset_cache_states()
+
+                lengths = torch.randint(0, max_L, (T * B,))
+                num_indices = int(lengths.sum().item())
+                indices = torch.randint(0, E, (num_indices,), dtype=indices_dtype)
+                pruned = torch.zeros(num_indices, dtype=torch.bool)
+                pruned[::5] = True
+                indices[pruned] = -1
+                offsets = torch.zeros(T * B + 1, dtype=indices_dtype)
+                offsets[1:] = torch.cumsum(lengths, dim=0)
+                indices_gpu = indices.to(device)
+                offsets_gpu = offsets.to(device)
+
+                ref_out = ref_op(indices_gpu, offsets_gpu)
+                cached_out = cached_op(indices_gpu, offsets_gpu)
+
+                locations = torch.ops.fbgemm.lxu_cache_lookup(
+                    torch.ops.fbgemm.linearize_cache_indices(
+                        cached_op.cache_hash_size_cumsum, indices_gpu, offsets_gpu
+                    ),
+                    cached_op.lxu_cache_state,
+                    cached_op.total_cache_hash_size,
+                ).cpu()
+                hit = locations[~pruned] != -1
+                self.assertGreater(int(hit.sum().item()), 0, "no cache hits")
+                self.assertGreater(int((~hit).sum().item()), 0, "no cache misses")
+
+                self.assertEqual(cached_out.shape, (num_indices, D))
+                cached_bytes = storage_bytes(cached_out.cpu())
+                self.assertTrue(
+                    torch.equal(cached_bytes, storage_bytes(ref_out.cpu())),
+                    f"cached and device {output_dtype.name} outputs differ "
+                    f"bytewise at D={D}",
+                )
+                self.assertTrue(
+                    torch.all(cached_bytes.view(num_indices, -1)[pruned] == 0),
+                    f"pruned rows are not zero on the cached table at D={D}",
+                )
+
     def test_nbit_forward_cpu_seq_rejects_index_at_row_count(self) -> None:
         """The sequence gather rejects an index equal to the table's row count.
 
