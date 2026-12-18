@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -21,6 +22,8 @@
 #include <utility>
 
 #include <c10/util/irange.h>
+#include <folly/Synchronized.h>
+#include <folly/container/F14Map.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Collect.h>
 #include <folly/coro/Task.h>
@@ -59,6 +62,7 @@ const std::vector<std::string> rocks_db_mem_properties = {
 };
 
 class EmbeddingRocksDB;
+struct PublishCheckpointReaderGate;
 using snapshot_ptr_t = const rocksdb::Snapshot*;
 // @lint-ignore CLANGTIDY cppcoreguidelines-special-member-functions
 class SnapshotHandle {
@@ -1326,6 +1330,9 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
   }
   ///@}
 
+  std::string create_publish_checkpoint();
+  void delete_publish_checkpoint(const std::string& uuid);
+
   std::string create_checkpoint(int64_t global_step) {
     const auto num_ckpts = checkpoints_.size();
     if (num_ckpts > 0) {
@@ -2434,6 +2441,24 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
   std::vector<std::string> paths_;
   bool use_default_ssd_path_;
 
+  // Only the publish owner may remove these directories. An unreadable entry
+  // is retained if rollback or deletion could not remove all its roots.
+  struct PublishCheckpoint {
+    std::vector<std::filesystem::path> owned_roots;
+    std::vector<std::string> shard_paths;
+    std::shared_ptr<PublishCheckpointReaderGate> reader_gate;
+    bool readable{false};
+  };
+
+  friend class KVTensorWrapper;
+  std::vector<std::string> get_publish_checkpoint_paths(
+      const std::string& uuid) const;
+  static std::error_code remove_publish_checkpoint_roots(
+      PublishCheckpoint& checkpoint);
+
+  folly::Synchronized<folly::F14FastMap<std::string, PublishCheckpoint>>
+      publish_checkpoints_;
+
   // rocksdb checkpoint is used to create an on disk database to support
   // cross process read-only access
   std::unordered_map<std::string, std::unique_ptr<CheckpointHandle>>
@@ -2482,7 +2507,10 @@ class ReadOnlyEmbeddingKVDB : public torch::jit::CustomClassHolder {
       int64_t max_D,
       int64_t cache_size = 0,
       bool is_plain_kv = false)
-      : max_D_(max_D), is_plain_kv_(is_plain_kv) {
+      : publish_reader_leases_(
+            acquire_publish_reader_leases(rdb_shard_checkpoint_paths)),
+        max_D_(max_D),
+        is_plain_kv_(is_plain_kv) {
     class Int64Comparator : public rocksdb::Comparator {
      public:
       const char* Name() const override {
@@ -2572,10 +2600,10 @@ class ReadOnlyEmbeddingKVDB : public torch::jit::CustomClassHolder {
     rdb_shard_checkpoint_paths_ = rdb_shard_checkpoint_paths;
     std::string all_shards_path = "";
     for (auto i = 0; i < num_shards; ++i) {
-      rocksdb::DB* db;
+      rocksdb::DB* db = nullptr;
       all_shards_path += rdb_shard_checkpoint_paths[i] + ", ";
       LOG(INFO) << "paths: " << all_shards_path;
-      rocksdb::Status s = facebook::fb_rocksdb::openReadOnlyRocksDB(
+      const auto status = facebook::fb_rocksdb::openReadOnlyRocksDB(
           options,
           rdb_shard_checkpoint_paths[i],
           &db,
@@ -2583,9 +2611,9 @@ class ReadOnlyEmbeddingKVDB : public torch::jit::CustomClassHolder {
           false,
           facebook::fb_rocksdb::getDefaultProfileOptions(),
           db_monitor_options);
-      CHECK(s.ok()) << "Failed to open checkpoint db for read only, error: "
-                    << s.ToString();
-      dbs_.emplace_back(db);
+      std::unique_ptr<rocksdb::DB> opened(db);
+      check_checkpoint_open_status(rdb_shard_checkpoint_paths[i], status);
+      dbs_.push_back(std::move(opened));
     }
     LOG(INFO) << "TBE uuid: " << tbe_uuid_
               << ", rocksdb shards paths: " << all_shards_path;
@@ -2627,14 +2655,7 @@ class ReadOnlyEmbeddingKVDB : public torch::jit::CustomClassHolder {
         .get();
   }
 
-  void delete_rocksdb_checkpoint_dir() {
-    std::lock_guard<std::mutex> lock(checkpoint_delete_mutex_);
-    for (const auto shard : c10::irange(dbs_.size())) {
-      LOG(INFO) << "removing checkpoint directories: "
-                << rdb_shard_checkpoint_paths_[shard];
-      kv_db_utils::remove_dir(rdb_shard_checkpoint_paths_[shard]);
-    }
-  }
+  void delete_rocksdb_checkpoint_dir();
 
   int64_t get_max_D() {
     return max_D_;
@@ -2880,6 +2901,15 @@ class ReadOnlyEmbeddingKVDB : public torch::jit::CustomClassHolder {
         });
   }
 
+  using PublishReaderLeases =
+      std::vector<std::shared_ptr<const PublishCheckpointReaderGate>>;
+  static PublishReaderLeases acquire_publish_reader_leases(
+      const std::vector<std::string>& paths);
+  static void check_checkpoint_open_status(
+      const std::string& path,
+      const rocksdb::Status& status);
+  // Release leases only after the executor and all RocksDB readers close.
+  PublishReaderLeases publish_reader_leases_;
   std::vector<std::unique_ptr<rocksdb::DB>> dbs_;
   std::unique_ptr<folly::CPUThreadPoolExecutor> executor_;
   rocksdb::ReadOptions ro_{};

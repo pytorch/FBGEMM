@@ -109,6 +109,9 @@ class KVTensorWrapper : public torch::jit::CustomClassHolder {
   void set_embedding_rocks_dp_wrapper(
       c10::intrusive_ptr<EmbeddingRocksDBWrapper> db);
 
+  // Bind a publish-only checkpoint on the already attached RocksDB.
+  void set_publish_checkpoint_uuid(std::string uuid);
+
   /// @brief if the backend storage is DramKV, use this function
   /// to set db_ inside KVTensorWrapper
   /// this function should be called right after KVTensorWrapper
@@ -172,6 +175,14 @@ class KVTensorWrapper : public torch::jit::CustomClassHolder {
       std::shared_ptr<kv_db::EmbeddingKVDB> db);
 
  private:
+  struct CheckpointMetadata {
+    std::string uuid;
+    std::vector<std::string> paths;
+  };
+
+  std::optional<CheckpointMetadata> resolve_checkpoint(
+      const EmbeddingRocksDB& db) const;
+
   // fp16_publish_view()'s preconditions: complete raw whole rows.
   bool has_raw_publish_rows() const;
 
@@ -200,6 +211,7 @@ class KVTensorWrapper : public torch::jit::CustomClassHolder {
   int64_t width_offset_;
   mutable std::mutex mtx;
   c10::intrusive_ptr<RocksdbCheckpointHandleWrapper> checkpoint_handle_;
+  std::optional<std::string> publish_checkpoint_uuid_;
   //   Used for initializting a readonly rocksdb instance, that we will used for
   //   cross process async read
   std::shared_ptr<ReadOnlyEmbeddingKVDB> readonly_db_;
