@@ -140,16 +140,24 @@ void benchmark(
       static_cast<int>(sizeof(T) * 8)};
   std::vector<T> expected(elements), output(elements);
   Quantize<T>(widened.data(), expected.data(), elements, qparams);
+  const auto resetOutput = [&] {
+    // Every unwritten element must differ from its reference value.
+    for (size_t i = 0; i < expected.size(); ++i) {
+      output[i] = expected[i] == 0 ? 1 : 0;
+    }
+  };
   for (const int threads : {1, 8}) {
     std::vector<Method> order{
         Method::FloatInput, Method::Scratch64KiB, Method::DirectHalf};
     for (const auto method : order) {
+      resetOutput();
       run(method, source, widened, output, qparams, threads);
       if (output != expected)
         throw std::runtime_error("Warmup parity failed");
     }
     for (int repetition = 0; repetition < repetitions; ++repetition) {
       for (const auto method : order) {
+        resetOutput();
         const auto start = std::chrono::steady_clock::now();
         run(method, source, widened, output, qparams, threads);
         const double seconds = std::chrono::duration<double>(
