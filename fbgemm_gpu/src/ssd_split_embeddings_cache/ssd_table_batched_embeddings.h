@@ -74,7 +74,7 @@ class SnapshotHandle {
  private:
   friend class EmbeddingRocksDB;
 
-  EmbeddingRocksDB* db_;
+  [[maybe_unused]] EmbeddingRocksDB* db_;
   std::vector<snapshot_ptr_t> shard_snapshots_;
   // Assigned once per store from a counter, never reused. The handle's
   // address cannot serve as an identity: after a release the allocator may
@@ -112,7 +112,7 @@ class SnapshotReadGuard : public kv_db::ReadGuard {
   }
 
  private:
-  EmbeddingRocksDB* db_;
+  [[maybe_unused]] EmbeddingRocksDB* db_;
   const SnapshotHandle* handle_;
 }; // class SnapshotReadGuard
 
@@ -131,7 +131,7 @@ class CheckpointHandle {
  private:
   friend class EmbeddingRocksDB;
 
-  EmbeddingRocksDB* db_;
+  [[maybe_unused]] EmbeddingRocksDB* db_;
   std::string ckpt_uuid_;
   std::vector<std::string> shard_checkpoints_;
 }; // class CheckpointHandle
@@ -422,8 +422,9 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
           << " snapshots have not been released when db is closing. Releasing them now.";
     }
     snapshots_.clear();
-    for (auto shard = 0; shard < dbs_.size(); ++shard) {
-      if (shard < metadata_cf_handles_.size() && metadata_cf_handles_[shard]) {
+    for (int shard = 0; std::cmp_less(shard, dbs_.size()); ++shard) {
+      if (std::cmp_less(shard, metadata_cf_handles_.size()) &&
+          metadata_cf_handles_[shard]) {
         dbs_[shard]->DestroyColumnFamilyHandle(metadata_cf_handles_[shard]);
         LOG(INFO) << "deleting metadata column family handle";
       }
@@ -672,7 +673,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
 
     std::vector<folly::Future<folly::Unit>> futures;
     futures.reserve(dbs_.size());
-    for (auto shard = 0; shard < dbs_.size(); ++shard) {
+    for (int shard = 0; std::cmp_less(shard, dbs_.size()); ++shard) {
       auto f =
           folly::via(executor_.get())
               .thenValue([=, this, &indices, &metadata](folly::Unit) {
@@ -695,7 +696,8 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
                                 continue;
                               }
                               if (kv_db_utils::hash_shard(
-                                      indices_acc[i], dbs_.size()) != shard) {
+                                      indices_acc[i], dbs_.size()) !=
+                                  static_cast<size_t>(shard)) {
                                 continue;
                               }
                               batch.Put(
@@ -814,7 +816,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
     }
 
     std::vector<folly::Future<folly::Unit>> futures;
-    for (auto shard = 0; shard < dbs_.size(); ++shard) {
+    for (int shard = 0; std::cmp_less(shard, dbs_.size()); ++shard) {
       auto f =
           folly::via(executor_.get())
               .thenValue([=, this, &indices, &output](folly::Unit) {
@@ -833,7 +835,8 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
                           continue;
                         }
                         if (kv_db_utils::hash_shard(
-                                indices_ptr[i], dbs_.size()) != shard) {
+                                indices_ptr[i], dbs_.size()) !=
+                            static_cast<size_t>(shard)) {
                           continue;
                         }
                         key_indices.push_back(i);
@@ -926,7 +929,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
         ? *(count.data_ptr<int64_t>())
         : *(count.data_ptr<int32_t>());
 
-    for (auto shard = 0; shard < dbs_.size(); ++shard) {
+    for (int shard = 0; std::cmp_less(shard, dbs_.size()); ++shard) {
       auto f =
           folly::via(executor_.get())
               .thenValue([=, this, &indices, &weights](folly::Unit) {
@@ -960,7 +963,8 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
                                   continue;
                                 }
                                 if (kv_db_utils::hash_shard(
-                                        indices_acc[i], dbs_.size()) != shard) {
+                                        indices_acc[i], dbs_.size()) !=
+                                    static_cast<size_t>(shard)) {
                                   continue;
                                 }
                                 ++shard_rows_written;
@@ -1469,7 +1473,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
     }
 
     // parallel loop through all db shards by iterating from start id to end id
-    for (auto shard = 0; shard < dbs_.size(); ++shard) {
+    for (int shard = 0; std::cmp_less(shard, dbs_.size()); ++shard) {
       // Get a snapshot for the shard
       snapshot_ptr_t snapshot = snapshot_handle == nullptr
           ? nullptr
@@ -1564,7 +1568,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
     auto* found_ptr = found.mutable_data_ptr<bool>();
 
     std::vector<folly::Future<folly::Unit>> futures;
-    for (auto shard = 0; shard < dbs_.size(); ++shard) {
+    for (int shard = 0; std::cmp_less(shard, dbs_.size()); ++shard) {
       snapshot_ptr_t snapshot = snapshot_handle == nullptr
           ? nullptr
           : snapshot_handle->get_snapshot_for_shard(shard);
@@ -1577,7 +1581,8 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
           if (idx_ptr[i] < 0) {
             continue;
           }
-          if (kv_db_utils::hash_shard(idx_ptr[i], dbs_.size()) != shard) {
+          if (kv_db_utils::hash_shard(idx_ptr[i], dbs_.size()) !=
+              static_cast<size_t>(shard)) {
             continue;
           }
           key_pos.push_back(i);
@@ -1699,7 +1704,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
   void toggle_compaction(bool enable) {
     int max_retries = 10;
     std::vector<folly::Future<bool>> futures;
-    for (auto shard = 0; shard < dbs_.size(); ++shard) {
+    for (int shard = 0; std::cmp_less(shard, dbs_.size()); ++shard) {
       auto f =
           folly::via(executor_.get()).thenValue([=, this](folly::Unit) -> bool {
             for (int attempt = 0; attempt < max_retries; ++attempt) {
@@ -1834,7 +1839,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
   }
 
   void flush_if_necessary(const int64_t timestep) {
-    for (int64_t i = 0; i < dbs_.size(); i++) {
+    for (size_t i = 0; i < dbs_.size(); i++) {
       if (shard_flush_compaction_deadlines_[i] == timestep) {
         rocksdb::FlushOptions fo;
         fo.wait = false;
@@ -1844,7 +1849,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
           done_staggered_flushes_ = true;
           int64_t period_per_shard = compaction_period_ / dbs_.size();
           int64_t offset = memtable_flush_offset_ + compaction_period_;
-          for (int64_t j = 0; j < dbs_.size(); j++) {
+          for (size_t j = 0; j < dbs_.size(); j++) {
             shard_flush_compaction_deadlines_[j] =
                 offset + (j * period_per_shard);
           }
@@ -1854,7 +1859,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
   }
 
   void compact_if_necessary(const int64_t timestep) {
-    for (int64_t i = 0; i < dbs_.size(); i++) {
+    for (size_t i = 0; i < dbs_.size(); i++) {
       if (shard_flush_compaction_deadlines_[i] == timestep) {
         rocksdb::ColumnFamilyMetaData meta;
         dbs_[i]->GetColumnFamilyMetaData(&meta);
@@ -1873,7 +1878,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
       return max_D_;
     }
     auto index = *reinterpret_cast<const int64_t*>(index_slice.data());
-    for (int i = 0; i < sub_table_hash_cumsum_.size(); i++) {
+    for (size_t i = 0; i < sub_table_hash_cumsum_.size(); i++) {
       if (index < sub_table_hash_cumsum_[i]) {
         return sub_table_dims_[i];
       }
@@ -1972,7 +1977,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
         metadata_statuses.data(),
         /*sorted_input=*/true);
 
-    for (auto j = 0; j < keys.size(); ++j) {
+    for (size_t j = 0; j < keys.size(); ++j) {
       auto row_index = key_indices[j];
       auto* row_ptr = &(weights_data_ptr[row_index * row_width]);
       std::memset(row_ptr, 0, row_width * sizeof(VALUE_T));
@@ -2072,7 +2077,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
     auto it = dbs_[shard_id]->NewIterator(iterator_ro, cfs[0]);
 
     it->Seek(keys[0]);
-    for (auto j = 0; j < keys.size(); ++j) {
+    for (size_t j = 0; j < keys.size(); ++j) {
       int64_t i = key_indices[j];
       if (!it->Valid()) {
         CHECK(it->status().ok());
@@ -2147,7 +2152,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
         values.data(),
         statuses.data(),
         /*sorted_input=*/true);
-    for (auto j = 0; j < keys.size(); ++j) {
+    for (size_t j = 0; j < keys.size(); ++j) {
       const auto& s = statuses[j];
       int64_t i = key_indices[j];
       const auto& value = values[j];
@@ -2218,7 +2223,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
     }
     CHECK_EQ(copy_width, D);
 
-    for (auto shard = 0; shard < dbs_.size(); ++shard) {
+    for (int shard = 0; std::cmp_less(shard, dbs_.size()); ++shard) {
       // Get a snapshot for the shard
       snapshot_ptr_t snapshot = snapshot_handle == nullptr
           ? nullptr
@@ -2264,7 +2269,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
                               }
                               if (kv_db_utils::hash_shard(
                                       indices_data_ptr[i], dbs_.size()) !=
-                                  shard) {
+                                  static_cast<size_t>(shard)) {
                                 continue;
                               }
                               key_indices.push_back(i);
@@ -2421,7 +2426,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
   std::atomic<bool> read_snapshot_ever_installed_{false};
   int64_t max_D_;
   int64_t metadata_dim_{0};
-  int64_t elem_size_;
+  [[maybe_unused]] int64_t elem_size_;
   std::vector<int64_t> sub_table_dims_;
   std::vector<int64_t> sub_table_hash_cumsum_;
   std::string tbe_uuid_;
@@ -2460,7 +2465,7 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
   bool disable_random_init_;
 
   mutable std::mutex checkpoint_delete_mutex_;
-  bool checkpoint_deleted_ = false;
+  [[maybe_unused]] bool checkpoint_deleted_ = false;
 }; // class EmbeddingRocksDB
 
 /// @ingroup embedding-ssd
@@ -2687,7 +2692,7 @@ class ReadOnlyEmbeddingKVDB : public torch::jit::CustomClassHolder {
     int64_t missing_keys = 0;
     int64_t first_missing_key = 0;
     bool has_missing_key = false;
-    for (auto j = 0; j < keys.size(); ++j) {
+    for (size_t j = 0; j < keys.size(); ++j) {
       int64_t i = key_indices[j];
       const rocksdb::Slice& expected_key = keys[j];
       if (!it->Valid() || it->key().compare(expected_key) != 0) {
@@ -2784,7 +2789,7 @@ class ReadOnlyEmbeddingKVDB : public torch::jit::CustomClassHolder {
         ? *(count.data_ptr<int64_t>())
         : *(count.data_ptr<int32_t>());
 
-    for (auto shard = 0; shard < dbs_.size(); ++shard) {
+    for (int shard = 0; std::cmp_less(shard, dbs_.size()); ++shard) {
       // Get a snapshot for the shard
       auto local_ro = ro_;
       auto f =
@@ -2821,7 +2826,7 @@ class ReadOnlyEmbeddingKVDB : public torch::jit::CustomClassHolder {
                               }
                               if (kv_db_utils::hash_shard(
                                       indices_data_ptr[i], dbs_.size()) !=
-                                  shard) {
+                                  static_cast<size_t>(shard)) {
                                 continue;
                               }
                               key_indices.push_back(i);
@@ -2881,12 +2886,12 @@ class ReadOnlyEmbeddingKVDB : public torch::jit::CustomClassHolder {
   int64_t max_D_;
   const bool is_plain_kv_;
   int64_t num_threads_;
-  int64_t elem_size_;
+  [[maybe_unused]] int64_t elem_size_;
   std::string tbe_uuid_;
   std::vector<std::string> rdb_shard_checkpoint_paths_;
 
   mutable std::mutex checkpoint_delete_mutex_;
-  bool checkpoint_deleted_ = false;
+  [[maybe_unused]] bool checkpoint_deleted_ = false;
 }; // class ReadOnlyEmbeddingKVDB
 
 } // namespace ssd

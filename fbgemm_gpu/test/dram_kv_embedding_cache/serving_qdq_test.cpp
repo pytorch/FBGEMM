@@ -4206,7 +4206,8 @@ TEST(Int8StorageTest, Int8RowsUseFewerBytes) {
   for (int shard = 0; shard < kNumShards; ++shard) {
     auto map = index.by(shard).wlock();
     for (int64_t key = 0; key < kRows; ++key) {
-      if (kv_db_utils::hash_shard(key, kNumShards) == shard) {
+      if (kv_db_utils::hash_shard(key, kNumShards) ==
+          static_cast<size_t>(shard)) {
         map->emplace(key, nullptr);
       }
     }

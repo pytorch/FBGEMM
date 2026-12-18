@@ -19,6 +19,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
+#include <utility>
 
 #include "dram_kv_embedding_cache.h"
 
@@ -931,7 +932,7 @@ class DramSsdKVEmbeddingCache : public EmbeddingKVDB {
     auto state = writeback_state_.lock();
     writeback_cv_.wait(state.as_lock(), [this, &state] {
       return !writeback_running_.load() || state->flush_in_progress ||
-          state->pending.size() < writeback_queue_size_;
+          std::cmp_less(state->pending.size(), writeback_queue_size_);
     });
     if (!writeback_running_.load()) {
       writeback_failed_.store(true);

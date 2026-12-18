@@ -210,11 +210,19 @@ function(fbgemm_get_warning_flags)
   set(_cc_suppressions_clang_ge18
     -Wno-vla-cxx-extension)
 
-  # Full clang-shaped suppression set, assembled unconditionally so it is
-  # available even when the HOST compiler is GCC. Used only for the hipcc list.
+  set(_cc_suppressions_clang_ge21
+    -Wno-error=nontrivial-memcall
+    -Wno-error=uninitialized-const-pointer)
+
+  # The HIP suppression set follows the HIP compiler version independently of
+  # the host compiler. This also applies when the host compiler is GCC.
   set(_cc_suppressions_clang
     ${_cc_suppressions_clang_base}
     ${_cc_suppressions_clang_ge18})
+
+  if(CMAKE_HIP_COMPILER_VERSION VERSION_GREATER_EQUAL 21.0.0)
+    list(APPEND _cc_suppressions_clang ${_cc_suppressions_clang_ge21})
+  endif()
 
   # Host-compiler-conditional suppression set for the CXX path. The version gates
   # are preserved exactly as before this refactor.
@@ -229,6 +237,10 @@ function(fbgemm_get_warning_flags)
 
     if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 18.0.0)
       list(APPEND _cc_suppressions ${_cc_suppressions_clang_ge18})
+    endif()
+
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 21.0.0)
+      list(APPEND _cc_suppressions ${_cc_suppressions_clang_ge21})
     endif()
 
   endif()

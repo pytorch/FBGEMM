@@ -253,6 +253,10 @@ set(fbgemm_thirdparty_include_directories
   ${THIRDPARTY}/json/include
   ${NCCL_INCLUDE_DIRS})
 
+if(FBGEMM_BUILD_VARIANT STREQUAL BUILD_VARIANT_CUDA AND FBGEMM_CCCL_INCLUDE_DIR)
+  list(APPEND fbgemm_thirdparty_include_directories ${FBGEMM_CCCL_INCLUDE_DIR})
+endif()
+
 
 ################################################################################
 # Build Library Dependencies
