@@ -24,6 +24,8 @@
 #include <thrift/lib/cpp2/protocol/CompactProtocol.h>
 #include <thrift/lib/cpp2/protocol/Serializer.h>
 #include <torch/script.h>
+#include <algorithm>
+#include <utility>
 #include "common/time/Time.h"
 
 #include "../ssd_split_embeddings_cache/initializer.h"
@@ -745,8 +747,10 @@ class DramKVInferenceEmbedding
       }
       case EvictTriggerMode::MEM_UTIL: {
         auto mem_util = get_map_used_memsize_in_bytes() / (1024 * 1024 * 1024);
-        if (mem_util >
-            feature_evict_config_.value()->mem_util_threshold_in_GB_.value()) {
+        if (std::cmp_greater(
+                mem_util,
+                feature_evict_config_.value()
+                    ->mem_util_threshold_in_GB_.value())) {
           trigger_feature_evict();
         }
         break;

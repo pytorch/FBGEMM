@@ -13,6 +13,7 @@
 #include <torch/custom_class.h>
 #include <torch/library.h>
 #include <mutex>
+#include <utility>
 #include "../dram_kv_embedding_cache/dram_kv_embedding_cache_wrapper.h"
 #include "../dram_kv_embedding_cache/dram_ssd_kv_embedding_cache_wrapper.h"
 #include "./ssd_table_batched_embeddings.h"
@@ -400,7 +401,8 @@ inline void replace_weights_id(
       weights.size(0) == linearized_ids.numel(),
       "weights and linearized_ids must have the same number of rows");
   TORCH_CHECK(
-      weights.size(1) * weights.element_size() >= sizeof(int64_t),
+      std::cmp_greater_equal(
+          weights.size(1) * weights.element_size(), sizeof(int64_t)),
       "each weights row must have at least 8 bytes for the ID header");
   TORCH_CHECK(
       sizeof(int64_t) % weights.element_size() == 0,
@@ -450,7 +452,8 @@ inline at::Tensor rows_present_in_checkpoint(
 inline at::Tensor ids_in_checkpoint(const at::Tensor& weights) {
   TORCH_CHECK(weights.is_contiguous(), "checkpoint rows must be contiguous");
   TORCH_CHECK(
-      weights.size(1) * weights.element_size() >= sizeof(int64_t),
+      std::cmp_greater_equal(
+          weights.size(1) * weights.element_size(), sizeof(int64_t)),
       "each checkpoint row must contain the 8-byte ID header");
   TORCH_CHECK(
       sizeof(int64_t) % weights.element_size() == 0,
@@ -557,7 +560,7 @@ SnapshotHandle::SnapshotHandle(EmbeddingRocksDB* db) : db_(db) {
 }
 
 SnapshotHandle::~SnapshotHandle() {
-  for (auto shard = 0; shard < db_->dbs_.size(); ++shard) {
+  for (size_t shard = 0; shard < db_->dbs_.size(); ++shard) {
     snapshot_ptr_t snapshot = shard_snapshots_[shard];
     CHECK(snapshot != nullptr) << "Unexpected nullptr for snapshot " << shard;
     db_->dbs_[shard]->ReleaseSnapshot(snapshot);
@@ -715,10 +718,10 @@ std::vector<std::string> KVTensorWrapper::get_kvtensor_serializable_metadata()
     const {
   std::vector<std::string> metadata;
   std::vector<std::string> checkpoint_paths;
-  std::string tbe_uuid;
-  int64_t num_shards;
-  int64_t num_threads;
-  int64_t max_D;
+  std::string checkpoint_tbe_uuid;
+  int64_t checkpoint_num_shards;
+  int64_t checkpoint_num_threads;
+  int64_t checkpoint_max_D;
   std::string checkpoint_uuid_str;
 
   auto* db = dynamic_cast<EmbeddingRocksDB*>(db_.get());
@@ -728,17 +731,17 @@ std::vector<std::string> KVTensorWrapper::get_kvtensor_serializable_metadata()
       return metadata;
     }
     checkpoint_paths = db->get_checkpoints(checkpoint_handle_->uuid);
-    tbe_uuid = db->get_tbe_uuid();
-    num_shards = db->num_shards();
-    num_threads = db->num_threads();
-    max_D = db->get_max_D();
+    checkpoint_tbe_uuid = db->get_tbe_uuid();
+    checkpoint_num_shards = db->num_shards();
+    checkpoint_num_threads = db->num_threads();
+    checkpoint_max_D = db->get_max_D();
     checkpoint_uuid_str = checkpoint_handle_->uuid;
   } else if (readonly_db_ != nullptr) {
     checkpoint_paths = readonly_db_->get_rdb_shard_checkpoint_paths();
-    tbe_uuid = readonly_db_->get_tbe_uuid();
-    num_shards = readonly_db_->num_shards();
-    num_threads = readonly_db_->num_threads();
-    max_D = readonly_db_->get_max_D();
+    checkpoint_tbe_uuid = readonly_db_->get_tbe_uuid();
+    checkpoint_num_shards = readonly_db_->num_shards();
+    checkpoint_num_threads = readonly_db_->num_threads();
+    checkpoint_max_D = readonly_db_->get_max_D();
     checkpoint_uuid_str = checkpoint_uuid;
   } else {
     // No valid db, return empty metadata
@@ -748,10 +751,10 @@ std::vector<std::string> KVTensorWrapper::get_kvtensor_serializable_metadata()
   for (const auto& path : checkpoint_paths) {
     metadata.push_back(path);
   }
-  metadata.push_back(tbe_uuid);
-  metadata.push_back(std::to_string(num_shards));
-  metadata.push_back(std::to_string(num_threads));
-  metadata.push_back(std::to_string(max_D));
+  metadata.push_back(checkpoint_tbe_uuid);
+  metadata.push_back(std::to_string(checkpoint_num_shards));
+  metadata.push_back(std::to_string(checkpoint_num_threads));
+  metadata.push_back(std::to_string(checkpoint_max_D));
   metadata.push_back(std::to_string(row_offset_));
   CHECK_EQ(shape_.size(), 2);
   metadata.push_back(std::to_string(shape_[0]));
@@ -774,7 +777,7 @@ std::string KVTensorWrapper::logs() const {
     // EmbeddingKVDB class which is inherited by the EmbeddingRocksDB class
     auto* db = dynamic_cast<EmbeddingRocksDB*>(db_.get());
     auto ckpts = db->get_checkpoints(checkpoint_handle_->uuid);
-    for (int i = 0; i < ckpts.size(); i++) {
+    for (size_t i = 0; i < ckpts.size(); i++) {
       ss << "  shard:" << i << ", ckpt_path:" << ckpts[i] << '\n';
     }
     ss << "  tbe_uuid: " << db->get_tbe_uuid() << '\n';
@@ -790,9 +793,9 @@ std::string KVTensorWrapper::logs() const {
     CHECK(readonly_db_) << "ro_rdb logs, ro_rdb must be valid";
     ss << "from ckpt paths: " << '\n';
     auto* db = dynamic_cast<ReadOnlyEmbeddingKVDB*>(readonly_db_.get());
-    auto rdb_shard_checkpoint_paths = db->get_rdb_shard_checkpoint_paths();
-    for (int i = 0; i < rdb_shard_checkpoint_paths.size(); i++) {
-      ss << "  shard:" << i << ", ckpt_path:" << rdb_shard_checkpoint_paths[i]
+    auto readonly_checkpoint_paths = db->get_rdb_shard_checkpoint_paths();
+    for (size_t i = 0; i < readonly_checkpoint_paths.size(); i++) {
+      ss << "  shard:" << i << ", ckpt_path:" << readonly_checkpoint_paths[i]
          << '\n';
     }
     ss << "  tbe_uuid: " << db->get_tbe_uuid() << '\n';

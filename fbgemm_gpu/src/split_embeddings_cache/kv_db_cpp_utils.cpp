@@ -115,7 +115,7 @@ std::tuple<at::Tensor, at::Tensor> get_bucket_sorted_indices_and_bucket_tensor(
 
   auto num_executors = executors->numThreads();
   std::vector<folly::Future<folly::Unit>> futures;
-  for (int64_t i = 0; i < num_executors; ++i) {
+  for (size_t i = 0; i < num_executors; ++i) {
     auto f = folly::via(executors.get()).thenValue([&, i](folly::Unit) {
       for (int64_t j = 0; j < num_indices; j++) {
         auto bucket_id = _get_bucket_id(

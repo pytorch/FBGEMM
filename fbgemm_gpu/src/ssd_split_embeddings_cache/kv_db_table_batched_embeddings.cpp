@@ -746,7 +746,7 @@ std::shared_ptr<CacheContext> EmbeddingKVDB::get_cache(
 
     std::vector<folly::Future<folly::Unit>> futures;
     std::vector<std::vector<int>> row_ids_per_shard(num_shards);
-    for (int i = 0; i < num_shards; i++) {
+    for (size_t i = 0; i < num_shards; i++) {
       row_ids_per_shard[i].reserve(num_lookups / num_shards * 2);
     }
     for (uint32_t row_id = 0; row_id < num_lookups; ++row_id) {
@@ -846,7 +846,7 @@ EmbeddingKVDB::set_cache(
     // std::vector<folly::coro::TaskWithExecutor<void>> tasks;
     std::vector<std::vector<int>> row_ids_per_shard(num_shards);
 
-    for (int i = 0; i < num_shards; i++) {
+    for (size_t i = 0; i < num_shards; i++) {
       row_ids_per_shard[i].reserve(num_lookups / num_shards * 2);
     }
     for (uint32_t row_id = 0; row_id < num_lookups; ++row_id) {
@@ -907,7 +907,7 @@ folly::SemiFuture<std::vector<folly::Unit>> EmbeddingKVDB::cache_memcpy(
         for (uint32_t shard_id = 0; shard_id < num_shards; ++shard_id) {
           auto f =
               folly::via(executor_tp_.get()).thenValue([=, this](folly::Unit) {
-                for (int row_id = 0; row_id < cached_addr_list.size();
+                for (size_t row_id = 0; row_id < cached_addr_list.size();
                      row_id++) {
                   if (row_id % num_shards != shard_id) {
                     continue;

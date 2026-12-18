@@ -1242,11 +1242,11 @@ TEST(FeatureEvictTest, EdgeCase_PauseOnLastIter) {
       std::this_thread::sleep_for(std::chrono::microseconds(5));
     }
     std::vector<int> shard_ids;
-    for (int j = 0; j < feature_evict->last_iter_shards_.size(); ++j) {
+    for (size_t j = 0; j < feature_evict->last_iter_shards_.size(); ++j) {
       if (!feature_evict->last_iter_shards_[j]->load()) {
         continue;
       }
-      auto shard_id = j;
+      auto shard_id = static_cast<int>(j);
       shard_ids.push_back(shard_id);
       EXPECT_EQ(
           feature_evict->block_cursors_[shard_id],
@@ -1528,7 +1528,7 @@ TEST(FeatureEvictTest, WritebackCallbackNonDirtyBlocks) {
 
   // Set writeback callback — should never be called
   feature_evict->set_writeback_callback(
-      [&](std::vector<std::pair<int64_t, std::string>> batch) {
+      [&](std::vector<std::pair<int64_t, std::string>>) {
         callback_invoked = true;
       });
 
@@ -1701,7 +1701,7 @@ TEST(FeatureEvictTest, WritebackDisabledByFlag) {
 
   // Set writeback callback — should never be called because flag is false
   feature_evict->set_writeback_callback(
-      [&](std::vector<std::pair<int64_t, std::string>> batch) {
+      [&](std::vector<std::pair<int64_t, std::string>>) {
         callback_invoked = true;
       });
 

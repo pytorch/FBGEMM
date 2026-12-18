@@ -2259,12 +2259,12 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     auto shardid_to_indexes = shard_input(indices, count);
     std::vector<folly::Future<WriteStats>> futures;
     futures.reserve(shardid_to_indexes.size());
-    for (auto& [shard_id, indexes] : shardid_to_indexes) {
+    for (auto& [shard_id, shard_indexes] : shardid_to_indexes) {
       futures.emplace_back(
           folly::via(executor_.get())
               .thenValue([this,
                           shard_id,
-                          indexes = std::move(indexes),
+                          indexes = std::move(shard_indexes),
                           &indices,
                           &weights,
                           &init_scores,
@@ -4544,12 +4544,12 @@ class DramKVEmbeddingCache : public kv_db::EmbeddingKVDB {
     auto by_shard = shard_input(indices, count);
     futures.reserve(by_shard.size());
     size_t num_sharded = 0;
-    for (auto& [shard_id, positions] : by_shard) {
-      num_sharded += positions.size();
+    for (auto& [shard_id, shard_positions] : by_shard) {
+      num_sharded += shard_positions.size();
       futures.push_back(
           folly::via(
               executor_.get(),
-              [read_shard, shard_id, positions = std::move(positions)] {
+              [read_shard, shard_id, positions = std::move(shard_positions)] {
                 return read_shard(shard_id, positions.data(), positions.size());
               }));
     }

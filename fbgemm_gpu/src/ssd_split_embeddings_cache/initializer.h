@@ -46,7 +46,7 @@ class Initializer {
         torch::nn::init::uniform_(
             row_storage_, uniform_init_lower, uniform_init_upper);
       }
-      for (auto i = 0; i < kRowInitBufferSize; ++i) {
+      for (size_t i = 0; i < kRowInitBufferSize; ++i) {
         producer_queue_.enqueue(i);
       }
 
