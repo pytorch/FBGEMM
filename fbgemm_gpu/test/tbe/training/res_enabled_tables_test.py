@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from typing import Any
 from unittest.mock import MagicMock
 
+import hypothesis.strategies as st
 import torch
 from fbgemm_gpu.split_table_batched_embeddings_ops_common import (
     ComputeDevice,
@@ -23,8 +24,9 @@ from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
     SplitTableBatchedEmbeddingBagsCodegen,
 )
 from fbgemm_gpu.utils.torchscript import has_torchscript
+from hypothesis import example, given, settings
 
-from ..common import open_source, running_in_oss
+from ..common import MAX_EXAMPLES, open_source, running_in_oss
 
 if open_source:
     # pyre-ignore[21]
@@ -325,40 +327,46 @@ class ResEnabledTablesTest(unittest.TestCase):
 
     # pyrefly: ignore [bad-argument-type]
     @unittest.skipIf(*gpu_unavailable)
-    def test_hbm_lane_turns_off_without_an_allowlisted_device_table(self) -> None:
-        # enable_hbm_streaming=True, but no table is both DEVICE and allowlisted.
-        for name, table_names, locations, res_enabled_tables, lookup in [
-            (
-                "no_device_table",
-                ["t0"],
-                [EmbeddingLocation.MANAGED_CACHING],
-                ["t0"],
-                ([[3]], [5]),
-            ),
-            (
-                "device_table_not_allowlisted",
-                ["t0", "t1"],
-                [EmbeddingLocation.DEVICE, EmbeddingLocation.MANAGED_CACHING],
-                ["t1"],
-                ([[3], [2]], [5, 1002]),
-            ),
-        ]:
-            with self.subTest(name):
-                tbe = self._build_mixed_tbe(
-                    table_names, locations, res_enabled_tables=res_enabled_tables
+    @given(
+        excluded_device_tables=st.integers(min_value=0, max_value=3),
+        cached_row=st.integers(min_value=0, max_value=ROWS - 1),
+        cached_identity=st.integers(min_value=1, max_value=2**31 - 1),
+    )
+    @example(excluded_device_tables=0, cached_row=3, cached_identity=5)
+    @example(excluded_device_tables=1, cached_row=2, cached_identity=1002)
+    @settings(deadline=None, max_examples=MAX_EXAMPLES)
+    def test_hbm_lane_turns_off_without_an_allowlisted_device_table(
+        self, excluded_device_tables: int, cached_row: int, cached_identity: int
+    ) -> None:
+        tbe = self._build_mixed_tbe(
+            [f"t{i}" for i in range(excluded_device_tables)] + ["cached"],
+            [EmbeddingLocation.DEVICE] * excluded_device_tables
+            + [EmbeddingLocation.MANAGED_CACHING],
+            res_enabled_tables=["cached"],
+        )
+        cache_lane_ships, hbm_ships = self._record_ships(tbe)
+        self._lookup_then_drain(
+            tbe,
+            [
+                (
+                    [[3]] * excluded_device_tables + [[cached_row]],
+                    [5] * excluded_device_tables + [cached_identity],
                 )
-                cache_lane_ships, hbm_ships = self._record_ships(tbe)
+            ],
+        )
 
-                self._lookup_then_drain(tbe, [lookup])
-
-                _, cache_lane_identities = cache_lane_ships[0]
-                self.assertIsNotNone(cache_lane_identities)
-                self.assertEqual(hbm_ships, [])
-                self.assertFalse(tbe._res_hbm_streaming)
-                self.assertFalse(hasattr(tbe, "_res_rows_seen"))
-                self.assertFalse(hasattr(tbe, "_res_hbm_linear_mask"))
-                self.assertFalse(hasattr(tbe, "_res_hbm_row_identities"))
-                self.assertFalse(hasattr(tbe, "_res_hbm_row_runtime_meta"))
+        expected_rows = [excluded_device_tables * ROWS + cached_row]
+        expected_identities = [[cached_identity]]
+        if excluded_device_tables:
+            expected_rows.append(-1)
+            expected_identities.append([5])
+        self.assertEqual(cache_lane_ships[0], (expected_rows, expected_identities))
+        self.assertEqual(hbm_ships, [])
+        self.assertFalse(tbe._res_hbm_streaming)
+        self.assertFalse(hasattr(tbe, "_res_rows_seen"))
+        self.assertFalse(hasattr(tbe, "_res_hbm_linear_mask"))
+        self.assertFalse(hasattr(tbe, "_res_hbm_row_identities"))
+        self.assertFalse(hasattr(tbe, "_res_hbm_row_runtime_meta"))
 
     # pyrefly: ignore [bad-argument-type]
     @unittest.skipIf(*gpu_unavailable)
