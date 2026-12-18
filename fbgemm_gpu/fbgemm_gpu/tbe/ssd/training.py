@@ -142,6 +142,14 @@ class IterData:
     max_B: int | None = -1
 
 
+@dataclass(frozen=True)
+class _LiveSnapshotRedirect:
+    step: int
+    iteration: IterData
+    next_slots: Tensor
+    eviction_entry: tuple[Tensor, Tensor, Tensor, bool]
+
+
 @dataclass
 class KVZCHCachedData:
     cached_optimizer_states_per_table: list[list[torch.Tensor]]
@@ -3212,6 +3220,10 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
         # For storing current iteration data
         self.current_iter_data: IterData | None = None
+        self._experimental_live_snapshot = False
+        self._live_snapshot_completed: IterData | None = None
+        self._live_snapshot_redirect: _LiveSnapshotRedirect | None = None
+        self._live_snapshot_route_known = True
 
         # add placeholder require_grad param to enable autograd without nn.parameter
         # this is needed to enable int8 embedding weights for SplitTableBatchedEmbedding
@@ -3966,6 +3978,8 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 self._no_backward_lock_locs.pop(0)
 
             if not do_evict:
+                if self._experimental_live_snapshot:
+                    self._live_snapshot_completed = self.current_iter_data
                 return
 
             if self._enable_ssd_raw_embedding_streaming:
@@ -3996,6 +4010,8 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
             if self.prefetch_stream:
                 self.prefetch_stream.wait_stream(current_stream)
+            if self._experimental_live_snapshot:
+                self._live_snapshot_completed = self.current_iter_data
 
     def _get_scratch_pad(self, num_rows: int) -> Tensor:
         """Grow-only UVA scratch pad, reused instead of reallocated per iteration.
@@ -4197,6 +4213,14 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 return
 
             sp_curr_next_map, inserted_rows_next = self.ssd_location_update_data.pop(0)
+            if self._experimental_live_snapshot:
+                entries = self.ssd_scratch_pad_eviction_data
+                if len(entries) == 2 and entries[1][0] is inserted_rows_next:
+                    self._live_snapshot_redirect = _LiveSnapshotRedirect(
+                        self.step, curr_data, sp_curr_next_map, entries[1]
+                    )
+                else:
+                    self._live_snapshot_route_known = False
 
             # Update poitners
             torch.ops.fbgemm.ssd_update_row_addrs(
@@ -5070,13 +5094,13 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
                         # Store info for evicting the previous iteration's
                         # scratch pad after the corresponding backward pass is
-                        # done. A no-backward iteration may already be finished
-                        # (no prefetch came between its lookup and its update,
-                        # e.g. the last batch): its pad held the final rows, so
-                        # the copy above is still right, but nothing will follow
-                        # the map.
+                        # done. A late prefetch can copy a retired pad, but
+                        # must not enqueue that iteration's backward map.
                         if self.training and (
-                            not self._no_backward_lookup
+                            (
+                                not self._no_backward_lookup
+                                and not self._experimental_live_snapshot
+                            )
                             or any(
                                 entry[0] is inserted_rows_prev
                                 for entry in self.ssd_scratch_pad_eviction_data
@@ -5456,6 +5480,10 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         ) = self.ssd_prefetch_data.pop(0)
 
         # Storing current iteration data for future use
+        if self._experimental_live_snapshot:
+            self._live_snapshot_completed = None
+            self._live_snapshot_redirect = None
+            self._live_snapshot_route_known = True
         self.current_iter_data = IterData(
             indices,
             offsets,
@@ -7171,6 +7199,97 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         )
         self.ssd_db.flush()
         self.last_flush_step = self.step
+
+    def _experimental_flush_for_live_snapshot(self) -> None:
+        """Prototype: persist the completed iteration without consuming lookahead.
+
+        The caller owns the training boundary and must stop issuing new GPU
+        work until capture. No normal flush or state-dict path calls this yet.
+        """
+        if (
+            not self._experimental_live_snapshot
+            or self.backend_type != BackendType.SSD
+            or self.kv_zch_params is not None
+            or not self.training
+            or not self.prefetch_pipeline
+            or self._external_write_cache
+            or self._embedding_cache_mode
+            or self._no_backward_lookup
+            or self.enable_optimizer_offloading
+        ):
+            raise RuntimeError("unsupported live snapshot writeback configuration")
+        iteration = self.current_iter_data
+        if iteration is None or self._live_snapshot_completed is not iteration:
+            raise RuntimeError("live snapshot requires a completed backward generation")
+        entries = self.ssd_scratch_pad_eviction_data
+        depth = len(self.ssd_prefetch_data)
+        if (
+            depth > 1
+            or len(entries) != depth
+            or len(self.timesteps_prefetched) != depth
+            or self.ssd_location_update_data
+            or not self._live_snapshot_route_known
+        ):
+            raise RuntimeError("unverified live snapshot lookahead")
+        redirect = self._live_snapshot_redirect
+        if redirect is not None and (
+            redirect.step != self.step
+            or redirect.iteration is not iteration
+            or depth != 1
+            or entries[0] is not redirect.eviction_entry
+            or self.ssd_prefetch_data[0][1] is not entries[0][0]
+        ):
+            raise RuntimeError("stale live snapshot scratch pad or generation")
+
+        # This is a cold capture boundary, before reading either L1 or the pad.
+        torch.cuda.synchronize(self.current_device)
+        pending = self._experimental_live_snapshot_rows(redirect)
+        self.flush(force=True)
+        if pending is not None:
+            row_ids, rows = pending
+            self.ssd_db.set(row_ids, rows, torch.tensor([row_ids.numel()]))
+            self.ssd_db.flush()
+
+    def _experimental_live_snapshot_rows(
+        self, redirect: _LiveSnapshotRedirect | None
+    ) -> tuple[Tensor, Tensor] | None:
+        if redirect is None:
+            return None
+        curr = redirect.iteration
+        # Replay the existing kernel's mapping, not the raw backward addresses.
+        # All materialization happens here, off the training hot path.
+        n = int(curr.actions_count_gpu.cpu()[0])
+        if n == 0:
+            return None
+        linear = torch.ops.fbgemm.linearize_cache_indices(
+            self.hash_size_cumsum,
+            curr.indices,
+            curr.offsets,
+            curr.B_offsets,
+            curr.max_B,
+        )
+        _, _, counts, inverse = get_unique_indices_v2(
+            linear,
+            self.total_hash_size,
+            compute_count=True,
+            compute_inverse_indices=True,
+        )
+        prefix = torch.ops.fbgemm.asynchronous_complete_cumsum(counts)
+        first = inverse[prefix[curr.cache_set_inverse_indices[:n].long()].long()].long()
+        slots = redirect.next_slots[:n].long()
+        owned = (slots >= 0) & (curr.lxu_cache_locations[first] == -1)
+        slots = slots[owned].cpu()
+        if slots.numel() == 0:
+            return None
+        expected_ids = linear[first[owned]].cpu().long()
+        pad, ids, count, _ = redirect.eviction_entry
+        if (
+            bool((slots >= min(int(count[0]), pad.shape[0])).any())
+            or slots.unique().numel() != slots.numel()
+            or not torch.equal(ids[slots].long(), expected_ids)
+        ):
+            raise RuntimeError("unverified live snapshot scratch-pad row mapping")
+        return expected_ids, pad.cpu()[slots].contiguous()
 
     def create_rocksdb_hard_link_snapshot(self) -> None:
         """
