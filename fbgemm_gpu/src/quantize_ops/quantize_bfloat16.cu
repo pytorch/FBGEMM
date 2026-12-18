@@ -35,6 +35,9 @@ DLL_PUBLIC at::Tensor _float_to_bfloat16_gpu(const at::Tensor& input) {
   at::native::gpu_kernel(iter, [] GPU_LAMBDA(float in) -> at::BFloat16 {
     fbgemm_gpu::fint32 temp;
     temp.F = in;
+    if ((temp.I & 0x7fffffffu) > 0x7f800000u) {
+      return at::BFloat16((temp.I >> 16) | 0x0040u, at::BFloat16::from_bits());
+    }
     return at::BFloat16((temp.I + (1 << 15)) >> 16, at::BFloat16::from_bits());
   });
 
