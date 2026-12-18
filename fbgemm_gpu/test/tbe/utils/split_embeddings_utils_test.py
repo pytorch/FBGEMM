@@ -368,6 +368,40 @@ class SplitEmbeddingsUtilsTest(unittest.TestCase):
 
     @unittest.skipIf(*gpu_unavailable)
     @given(
+        extra_indices=st.integers(min_value=0, max_value=4096),
+        index_dtype=st.sampled_from([torch.int32, torch.int64]),
+    )
+    @example(extra_indices=0, index_dtype=torch.int32)
+    @settings(deadline=None, max_examples=10)
+    def test_pooled_transpose_oversized_indices(
+        self, extra_indices: int, index_dtype: torch.dtype
+    ) -> None:
+        num_indices = (1 << 30) + extra_indices
+        device = torch.accelerator.current_accelerator()
+        indices = torch.zeros(1, device=device, dtype=index_dtype).expand(num_indices)
+        hash_size_cumsum = torch.tensor([0, 1], device=device, dtype=torch.int64)
+        offsets = torch.tensor([0, num_indices], device=device, dtype=index_dtype)
+        # ROCm should reach the scalar-weights check before allocating sort buffers.
+        weights = torch.zeros((), device=device)
+        expected_error = (
+            r"supplied\.dim\(\) == 1"
+            if IS_ROCM
+            else "radix lookback counts use 30 bits"
+        )
+        with self.assertRaisesRegex(RuntimeError, expected_error):
+            torch.ops.fbgemm.transpose_embedding_input_pooled(
+                hash_size_cumsum,
+                1,
+                indices,
+                offsets,
+                per_sample_weights=weights,
+                vbe_b_t_map=None,
+                info_B_num_bits=1,
+                info_B_mask=1,
+            )
+
+    @unittest.skipIf(*gpu_unavailable)
+    @given(
         B=st.integers(min_value=10, max_value=25),
         T=st.integers(min_value=5, max_value=20),
         E=st.integers(min_value=10, max_value=50),
