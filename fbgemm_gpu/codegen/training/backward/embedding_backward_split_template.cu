@@ -123,7 +123,7 @@ batch_index_select_dim0_codegen_backward_kernel_cta_per_row(
     bool stochastic_rounding,
     at::PhiloxCudaState stochastic_rounding_philox_args,
     {%- else %}
-    pta::PackedTensorAccessor64<emb_t, 1, at::RestrictPtrTraits> grad_dev_weights,
+    pta::PackedTensorAccessor64<{{ "float" if optimizer == "none" else "emb_t" }}, 1, at::RestrictPtrTraits> grad_dev_weights,
     {%- if optimizer == "none" %}
     const int32_t max_D [[maybe_unused]],
     {%- endif %}
@@ -216,7 +216,7 @@ batch_index_select_dim0_codegen_backward_kernel_warp_per_row(
     bool stochastic_rounding,
     at::PhiloxCudaState stochastic_rounding_philox_args,
     {%- else %}
-    pta::PackedTensorAccessor64<emb_t, 1, at::RestrictPtrTraits> grad_dev_weights,
+    pta::PackedTensorAccessor64<{{ "float" if optimizer == "none" else "emb_t" }}, 1, at::RestrictPtrTraits> grad_dev_weights,
     {%- endif %} // if not dense and optimizer != "none"
     {%- if vbe %}
     const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits> B_offsets,
@@ -299,7 +299,7 @@ hip_split_embedding{{ ndesc }}_backward_codegen_{{ optimizer }}_{{ wdesc }}{{ vd
     bool stochastic_rounding,
     at::PhiloxCudaState stochastic_rounding_philox_args,
     {%- else %}
-    pta::PackedTensorAccessor64<emb_t, 1, at::RestrictPtrTraits> grad_dev_weights,
+    pta::PackedTensorAccessor64<{{ "float" if optimizer == "none" else "emb_t" }}, 1, at::RestrictPtrTraits> grad_dev_weights,
     {%- endif %} // if not dense and optimizer != "none"
     {%- if not nobag and vbe %}
     const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits> B_offsets,
@@ -371,7 +371,7 @@ hip_mixed_d_split_embedding{{ ndesc }}_backward_codegen_{{ optimizer }}_{{ wdesc
     bool stochastic_rounding,
     at::PhiloxCudaState stochastic_rounding_philox_args,
     {%- else %}
-    pta::PackedTensorAccessor64<emb_t, 1, at::RestrictPtrTraits> grad_dev_weights,
+    pta::PackedTensorAccessor64<{{ "float" if optimizer == "none" else "emb_t" }}, 1, at::RestrictPtrTraits> grad_dev_weights,
     {%- endif %} // if not dense and optimizer != "none"
     {%- if vbe %}
     const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits> B_offsets,
@@ -816,9 +816,9 @@ Tensor {{ embedding_cuda_op }}(
     {%- endif %}
 
     {%- if optimizer == "none" %}
-    // grad_dev_weights has emb_t type
     const auto total_unique_indices = total_unique_indices_.guard_int(__FILE__, __LINE__);
-    auto grad_dev_weights = at::empty({total_unique_indices * max_D}, dev_weights.options());
+    // Gradients are FP32 regardless of weight precision.
+    auto grad_dev_weights = at::empty({total_unique_indices * max_D}, dev_weights.options().dtype(at::kFloat));
     {%- else %}
     // Set total_unique_indices to total num indices by default
     const auto total_unique_indices = indices.numel();
@@ -836,7 +836,7 @@ Tensor {{ embedding_cuda_op }}(
             at::empty({1, 0}, indices.options()),
             grad_dev_weights.reshape({0, max_D}),
             {total_hash_size, max_D},
-            dev_weights.options().layout(at::kSparse)
+            dev_weights.options().dtype(at::kFloat).layout(at::kSparse)
         );
         {%- else %}
         return Tensor();
@@ -1375,7 +1375,7 @@ Tensor {{ embedding_cuda_op }}(
                         stochastic_rounding,
                         rng_engine_inputs,
                         {%- else %}
-                        PTA_B(grad_dev_weights, emb_t, 1, 64),
+                        PTA_B(grad_dev_weights, {{ "float" if optimizer == "none" else "emb_t" }}, 1, 64),
                         {%- if optimizer == "none" %}
                         max_D,
                         {%- endif %}
@@ -1719,7 +1719,7 @@ Tensor {{ embedding_cuda_op }}(
                         stochastic_rounding,
                         rng_engine_inputs,
                         {%- else %}
-                        PTA_B(grad_dev_weights, emb_t, 1, 64),
+                        PTA_B(grad_dev_weights, {{ "float" if optimizer == "none" else "emb_t" }}, 1, 64),
                         {%- endif %} // if not dense and optimizer != "none"
                         {%- if vbe %}
                         PTA_B(B_offsets, int32_t, 1, 32),
@@ -1763,7 +1763,7 @@ Tensor {{ embedding_cuda_op }}(
         sorted_linear_indices_run.unsqueeze(0),
         grad_dev_weights.reshape({total_unique_indices, max_D}),
         {total_hash_size, max_D},
-        dev_weights.options().layout(at::kSparse));
+        dev_weights.options().dtype(at::kFloat).layout(at::kSparse));
 
     {%- else %}
     return Tensor();
