@@ -27,6 +27,7 @@
 
 #include "fbgemm_gpu/utils/check_product_with_limit.h"
 #include "fbgemm_gpu/utils/cuda_block_count.h"
+#include "fbgemm_gpu/utils/cuda_utilities.cuh"
 #include "fbgemm_gpu/utils/kernel_launcher.cuh"
 #include "fbgemm_gpu/utils/vec_quant.cuh"
 
@@ -77,70 +78,77 @@ __global__ void dequantize_int4_cache_kernel(
   auto N_KVH = cache_K.size(2);
   auto head_dim = cache_K_dq.size(3);
 
+#ifdef __HIP_PLATFORM_AMD__
+  for (int64_t b = blockIdx.x; b < cache_K.size(0); b += gridDim.x) {
+#else
   auto b = blockIdx.x;
-  // only need to dequantize this far.
-  auto max_t = kv_seqlen[b];
+#endif
+    // only need to dequantize this far.
+    auto max_t = kv_seqlen[b];
 
-  // one warp per T/H
-  for (auto t_h = threadIdx.y + blockIdx.y * blockDim.y; t_h < max_t * N_KVH;
-       t_h += blockDim.y * gridDim.y) {
-    auto h = t_h % N_KVH;
-    auto t = t_h / N_KVH;
+    // one warp per T/H
+    for (auto t_h = threadIdx.y + blockIdx.y * blockDim.y; t_h < max_t * N_KVH;
+         t_h += blockDim.y * gridDim.y) {
+      auto h = t_h % N_KVH;
+      auto t = t_h / N_KVH;
 
-    auto* row_k = &cache_K[b][t][h][0];
-    auto* row_v = &cache_V[b][t][h][0];
-    bfx8 kv_dq;
-    if (KVQuantNumGroups == 1) {
-      __half2 k_shift_scale;
-      __half2 v_shift_scale;
-      *reinterpret_cast<uint*>(&k_shift_scale) =
-          *reinterpret_cast<uint*>(&row_k[0]);
-      *reinterpret_cast<uint*>(&v_shift_scale) =
-          *reinterpret_cast<uint*>(&row_v[0]);
-      if (4 * threadIdx.x >= head_dim) {
-        continue;
+      auto* row_k = &cache_K[b][t][h][0];
+      auto* row_v = &cache_V[b][t][h][0];
+      bfx8 kv_dq;
+      if (KVQuantNumGroups == 1) {
+        __half2 k_shift_scale;
+        __half2 v_shift_scale;
+        *reinterpret_cast<uint*>(&k_shift_scale) =
+            *reinterpret_cast<uint*>(&row_k[0]);
+        *reinterpret_cast<uint*>(&v_shift_scale) =
+            *reinterpret_cast<uint*>(&row_v[0]);
+        if (4 * threadIdx.x >= head_dim) {
+          continue;
+        }
+        uint32_t kq = *reinterpret_cast<uint16_t*>(&row_k[threadIdx.x * 2 + 4]);
+        uint32_t vq = *reinterpret_cast<uint16_t*>(&row_v[threadIdx.x * 2 + 4]);
+
+        uint32_t packed = kq | (vq << 16);
+        kv_dq = dequantize_packed_int4(packed, k_shift_scale, v_shift_scale);
+
+      } else {
+        __half2 k_shift_scale;
+        __half2 v_shift_scale;
+        auto group_size = head_dim / KVQuantNumGroups;
+        auto group_idx = threadIdx.x * 4 / group_size;
+
+        *reinterpret_cast<uint*>(&k_shift_scale) =
+            *reinterpret_cast<uint*>(&row_k[4 * group_idx]);
+        *reinterpret_cast<uint*>(&v_shift_scale) =
+            *reinterpret_cast<uint*>(&row_v[4 * group_idx]);
+
+        int32_t int4_qparam_offset = 4 * KVQuantNumGroups;
+
+        if (4 * threadIdx.x >= head_dim) {
+          continue;
+        }
+
+        uint32_t kq = *reinterpret_cast<uint16_t*>(
+            &row_k[threadIdx.x * 2 + int4_qparam_offset]);
+        uint32_t vq = *reinterpret_cast<uint16_t*>(
+            &row_v[threadIdx.x * 2 + int4_qparam_offset]);
+
+        uint32_t packed = kq | (vq << 16);
+
+        kv_dq = dequantize_packed_int4(packed, k_shift_scale, v_shift_scale);
       }
-      uint32_t kq = *reinterpret_cast<uint16_t*>(&row_k[threadIdx.x * 2 + 4]);
-      uint32_t vq = *reinterpret_cast<uint16_t*>(&row_v[threadIdx.x * 2 + 4]);
+      // now, write our outputs
+      auto* row_k_dq = &cache_K_dq[b][t][h][0];
+      auto* row_v_dq = &cache_V_dq[b][t][h][0];
 
-      uint32_t packed = kq | (vq << 16);
-      kv_dq = dequantize_packed_int4(packed, k_shift_scale, v_shift_scale);
-
-    } else {
-      __half2 k_shift_scale;
-      __half2 v_shift_scale;
-      auto group_size = head_dim / KVQuantNumGroups;
-      auto group_idx = threadIdx.x * 4 / group_size;
-
-      *reinterpret_cast<uint*>(&k_shift_scale) =
-          *reinterpret_cast<uint*>(&row_k[4 * group_idx]);
-      *reinterpret_cast<uint*>(&v_shift_scale) =
-          *reinterpret_cast<uint*>(&row_v[4 * group_idx]);
-
-      int32_t int4_qparam_offset = 4 * KVQuantNumGroups;
-
-      if (4 * threadIdx.x >= head_dim) {
-        continue;
-      }
-
-      uint32_t kq = *reinterpret_cast<uint16_t*>(
-          &row_k[threadIdx.x * 2 + int4_qparam_offset]);
-      uint32_t vq = *reinterpret_cast<uint16_t*>(
-          &row_v[threadIdx.x * 2 + int4_qparam_offset]);
-
-      uint32_t packed = kq | (vq << 16);
-
-      kv_dq = dequantize_packed_int4(packed, k_shift_scale, v_shift_scale);
+      *reinterpret_cast<uint2*>(&row_k_dq[4 * threadIdx.x]) =
+          *reinterpret_cast<uint2*>(&kv_dq.vals[0]);
+      *reinterpret_cast<uint2*>(&row_v_dq[4 * threadIdx.x]) =
+          *reinterpret_cast<uint2*>(&kv_dq.vals[2]);
     }
-    // now, write our outputs
-    auto* row_k_dq = &cache_K_dq[b][t][h][0];
-    auto* row_v_dq = &cache_V_dq[b][t][h][0];
-
-    *reinterpret_cast<uint2*>(&row_k_dq[4 * threadIdx.x]) =
-        *reinterpret_cast<uint2*>(&kv_dq.vals[0]);
-    *reinterpret_cast<uint2*>(&row_v_dq[4 * threadIdx.x]) =
-        *reinterpret_cast<uint2*>(&kv_dq.vals[2]);
+#ifdef __HIP_PLATFORM_AMD__
   }
+#endif
 }
 
 #define CALL_DEQUANTIZE_INT4_CACHE_GROUPWISE_KERNEL(NUM_GROUPS, ...) \
@@ -183,9 +191,18 @@ std::tuple<at::Tensor, at::Tensor> dequantize_int4_cache(
   auto head_dim = (quantized_row_dim - int4_qparam_offset) * 2;
 
   constexpr int32_t kMaxBlocks = 256;
+#ifdef __HIP_PLATFORM_AMD__
+  int32_t launch_grid_y = 0;
+  if (B > 0) {
+    utils::check_product_with_limit(
+        "dequantize_int4_cache launch", "B", utils::cuda::kMaxGridDimX, B);
+    launch_grid_y = std::max<int64_t>(1, kMaxBlocks / B);
+  }
+#else
   const int32_t launch_grid_y = B > 0
       ? check_dequantize_grid_y("dequantize_int4_cache launch", B, kMaxBlocks)
       : 0;
+#endif
 
   auto cache_K_dq = at::zeros(
       {B, MAX_T, N_KVH, head_dim}, cache_K.options().dtype(at::kBFloat16));
@@ -196,8 +213,17 @@ std::tuple<at::Tensor, at::Tensor> dequantize_int4_cache(
     return {cache_K_dq, cache_V_dq};
   }
 
-  dim3 blocks(B, launch_grid_y);
   dim3 threads(kThreadsPerWarp, kWarpsPerBlock);
+#ifdef __HIP_PLATFORM_AMD__
+  const auto blocks_x = utils::cuda::cap_grid_dim_x_with_yz_blocks(
+      B,
+      static_cast<int64_t>(threads.x) * threads.y * threads.z,
+      launch_grid_y,
+      at::cuda::getCurrentCUDAStream());
+  dim3 blocks(blocks_x, launch_grid_y);
+#else
+  dim3 blocks(B, launch_grid_y);
+#endif
   CALL_INT4_KERNEL_WITH_KV_GROUPWISE_QUANT_CHECK(
       CALL_DEQUANTIZE_INT4_CACHE_GROUPWISE_KERNEL, num_groups_)
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -694,8 +720,7 @@ __global__ void quantizeQKVPerHead(
   auto N_KVH = cache_K.size(2);
   auto N_H = XQ_O.size(1);
   auto B_T = XQ_O.size(0);
-  // TODO: Support N_KVH > 1
-  // CUDA_KERNEL_ASSERT(N_KVH == 1);
+  // TODO: Support only one KV head.
 
   auto HH = N_H + N_KVH * 2;
   auto maxHH = scale_k ? HH : N_H;
@@ -792,7 +817,6 @@ __global__ void quantizeQKVPerHead(
         x_bits[2] = convertAndPack(dst.z, inv_scale);
         x_bits[3] = convertAndPack(dst.w, inv_scale);
         uint32_t packed = packComponents(x_bits);
-        // CUDA_KERNEL_ASSERT(uintptr_t(&dst_row_q[d]) % 4 == 0);
         *reinterpret_cast<uint32_t*>(&dst_row_q[d]) = packed;
       }
     }
