@@ -4,46 +4,159 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-def default_compiler_flags():
+def oss_ci_warning_flags(enabled = False):
+    if not enabled:
+        return []
+
     return [
-        "-pedantic",
         "-Wall",
-        "-DFBGEMM_FBCODE",  # Used for enabling fbcode-specific code paths
+        "-Wextra",
+        "-Werror",
+        "-Waddress",
+        "-Wenum-compare",
+        "-Wmisleading-indentation",
+        "-Wparentheses",
+        "-Wpessimizing-move",
+        "-Wunused-label",
+        "-Wunused-local-typedefs",
+        "-Wunused-value",
+        "-Wimplicit-fallthrough",
+        "-Wuninitialized",
+        "-Wvexing-parse",
+        "-Wmissing-braces",
+        "-Wmismatched-tags",
+        "-Waddress-of-packed-member",
+        "-Wshadow",
+        "-Wzero-as-null-pointer-constant",
+        "-Wunused-variable",
+        "-Wunused-const-variable",
+        "-Wunused-but-set-variable",
+        "-Wunused-function",
+        "-Wunused-result",
+        "-Wignored-qualifiers",
+        "-Wtautological-compare",
+        "-Wno-deprecated-declarations",
+        "-Wno-deprecated-enum-enum-conversion",
+        "-Wno-strict-aliasing",
+        "-Wno-vla",
+        "-std=c++20",
+        "-O3",
+        "-DNDEBUG",
+        "-DTORCH_USE_CUDA_DSA",
+        "-DTORCH_USE_HIP_DSA",
     ] + select({
         "DEFAULT": [],
         "ovr_config//compiler:clang": [
-            "-Werror",
-            "-Wextra",
-            "-Wno-gnu-zero-variadic-macro-arguments",
-            "-Wno-c99-extensions",
-            "-Wimplicit-fallthrough",
-            "-Wignored-qualifiers",
+            "-ferror-limit=0",
+            "-Winline-asm",
+            "-Wasm-operand-widths",
+            "-Wmove",
+            "-Winfinite-recursion",
+            "-Wself-assign",
+            "-Wnull-conversion",
+            "-Wstring-concatenation",
+            "-Wdeprecated-dynamic-exception-spec",
+            "-Wdeprecated-this-capture",
+            "-Wdeprecated-copy-with-user-provided-copy",
             "-Wdeprecated-copy-with-dtor",
             "-Wduplicate-enum",
             "-Wconditional-uninitialized",
-            "-Wno-error=conditional-uninitialized",
-            "-Werror=constant-conversion",
-            "-Wunused-lambda-capture",
+            "-Wconstant-conversion",
+            "-Wpotentially-evaluated-expression",
+            "-Wundefined-var-template",
+            "-Wgcc-compat",
+            "-Wextra-qualification",
+            "-Wstring-conversion",
+            "-Wimplicitly-unsigned-literal",
+            "-Wuninitialized-const-reference",
+            "-Wthread-safety",
+            "-Wdangling",
+            "-Wshift-sign-overflow",
+            "-Wunused-exception-parameter",
+            "-Wheader-hygiene",
+            "-Wshorten-64-to-32",
+            "-Wdeprecated-implementations",
+            "-Wsemicolon-before-method-body",
+            "-Wimport-preprocessor-directive-pedantic",
+            "-Wincompatible-function-pointer-types",
+            "-Wambiguous-reversed-operator",
+            "-Wbitwise-instead-of-logical",
             "-Wunreachable-code-break",
+            "-Wunreachable-code-fallthrough",
             "-Wunreachable-code-loop-increment",
             "-Wunreachable-code-return",
-            "-Wno-vla",
+            "-Wunused-lambda-capture",
+            "-Wunused-local-typedef",
+            "-Wdeprecated-redundant-constexpr-static-def",
+            "-Wpacked-non-pod",
+            "-Wno-unused-command-line-argument",
+            "-Wno-c99-extensions",
+            "-Wno-gnu-zero-variadic-macro-arguments",
+            "-Wno-error=deprecated-dynamic-exception-spec",
+            "-Wno-error=potentially-evaluated-expression",
+            "-Wno-error=conditional-uninitialized",
+            "-Wno-error=nontrivial-memcall",
+            "-Wno-error=uninitialized-const-pointer",
+            "-Wno-error=shorten-64-to-32",
+            "-Wno-vla-cxx-extension",
+            "--system-header-prefix=ATen/",
+            "--system-header-prefix=c10/",
+            "--system-header-prefix=torch/",
+            "--system-header-prefix=buck-out/v2/art/fbcode/caffe2/",
+            "--system-header-prefix=buck-out/v2/art/fbcode/unicorn/",
+            "--system-header-prefix=buck-out/v2/art/fbcode/sigrid/",
+            "--system-header-prefix=buck-out/v2/art/fbsource/third-party/cutlass/",
+            "--system-header-prefix=fbcode/ai_codesign/gen_ai/cutlass-3/",
+            "--system-header-prefix=cutlass/",
+            "--system-header-prefix=cute/",
         ],
-        "ovr_config//compiler:gcc": [
-            "-Werror",
-            "-Wextra",
-            # Buck exposes Folly as non-system headers, where its intentional
-            # `__int128` use triggers the `-pedantic` diagnostic.
-            "-Wno-error=pedantic",
-            "-fno-trapping-math",
+        "ovr_config//compiler:gcc": ["-Wno-error=array-bounds"],
+    })
+
+def default_compiler_flags(oss_warning_sweep = False):
+    return (
+        [
+            "-pedantic",
+            "-Wall",
+            "-DFBGEMM_FBCODE",  # Used for enabling fbcode-specific code paths
         ]
         + select({
             "DEFAULT": [],
-            "ovr_config//cpu:arm64": [
-                "-ftree-vectorize",
+            "ovr_config//compiler:clang": [
+                "-Werror",
+                "-Wextra",
+                "-Wno-gnu-zero-variadic-macro-arguments",
+                "-Wno-c99-extensions",
+                "-Wimplicit-fallthrough",
+                "-Wignored-qualifiers",
+                "-Wdeprecated-copy-with-dtor",
+                "-Wduplicate-enum",
+                "-Wconditional-uninitialized",
+                "-Wno-error=conditional-uninitialized",
+                "-Werror=constant-conversion",
+                "-Wunused-lambda-capture",
+                "-Wunreachable-code-break",
+                "-Wunreachable-code-loop-increment",
+                "-Wunreachable-code-return",
+                "-Wno-vla",
             ],
-        }),
-    })
+            "ovr_config//compiler:gcc": [
+                "-Werror",
+                "-Wextra",
+                # Buck exposes Folly as non-system headers, where its intentional
+                # `__int128` use triggers the `-pedantic` diagnostic.
+                "-Wno-error=pedantic",
+                "-fno-trapping-math",
+            ]
+            + select({
+                "DEFAULT": [],
+                "ovr_config//cpu:arm64": [
+                    "-ftree-vectorize",
+                ],
+            }),
+        })
+        + oss_ci_warning_flags(enabled = oss_warning_sweep)
+    )
 
 def oss_ci_compiler_flags():
     # The CMake warning policy is in cmake/modules/CppLibrary.cmake.

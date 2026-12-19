@@ -205,7 +205,7 @@ static double klDivergence(const std::vector<T>& p, const std::vector<U>& q) {
   std::ranges::for_each(qDist, [=](double& freq) { freq /= qNorm; });
 
   double kl = 0.0;
-  for (int i = 0; i < p.size(); ++i) {
+  for (size_t i = 0; i < p.size(); ++i) {
     if (pDist[i] == 0.0) {
       continue;
     }

@@ -312,10 +312,10 @@ class BuildConfigScheme:
             # FBGEMM HSTU is expensive, so conserve CI resources
             return ["13.2.2"]
         elif self.target == TARGET_GENAI:
-            return ["13.2.2", "13.4.3"]
+            return ["13.2.2", "13.4.3", "13.5.1"]
         else:
             # GenAI is unable to support 11.8.0 anymore as of https://github.com/pytorch/FBGEMM/pull/4138
-            return ["13.2.2", "13.4.3"]
+            return ["13.2.2", "13.4.3", "13.5.1"]
 
     def rocm_versions(self) -> list[str]:
         versions = list(ROCM_CONTAINER_IMAGES)

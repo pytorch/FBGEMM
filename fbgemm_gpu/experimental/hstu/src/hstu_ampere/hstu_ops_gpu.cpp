@@ -144,7 +144,7 @@ void set_params_fprop(
   params->seqlen_k = seqlen_k;
   params->seqlen_q_rounded = seqlen_q_rounded;
   params->seqlen_k_rounded = seqlen_k_rounded;
-  params->scaling_seqlen = scaling_seqlen == -1 ? seqlen_q : scaling_seqlen;
+  params->scaling_seqlen = scaling_seqlen == static_cast<size_t>(-1) ? seqlen_q : scaling_seqlen;
   params->d = d;
   params->alpha = alpha;
   // Set the masks.

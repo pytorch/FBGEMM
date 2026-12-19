@@ -767,7 +767,7 @@ class FeatureEvict {
         << "found " << finished_evicts
         << " finished evicts before triggering new round of evict, "
         << "this should be either 0 or num shards:" << num_shards_;
-    CHECK(futures_.empty() || futures_.size() == num_shards_)
+    CHECK(futures_.empty() || std::cmp_equal(futures_.size(), num_shards_))
         << "found " << futures_.size()
         << " futures before triggering new round of evict, "
         << "this should be either 0 or num shards:" << num_shards_;
@@ -1483,8 +1483,8 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
     }
 
     if (add_new_block) {
-      double ratio = FixedBlockPool::get_feature_score_rate(block);
-      int64_t idx = get_bucket_id_from_ratio(ratio);
+      double block_ratio = FixedBlockPool::get_feature_score_rate(block);
+      int64_t idx = get_bucket_id_from_ratio(block_ratio);
       local_buckets_per_shard_per_table_[sub_table_id][shard_id][idx]++;
       local_blocks_num_per_shard_per_table_[sub_table_id][shard_id]++;
     } else {
@@ -1898,7 +1898,7 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
       LOG(INFO) << "[Dry Run Result] decay only, no eviction";
       return;
     }
-    for (size_t table_id = 0; table_id < num_tables_; ++table_id) {
+    for (int table_id = 0; table_id < num_tables_; ++table_id) {
       int8_t enable_eviction =
           enable_eviction_for_feature_score_eviction_policy_[table_id];
       if (enable_eviction == 0) {
@@ -1998,9 +1998,10 @@ class FeatureScoreBasedEvict : public FeatureEvict<weight_type> {
                 << " total count: " << total
                 << " evict mode: " << to_string(evict_modes_[table_id]);
 
-      for (int table_id = 0; table_id < num_tables_; ++table_id) {
-        this->metrics_.eviction_threshold_with_dry_run[table_id] =
-            thresholds_[table_id];
+      for (int metric_table_id = 0; metric_table_id < num_tables_;
+           ++metric_table_id) {
+        this->metrics_.eviction_threshold_with_dry_run[metric_table_id] =
+            thresholds_[metric_table_id];
       }
     }
   }

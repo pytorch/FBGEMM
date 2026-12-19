@@ -192,6 +192,18 @@ function(fbgemm_get_warning_flags)
   # CXX path uses the version of the host clang. The hipcc path uses all of
   # the lines, because hipcc is always a recent clang.
   set(_cc_suppressions_clang_base
+    -Wno-c++1z-compat
+    -Wno-constant-logical-operand
+    -Wno-defaulted-function-deleted
+    -Wno-exceptions
+    -Wno-extra-semi-stmt
+    -Wno-implicit-const-int-float-conversion
+    -Wno-inconsistent-missing-destructor-override
+    -Wno-inconsistent-missing-override
+    -Wno-nullability-completeness
+    -Wno-reorder-init-list
+    -Wno-unknown-warning-option
+    -Wno-unused-private-field
     -Wno-unused-command-line-argument
     -Wno-c99-extensions
     -Wno-gnu-zero-variadic-macro-arguments
@@ -208,13 +220,26 @@ function(fbgemm_get_warning_flags)
 
   # -Wvla-cxx-extension is available starting with Clang 18.
   set(_cc_suppressions_clang_ge18
+    # Match the fbcode severity policy for warnings introduced during the
+    # LLVM-19 migration.
+    -Wno-error=explicit-specialization-storage-class
+    -Wno-error=missing-designated-field-initializers
+    -Wno-error=nan-infinity-disabled
     -Wno-vla-cxx-extension)
 
-  # Full clang-shaped suppression set, assembled unconditionally so it is
-  # available even when the HOST compiler is GCC. Used only for the hipcc list.
+  set(_cc_suppressions_clang_ge21
+    -Wno-error=nontrivial-memcall
+    -Wno-error=uninitialized-const-pointer)
+
+  # The HIP suppression set follows the HIP compiler version independently of
+  # the host compiler. This also applies when the host compiler is GCC.
   set(_cc_suppressions_clang
     ${_cc_suppressions_clang_base}
     ${_cc_suppressions_clang_ge18})
+
+  if(CMAKE_HIP_COMPILER_VERSION VERSION_GREATER_EQUAL 21.0.0)
+    list(APPEND _cc_suppressions_clang ${_cc_suppressions_clang_ge21})
+  endif()
 
   # Host-compiler-conditional suppression set for the CXX path. The version gates
   # are preserved exactly as before this refactor.
@@ -229,6 +254,10 @@ function(fbgemm_get_warning_flags)
 
     if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 18.0.0)
       list(APPEND _cc_suppressions ${_cc_suppressions_clang_ge18})
+    endif()
+
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 21.0.0)
+      list(APPEND _cc_suppressions ${_cc_suppressions_clang_ge21})
     endif()
 
   endif()

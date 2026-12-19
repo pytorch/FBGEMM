@@ -29,7 +29,7 @@ class EmbeddingParameterServerWrapper : public torch::jit::CustomClassHolder {
         tps_ips.size() == tps_ports.size(),
         "tps_ips and tps_ports must have the same size");
     std::vector<std::pair<std::string, int>> tpsHosts = {};
-    for (int i = 0; i < tps_ips.size(); i++) {
+    for (size_t i = 0; i < tps_ips.size(); i++) {
       tpsHosts.emplace_back(tps_ips[i], tps_ports[i]);
     }
 

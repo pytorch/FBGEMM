@@ -310,6 +310,14 @@ class EmbeddingRocksDBWrapper : public torch::jit::CustomClassHolder {
     impl_->create_checkpoint(global_step);
   }
 
+  std::string create_publish_checkpoint() {
+    return impl_->create_publish_checkpoint();
+  }
+
+  void delete_publish_checkpoint(const std::string& uuid) {
+    impl_->delete_publish_checkpoint(uuid);
+  }
+
   std::optional<c10::intrusive_ptr<RocksdbCheckpointHandleWrapper>>
   get_active_checkpoint_uuid(int64_t global_step) {
     auto uuid_opt = impl_->get_active_checkpoint_uuid(global_step);

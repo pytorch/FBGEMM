@@ -79,6 +79,9 @@ from .common import (
 from .eviction_coordinator import AUTOMATIC_TRIGGER_MODES, EvictionCoordinator
 from .utils.partially_materialized_tensor import PartiallyMaterializedTensor
 
+# Publish capture is synchronous; concurrent checkpoint threads must not see its UUID.
+_live_publish_checkpoint_scope = threading.local()
+
 # Batches between coordinated eviction checks. FREE_MEM's threshold is headroom
 # (~100 GB free on a ~1.5-2 TB host), and that headroom is itself the slack that
 # absorbs a thousand batches of growth, so a coarse cadence is safe.
@@ -140,6 +143,14 @@ class IterData:
     cache_set_inverse_indices: Tensor
     B_offsets: Tensor | None = None
     max_B: int | None = -1
+
+
+@dataclass(frozen=True)
+class _LiveSnapshotRedirect:
+    step: int
+    iteration: IterData
+    next_slots: Tensor
+    eviction_entry: tuple[Tensor, Tensor, Tensor, bool]
 
 
 @dataclass
@@ -1904,6 +1915,8 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         max_physical_l1_cache_size_mb: int | None = None,
         ssd_rocksdb_stats_dump_period_sec: int | None = None,
         ssd_rocksdb_info_log_level: RocksDBInfoLogLevel | str | None = None,
+        # Opt in to UVM for element-wise optimizer state on plain RocksDB tables.
+        use_uvm_for_elementwise_optimizer_state: bool = False,
     ) -> None:
         super().__init__()
         if ssd_rocksdb_stats_dump_period_sec is not None:
@@ -3206,12 +3219,21 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             self.embedding_specs,
             self.optimizer_state_dtypes,
             self.enable_optimizer_offloading,
+            use_uvm_for_elementwise_optimizer_state=(
+                use_uvm_for_elementwise_optimizer_state
+                and self.kv_zch_params is None
+                and self.backend_type == BackendType.SSD
+            ),
         ):
             # pyre-fixme[6]: For 3rd argument expected `type[dtype]` but got `dtype`.
             self._apply_split(*template)
 
         # For storing current iteration data
         self.current_iter_data: IterData | None = None
+        self._experimental_live_snapshot = False
+        self._live_snapshot_completed: IterData | None = None
+        self._live_snapshot_redirect: _LiveSnapshotRedirect | None = None
+        self._live_snapshot_route_known = True
 
         # add placeholder require_grad param to enable autograd without nn.parameter
         # this is needed to enable int8 embedding weights for SplitTableBatchedEmbedding
@@ -3735,6 +3757,7 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             enforce_hbm,
             make_dev_param,
             dev_reshape,
+            uvm_host_mapped=self.uvm_host_mapped,
         )
 
     def to_pinned_cpu(self, t: torch.Tensor) -> torch.Tensor:
@@ -3966,6 +3989,8 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 self._no_backward_lock_locs.pop(0)
 
             if not do_evict:
+                if self._experimental_live_snapshot:
+                    self._live_snapshot_completed = self.current_iter_data
                 return
 
             if self._enable_ssd_raw_embedding_streaming:
@@ -3996,6 +4021,8 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
             if self.prefetch_stream:
                 self.prefetch_stream.wait_stream(current_stream)
+            if self._experimental_live_snapshot:
+                self._live_snapshot_completed = self.current_iter_data
 
     def _get_scratch_pad(self, num_rows: int) -> Tensor:
         """Grow-only UVA scratch pad, reused instead of reallocated per iteration.
@@ -4197,6 +4224,14 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                 return
 
             sp_curr_next_map, inserted_rows_next = self.ssd_location_update_data.pop(0)
+            if self._experimental_live_snapshot:
+                entries = self.ssd_scratch_pad_eviction_data
+                if len(entries) == 2 and entries[1][0] is inserted_rows_next:
+                    self._live_snapshot_redirect = _LiveSnapshotRedirect(
+                        self.step, curr_data, sp_curr_next_map, entries[1]
+                    )
+                else:
+                    self._live_snapshot_route_known = False
 
             # Update poitners
             torch.ops.fbgemm.ssd_update_row_addrs(
@@ -5070,13 +5105,13 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
                         # Store info for evicting the previous iteration's
                         # scratch pad after the corresponding backward pass is
-                        # done. A no-backward iteration may already be finished
-                        # (no prefetch came between its lookup and its update,
-                        # e.g. the last batch): its pad held the final rows, so
-                        # the copy above is still right, but nothing will follow
-                        # the map.
+                        # done. A late prefetch can copy a retired pad, but
+                        # must not enqueue that iteration's backward map.
                         if self.training and (
-                            not self._no_backward_lookup
+                            (
+                                not self._no_backward_lookup
+                                and not self._experimental_live_snapshot
+                            )
                             or any(
                                 entry[0] is inserted_rows_prev
                                 for entry in self.ssd_scratch_pad_eviction_data
@@ -5456,6 +5491,10 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         ) = self.ssd_prefetch_data.pop(0)
 
         # Storing current iteration data for future use
+        if self._experimental_live_snapshot:
+            self._live_snapshot_completed = None
+            self._live_snapshot_redirect = None
+            self._live_snapshot_route_known = True
         self.current_iter_data = IterData(
             indices,
             offsets,
@@ -5576,6 +5615,18 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             )
 
     @torch.jit.ignore
+    def _optimizer_state_tensor(self, prefix: str) -> Tensor:
+        """
+        Returns the device or UVM tensor holding the given optimizer state,
+        following the placement decided in ssd_state_splits (rowwise states
+        on device, element-wise states on UVM).
+        """
+        placements = getattr(self, f"{prefix}_physical_placements")
+        if placements and placements[0] == EmbeddingLocation.MANAGED:
+            return getattr(self, f"{prefix}_uvm")
+        return getattr(self, f"{prefix}_dev")
+
+    @torch.jit.ignore
     def _split_optimizer_states_non_kv_zch(
         self,
     ) -> list[list[torch.Tensor]]:
@@ -5591,7 +5642,8 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
             (1) `EXACT_ROWWISE_ADAGRAD`: `momentum1` (rowwise)
 
-            (1) `PARTIAL_ROWWISE_ADAM`: `momentum1`, `momentum2` (rowwise)
+            (1) `PARTIAL_ROWWISE_ADAM`: `momentum1` (element-wise),
+                `momentum2` (rowwise)
         """
 
         # Row count per table
@@ -5622,15 +5674,29 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
         if self.optimizer == OptimType.EXACT_ROWWISE_ADAGRAD:
             return [
-                [_slice(self.momentum1_dev, t, rowwise=True)]
+                [
+                    _slice(
+                        self._optimizer_state_tensor("momentum1"),
+                        t,
+                        rowwise=True,
+                    )
+                ]
                 for t, _ in enumerate(rows)
             ]
         elif self.optimizer == OptimType.PARTIAL_ROWWISE_ADAM:
             return [
                 [
-                    _slice(self.momentum1_dev, t, rowwise=False),
+                    _slice(
+                        self._optimizer_state_tensor("momentum1"),
+                        t,
+                        rowwise=False,
+                    ),
                     # pyre-ignore[6]
-                    _slice(self.momentum2_dev, t, rowwise=True),
+                    _slice(
+                        self._optimizer_state_tensor("momentum2"),
+                        t,
+                        rowwise=True,
+                    ),
                 ]
                 for t, _ in enumerate(rows)
             ]
@@ -5638,9 +5704,17 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         elif self.optimizer == OptimType.ADAM:
             return [
                 [
-                    _slice(self.momentum1_dev, t, rowwise=False),
+                    _slice(
+                        self._optimizer_state_tensor("momentum1"),
+                        t,
+                        rowwise=False,
+                    ),
                     # pyre-ignore[6]
-                    _slice(self.momentum2_dev, t, rowwise=False),
+                    _slice(
+                        self._optimizer_state_tensor("momentum2"),
+                        t,
+                        rowwise=False,
+                    ),
                 ]
                 for t, _ in enumerate(rows)
             ]
@@ -5710,16 +5784,33 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
         if self.optimizer == OptimType.EXACT_ROWWISE_ADAGRAD:
             return [
-                [_slice("momentum1", self.momentum1_dev, t, rowwise=True)]
+                [
+                    _slice(
+                        "momentum1",
+                        self._optimizer_state_tensor("momentum1"),
+                        t,
+                        rowwise=True,
+                    )
+                ]
                 for t, _ in enumerate(rows)
             ]
 
         elif self.optimizer == OptimType.PARTIAL_ROWWISE_ADAM:
             return [
                 [
-                    _slice("momentum1", self.momentum1_dev, t, rowwise=False),
+                    _slice(
+                        "momentum1",
+                        self._optimizer_state_tensor("momentum1"),
+                        t,
+                        rowwise=False,
+                    ),
                     # pyre-ignore[6]
-                    _slice("momentum2", self.momentum2_dev, t, rowwise=True),
+                    _slice(
+                        "momentum2",
+                        self._optimizer_state_tensor("momentum2"),
+                        t,
+                        rowwise=True,
+                    ),
                 ]
                 for t, _ in enumerate(rows)
             ]
@@ -5727,9 +5818,19 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         elif self.optimizer == OptimType.ADAM:
             return [
                 [
-                    _slice("momentum1", self.momentum1_dev, t, rowwise=False),
+                    _slice(
+                        "momentum1",
+                        self._optimizer_state_tensor("momentum1"),
+                        t,
+                        rowwise=False,
+                    ),
                     # pyre-ignore[6]
-                    _slice("momentum2", self.momentum2_dev, t, rowwise=False),
+                    _slice(
+                        "momentum2",
+                        self._optimizer_state_tensor("momentum2"),
+                        t,
+                        rowwise=False,
+                    ),
                 ]
                 for t, _ in enumerate(rows)
             ]
@@ -6408,10 +6509,17 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
                     where for the i th element, we have i + bucket_id_start = global bucket id
             4th arg: kvzch eviction metadata for each input id sorted in bucket id ascending order
         """
-        snapshot_handle, checkpoint_handle = self._may_create_snapshot_for_state_dict(
-            no_snapshot=no_snapshot,
-            should_flush=should_flush,
-        )
+        publish_uuid = self._experimental_get_live_publish_checkpoint()
+        if publish_uuid is None:
+            snapshot_handle, checkpoint_handle = (
+                self._may_create_snapshot_for_state_dict(
+                    no_snapshot=no_snapshot,
+                    should_flush=should_flush,
+                )
+            )
+        else:
+            # The publisher already wrote back this completed step and froze the files.
+            snapshot_handle, checkpoint_handle = None, None
 
         dtype = self.weights_precision.as_dtype()
         if self.load_state_dict and self.kv_zch_params:
@@ -6572,16 +6680,15 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
             )
             if self.backend_type == BackendType.SSD:
                 tensor_wrapper.set_embedding_rocks_dp_wrapper(self.ssd_db)
+                if publish_uuid is not None:
+                    tensor_wrapper.set_publish_checkpoint_uuid(publish_uuid)
             elif self.backend_type == BackendType.DRAM_SSD:
                 tensor_wrapper.set_dram_ssd_db_wrapper(self.ssd_db)
             else:
                 tensor_wrapper.set_dram_db_wrapper(self.ssd_db)
 
-            # When rocksdb snapshot and checkpoint handle are available, serialize and
-            # deserialize the KVTensor to create a ReadOnlyEmbeddingKVDB-backed
-            # tensor for cross-process checkpoint reading.
-            # ReadOnlyEmbeddingKVDB is used for multiple processes reading for checkpointing
-            if (
+            # Reopen an immutable checkpoint for cross-process readers.
+            if publish_uuid is not None or (
                 snapshot_handle is not None
                 and checkpoint_handle is not None
                 and self.backend_type == BackendType.SSD
@@ -6688,11 +6795,11 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
 
             # Set up the plan for copying optimizer states over
             if self.optimizer == OptimType.EXACT_ROWWISE_ADAGRAD:
-                mapping = [(opt_states[0], self.momentum1_dev)]
+                mapping = [(opt_states[0], self._optimizer_state_tensor("momentum1"))]
             elif self.optimizer in [OptimType.PARTIAL_ROWWISE_ADAM, OptimType.ADAM]:
                 mapping = [
-                    (opt_states[0], self.momentum1_dev),
-                    (opt_states[1], self.momentum2_dev),
+                    (opt_states[0], self._optimizer_state_tensor("momentum1")),
+                    (opt_states[1], self._optimizer_state_tensor("momentum2")),
                 ]
             else:
                 mapping = []
@@ -7171,6 +7278,157 @@ class SSDTableBatchedEmbeddingBags(nn.Module):
         )
         self.ssd_db.flush()
         self.last_flush_step = self.step
+
+    def _experimental_live_snapshot_ineligibility(self) -> str | None:
+        if self.backend_type != BackendType.SSD or self.kv_zch_params is not None:
+            return "requires a plain RocksDB SSD table"
+        if not self.prefetch_pipeline:
+            return "requires prefetch_pipeline"
+        if self._external_write_cache:
+            return "does not support an external write cache"
+        if self._embedding_cache_mode:
+            return "does not support embedding cache mode"
+        if self._no_backward_lookup:
+            return "does not support no-backward lookup"
+        if self.enable_optimizer_offloading:
+            return "does not support optimizer offloading"
+        return None
+
+    def _validate_experimental_live_snapshot_eligibility(self) -> None:
+        reason = self._experimental_live_snapshot_ineligibility()
+        if reason is not None:
+            raise RuntimeError(f"Live SSD snapshot {reason}")
+
+    def _enable_experimental_live_snapshot(self) -> bool:
+        if self._experimental_live_snapshot_ineligibility() is not None:
+            return False
+        self._experimental_live_snapshot = True
+        return True
+
+    def _experimental_flush_for_live_snapshot(self) -> None:
+        """Persist the completed iteration without consuming lookahead.
+
+        The caller owns the training boundary and must stop issuing new GPU
+        work until capture.
+        """
+        self._validate_experimental_live_snapshot_eligibility()
+        if not self._experimental_live_snapshot or not self.training:
+            raise RuntimeError("Live SSD snapshot requires opt-in and training mode")
+        iteration = self.current_iter_data
+        if (
+            iteration is None
+            and self.step == 0
+            and not self.ssd_prefetch_data
+            and not self.ssd_scratch_pad_eviction_data
+            and not self.timesteps_prefetched
+            and not self.ssd_location_update_data
+        ):
+            return  # A fresh or just-restored table has no training writeback.
+        if iteration is None or self._live_snapshot_completed is not iteration:
+            raise RuntimeError("live snapshot requires a completed backward generation")
+        entries = self.ssd_scratch_pad_eviction_data
+        depth = len(self.ssd_prefetch_data)
+        if (
+            depth > 1
+            or len(entries) != depth
+            or len(self.timesteps_prefetched) != depth
+            or self.ssd_location_update_data
+            or not self._live_snapshot_route_known
+        ):
+            raise RuntimeError("unverified live snapshot lookahead")
+        redirect = self._live_snapshot_redirect
+        if redirect is not None and (
+            redirect.step != self.step
+            or redirect.iteration is not iteration
+            or depth != 1
+            or entries[0] is not redirect.eviction_entry
+            or self.ssd_prefetch_data[0][1] is not entries[0][0]
+        ):
+            raise RuntimeError("stale live snapshot scratch pad or generation")
+
+        # This is a cold capture boundary, before reading either L1 or the pad.
+        torch.cuda.synchronize(self.current_device)
+        pending = self._experimental_live_snapshot_rows(redirect)
+        self.flush(force=True)
+        if pending is not None:
+            row_ids, rows = pending
+            self.ssd_db.set(row_ids, rows, torch.tensor([row_ids.numel()]))
+            self.ssd_db.flush()
+
+    def _experimental_live_snapshot_rows(
+        self, redirect: _LiveSnapshotRedirect | None
+    ) -> tuple[Tensor, Tensor] | None:
+        if redirect is None:
+            return None
+        curr = redirect.iteration
+        # Replay the existing kernel's mapping, not the raw backward addresses.
+        # All materialization happens here, off the training hot path.
+        n = int(curr.actions_count_gpu.cpu()[0])
+        if n == 0:
+            return None
+        linear = torch.ops.fbgemm.linearize_cache_indices(
+            self.hash_size_cumsum,
+            curr.indices,
+            curr.offsets,
+            curr.B_offsets,
+            curr.max_B,
+        )
+        _, _, counts, inverse = get_unique_indices_v2(
+            linear,
+            self.total_hash_size,
+            compute_count=True,
+            compute_inverse_indices=True,
+        )
+        prefix = torch.ops.fbgemm.asynchronous_complete_cumsum(counts)
+        first = inverse[prefix[curr.cache_set_inverse_indices[:n].long()].long()].long()
+        slots = redirect.next_slots[:n].long()
+        owned = (slots >= 0) & (curr.lxu_cache_locations[first] == -1)
+        slots = slots[owned].cpu()
+        if slots.numel() == 0:
+            return None
+        expected_ids = linear[first[owned]].cpu().long()
+        pad, ids, count, _ = redirect.eviction_entry
+        if (
+            bool((slots >= min(int(count[0]), pad.shape[0])).any())
+            or slots.unique().numel() != slots.numel()
+            or not torch.equal(ids[slots].long(), expected_ids)
+        ):
+            raise RuntimeError("unverified live snapshot scratch-pad row mapping")
+        return expected_ids, pad.cpu()[slots].contiguous()
+
+    @torch.jit.ignore
+    def _experimental_get_live_publish_checkpoint(self) -> str | None:
+        active = getattr(_live_publish_checkpoint_scope, "active", None)
+        return None if active is None else active.get(id(self))
+
+    @torch.jit.ignore
+    def _experimental_use_live_publish_checkpoint(self, uuid: str | None) -> None:
+        active = getattr(_live_publish_checkpoint_scope, "active", None)
+        if uuid is None:
+            if active is not None:
+                active.pop(id(self), None)
+            return
+        self._validate_experimental_live_snapshot_eligibility()
+        if not self._experimental_live_snapshot or not self.training:
+            raise RuntimeError("Live SSD snapshot requires opt-in and training mode")
+        if active is None:
+            active = {}
+            _live_publish_checkpoint_scope.active = active
+        if id(self) in active:
+            raise RuntimeError("Live SSD publish capture scope is already active")
+        active[id(self)] = uuid
+
+    @torch.jit.ignore
+    def _experimental_create_live_publish_checkpoint(self) -> str:
+        self._validate_experimental_live_snapshot_eligibility()
+        if not self._experimental_live_snapshot or not self.training:
+            raise RuntimeError("Live SSD snapshot requires opt-in and training mode")
+        return self.ssd_db.create_publish_checkpoint()
+
+    @torch.jit.ignore
+    def _experimental_delete_live_publish_checkpoint(self, uuid: str) -> None:
+        self._validate_experimental_live_snapshot_eligibility()
+        self.ssd_db.delete_publish_checkpoint(uuid)
 
     def create_rocksdb_hard_link_snapshot(self) -> None:
         """
