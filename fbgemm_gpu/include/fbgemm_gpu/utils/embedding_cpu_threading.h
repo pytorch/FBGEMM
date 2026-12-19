@@ -79,6 +79,14 @@ inline int get_tbe_max_num_threads() {
   return n;
 }
 
+// Rows ahead that the asmjit CPU TBE kernels prefetch, from env
+// FBGEMM_TBE_CPU_PREFETCH_DIST (default 16). Lookups into large host tables are
+// DRAM-latency bound, and loaded latency can exceed what 16 rows cover.
+inline int get_tbe_cpu_prefetch_distance() {
+  static const int n = get_env_int("FBGEMM_TBE_CPU_PREFETCH_DIST", 16);
+  return n;
+}
+
 // Work-granularity from env FBGEMM_TBE_MIN_TABLES_PER_THREAD
 // We are using the number of tables as approximated
 // minimal workload per thread (default 16) to avoid
