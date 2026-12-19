@@ -573,8 +573,11 @@ class IntNBitTableBatchedEmbeddingBagsCodegen(nn.Module):
             0, device=self.current_device, dtype=torch.uint8
         )
 
-        self.weights_uvm: torch.Tensor = torch.empty(
-            0, device=self.current_device, dtype=torch.uint8
+        # A CPU TBE can never use UVM: register no UVM weights.
+        self.weights_uvm: Tensor | None = (
+            None
+            if self.use_cpu
+            else torch.empty(0, device=self.current_device, dtype=torch.uint8)
         )
 
         cached_dims = [
@@ -1153,7 +1156,7 @@ class IntNBitTableBatchedEmbeddingBagsCodegen(nn.Module):
         # weights_placements
         return torch.ops.fbgemm.int_nbit_split_embedding_codegen_lookup_function(
             dev_weights=self.weights_host if self.host_size > 0 else self.weights_dev,
-            uvm_weights=self.weights_uvm,
+            uvm_weights=self._uvm_weights_or_placeholder(),
             weights_placements=self.weights_placements,
             weights_offsets=self.weights_offsets,
             weights_tys=self.weights_tys,
@@ -1176,6 +1179,27 @@ class IntNBitTableBatchedEmbeddingBagsCodegen(nn.Module):
             fp8_exponent_bits=self.fp8_exponent_bits,
             fp8_exponent_bias=self.fp8_exponent_bias,
         )
+
+    def _uvm_weights_or_placeholder(self, dev_weights: Tensor | None = None) -> Tensor:
+        """`weights_uvm`, or a zero-size placeholder on a CPU TBE: the lookup
+        and in-place update ops take a non-optional `uvm_weights` tensor, on
+        the same device as their `dev_weights` (by default
+        `weights_host if host_size > 0 else weights_dev`).
+
+        The placeholder follows `dev_weights`, not `current_device` or
+        `weights_dev`: a caller that moves the tensor attributes of a copied
+        TBE to another device can leave `current_device` behind, and serving
+        a TBE built on meta can leave `weights_dev` there."""
+        weights_uvm = self.weights_uvm
+        if weights_uvm is not None:
+            return weights_uvm
+        if dev_weights is None:
+            dev_weights_device = (
+                self.weights_host if self.host_size > 0 else self.weights_dev
+            ).device
+        else:
+            dev_weights_device = dev_weights.device
+        return torch.empty(0, device=dev_weights_device, dtype=torch.uint8)
 
     def forward(
         self,
@@ -1326,9 +1350,10 @@ class IntNBitTableBatchedEmbeddingBagsCodegen(nn.Module):
         self.table_wise_cache_miss = torch.empty_like(
             self.table_wise_cache_miss, device=self.current_device
         )
-        self.weights_uvm = torch.empty_like(
-            self.weights_uvm, device=self.current_device
-        )
+        if self.weights_uvm is not None:
+            self.weights_uvm = torch.empty_like(
+                self.weights_uvm, device=self.current_device
+            )
 
     def _apply_split(
         self,
@@ -1362,7 +1387,7 @@ class IntNBitTableBatchedEmbeddingBagsCodegen(nn.Module):
                 host_size, device=self.current_device, dtype=torch.uint8
             )
 
-        if uvm_size > 0:
+        if self.weights_uvm is not None and uvm_size > 0:
             assert not self.use_cpu
             if enforce_hbm:
                 if not torch.jit.is_scripting():
@@ -1640,6 +1665,16 @@ class IntNBitTableBatchedEmbeddingBagsCodegen(nn.Module):
         self.use_cpu = device.type == "cpu"
 
         weights = self.split_embedding_weights()
+        self.weights_uvm = (
+            None
+            if self.use_cpu
+            else (
+                torch.empty(0, device=device, dtype=torch.uint8)
+                if self.weights_uvm is None
+                else self.weights_uvm
+            )
+        )
+
         is_meta = self.current_device.type == "meta"
         index_remapping_array: torch.Tensor
         index_remappings_array_offsets: torch.Tensor
@@ -1752,7 +1787,7 @@ class IntNBitTableBatchedEmbeddingBagsCodegen(nn.Module):
             elif placement == EmbeddingLocation.HOST.value:
                 weights = self.weights_host
             else:
-                weights = self.weights_uvm
+                weights = self._uvm_weights_or_placeholder()
             offset = self.weights_physical_offsets[t]
             weights_shifts = weights.detach()[
                 offset : offset
@@ -2156,7 +2191,7 @@ class IntNBitTableBatchedEmbeddingBagsCodegen(nn.Module):
 
         torch.ops.fbgemm.emb_inplace_update(
             dev_weights=self.weights_host if self.host_size > 0 else self.weights_dev,
-            uvm_weights=self.weights_uvm,
+            uvm_weights=self._uvm_weights_or_placeholder(),
             weights_placements=self.weights_placements,
             weights_offsets=self.weights_offsets,
             weights_tys=self.weights_tys,
