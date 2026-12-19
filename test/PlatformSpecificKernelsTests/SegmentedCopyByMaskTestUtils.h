@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-#include "src/PlatformSpecificKernels.h" // @manual
+#include "src/PlatformSpecificKernelsDispatch.h" // @manual
 #include "test/TestAllocator.h" // @manual
 
 namespace fbgemm {
@@ -31,7 +31,7 @@ struct SegmentedCopyByMaskTestUtils {
     std::function<void()> repoison;
   };
 
-  std::vector<const PlatformSpecificKernels*> kernels =
+  std::vector<const detail::PlatformSpecificKernels*> kernels =
       supportedPlatformKernels();
 
   std::optional<Output> test(

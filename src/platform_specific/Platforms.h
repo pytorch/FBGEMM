@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include "../PlatformSpecificKernels.h"
+#include "../PlatformSpecificKernelsDispatch.h"
 #include "./PlatformConfig.h"
 #include "./PlatformSpecificKernelsMacros.h"
 
@@ -16,57 +16,59 @@
 #undef FBGEMM_SIMD_NAMESPACE
 
 #define FBGEMM_SIMD_NAMESPACE ref
-#define FBGEMM_SIMD_BASE ::fbgemm::PlatformSpecificKernels
-#include "./PlatformSpecificKernelsClass.h"
+#define FBGEMM_SIMD_BASE ::fbgemm::detail::PlatformSpecificKernels
+#include "./Kernels.h"
 #undef FBGEMM_SIMD_BASE
 #undef FBGEMM_SIMD_NAMESPACE
 
 #define FBGEMM_SIMD_NAMESPACE avx2
 #define FBGEMM_SIMD_BASE ::fbgemm::ref::Kernels
-#include "./PlatformSpecificKernelsClass.h"
+#include "./Kernels.h"
 #undef FBGEMM_SIMD_BASE
 #undef FBGEMM_SIMD_NAMESPACE
 
 #define FBGEMM_SIMD_NAMESPACE avx2_bmi
 #define FBGEMM_SIMD_BASE ::fbgemm::avx2::Kernels
-#include "./PlatformSpecificKernelsClass.h"
+#include "./Kernels.h"
 #undef FBGEMM_SIMD_BASE
 #undef FBGEMM_SIMD_NAMESPACE
 
 #define FBGEMM_SIMD_NAMESPACE avx512_256
 #define FBGEMM_SIMD_BASE ::fbgemm::avx2_bmi::Kernels
-#include "./PlatformSpecificKernelsClass.h"
+#include "./Kernels.h"
 #undef FBGEMM_SIMD_BASE
 #undef FBGEMM_SIMD_NAMESPACE
 
 #define FBGEMM_SIMD_NAMESPACE avx512_256_bf16
 #define FBGEMM_SIMD_BASE ::fbgemm::avx512_256::Kernels
-#include "./PlatformSpecificKernelsClass.h"
+#include "./Kernels.h"
 #undef FBGEMM_SIMD_BASE
 #undef FBGEMM_SIMD_NAMESPACE
 
 #define FBGEMM_SIMD_NAMESPACE avx512
 #define FBGEMM_SIMD_BASE ::fbgemm::avx512_256::Kernels
-#include "./PlatformSpecificKernelsClass.h"
+#include "./Kernels.h"
 #undef FBGEMM_SIMD_BASE
 #undef FBGEMM_SIMD_NAMESPACE
 
 #define FBGEMM_SIMD_NAMESPACE avx512_bf16
 #define FBGEMM_SIMD_BASE ::fbgemm::avx512::Kernels
-#include "./PlatformSpecificKernelsClass.h"
+#include "./Kernels.h"
 #undef FBGEMM_SIMD_BASE
 #undef FBGEMM_SIMD_NAMESPACE
 
 #define FBGEMM_SIMD_NAMESPACE neon
 #define FBGEMM_SIMD_BASE ::fbgemm::ref::Kernels
-#include "./PlatformSpecificKernelsClass.h"
+#include "./Kernels.h"
 #undef FBGEMM_SIMD_BASE
 #undef FBGEMM_SIMD_NAMESPACE
 
 #define FBGEMM_SIMD_NAMESPACE sve128
 #define FBGEMM_SIMD_BASE ::fbgemm::neon::Kernels
-#include "./PlatformSpecificKernelsClass.h"
+#include "./Kernels.h"
 #undef FBGEMM_SIMD_BASE
 #undef FBGEMM_SIMD_NAMESPACE
 
 #pragma pop_macro("FBGEMM_SIMD_NAMESPACE")
+
+#include "./PlatformGuard.h"

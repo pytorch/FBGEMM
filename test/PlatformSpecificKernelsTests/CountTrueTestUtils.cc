@@ -19,7 +19,7 @@ size_t CountTrueTestUtils::test(
     std::span<const bool> mask,
     std::source_location loc) const {
   const auto expected = static_cast<size_t>(std::ranges::count(mask, true));
-  for (const PlatformSpecificKernels* kernel : kernels) {
+  for (const detail::PlatformSpecificKernels* kernel : kernels) {
     expectEqual(
         kernel->CountTrue(mask.data(), mask.size()),
         expected,

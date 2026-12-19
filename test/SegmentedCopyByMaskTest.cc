@@ -70,20 +70,21 @@ void testCases() {
         c.segmentLengths.begin(), c.segmentLengths.end());
     std::vector<T> outElements;
     std::vector<Index> outSegmentLengths;
-    const SegmentedCopyByMaskOutputSizes sizes = segmentedCopyByMask<T, Index>(
-        elements,
-        {reinterpret_cast<const bool*>(c.mask.data()), c.mask.size()},
-        segmentLengths,
-        [&](size_t size) {
-          outElements.resize(size);
-          return outElements.data();
-        },
-        [&](size_t size) {
-          outSegmentLengths.resize(size);
-          return outSegmentLengths.data();
-        });
-    outElements.resize(sizes.elements);
-    outSegmentLengths.resize(sizes.segmentLengths);
+    const auto [elementsSize, segmentLengthsSize] =
+        segmentedCopyByMask<T, Index>(
+            elements,
+            {reinterpret_cast<const bool*>(c.mask.data()), c.mask.size()},
+            segmentLengths,
+            [&](size_t size) {
+              outElements.resize(size);
+              return outElements.data();
+            },
+            [&](size_t size) {
+              outSegmentLengths.resize(size);
+              return outSegmentLengths.data();
+            });
+    outElements.resize(elementsSize);
+    outSegmentLengths.resize(segmentLengthsSize);
     EXPECT_EQ(
         outElements,
         std::vector<T>(c.expectedElements.begin(), c.expectedElements.end()));

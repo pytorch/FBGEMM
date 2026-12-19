@@ -11,19 +11,20 @@
 
 #include <gtest/gtest.h>
 
-#include "src/PlatformSpecificKernels.h" // @manual
+#include "src/PlatformSpecificKernelsDispatch.h" // @manual
 
 namespace fbgemm {
 namespace {
 
-const PlatformSpecificKernels& initialKernels = platformKernels();
+const detail::PlatformSpecificKernels& initialKernels =
+    detail::platformSpecificKernels();
 
 TEST(PlatformSpecificKernelsFirstCallTest, SelectsOnFirstCall) {
-  const std::vector<const PlatformSpecificKernels*> supported =
+  const std::vector<const detail::PlatformSpecificKernels*> supported =
       supportedPlatformKernels();
   ASSERT_EQ(std::ranges::find(supported, &initialKernels), supported.end());
   EXPECT_EQ(initialKernels.name(), supported.back()->name());
-  EXPECT_EQ(&platformKernels(), supported.back());
+  EXPECT_EQ(&detail::platformSpecificKernels(), supported.back());
 }
 
 } // namespace

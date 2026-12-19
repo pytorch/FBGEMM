@@ -13,12 +13,12 @@
 #include <span>
 #include <vector>
 
-#include "src/PlatformSpecificKernels.h" // @manual
+#include "src/PlatformSpecificKernelsDispatch.h" // @manual
 
 namespace fbgemm {
 
 struct CountTrueTestUtils {
-  std::vector<const PlatformSpecificKernels*> kernels =
+  std::vector<const detail::PlatformSpecificKernels*> kernels =
       supportedPlatformKernels();
 
   size_t test(

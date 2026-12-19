@@ -11,12 +11,12 @@
 #include <cstddef>
 #include <span>
 
-#include "fbgemm/detail/PlatformSpecificKernelsInterface.h"
+#include "fbgemm/detail/PlatformSpecificKernels.h"
 
 namespace fbgemm {
 
 inline size_t countTrue(std::span<const bool> mask) noexcept {
-  return platformKernels().CountTrue(mask.data(), mask.size());
+  return detail::platformSpecificKernels().CountTrue(mask.data(), mask.size());
 }
 
 } // namespace fbgemm
