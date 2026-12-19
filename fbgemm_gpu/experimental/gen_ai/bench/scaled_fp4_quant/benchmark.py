@@ -22,8 +22,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--label", required=True)
     args = parser.parse_args()
-    if not torch.version.cuda or torch.cuda.get_device_capability()[0] != 10:
-        raise RuntimeError("This benchmark requires an SM100-family NVIDIA GPU")
+    if not torch.version.cuda or torch.cuda.get_device_capability()[0] not in (10, 12):
+        raise RuntimeError(
+            "This benchmark requires an SM100- or SM120-family NVIDIA GPU"
+        )
     device = torch.accelerator.current_accelerator()
     torch.manual_seed(0)
     print(
