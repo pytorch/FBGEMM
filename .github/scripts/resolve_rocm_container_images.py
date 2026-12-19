@@ -10,9 +10,9 @@ Add the container image for its ROCm version to each row of a ROCm CI matrix.
 
 The matrix is read from the MATRIX environment variable in `{"include": [...]}`
 form, and each row specifies its `rocm-version`, or "latest" for the newest
-ROCm version.  The images are taken from ROCM_CONTAINER_IMAGES in
-generate_ci_matrix.py, so that callers of the ROCm workflows only need to
-specify the ROCm version.
+ROCm version.  A row that already has `container-image` (from
+pytorch/test-infra) keeps that image. Otherwise the image comes from
+ROCM_CONTAINER_IMAGES in generate_ci_matrix.py.
 """
 
 import json
@@ -37,6 +37,10 @@ def main() -> None:
 
         if row["rocm-version"] == "latest":
             row["rocm-version"] = latest
+
+        # Keep the docker image supplied by the test-infra matrix.
+        if row.get("container-image"):
+            continue
 
         if row["rocm-version"] not in ROCM_CONTAINER_IMAGES:
             print(

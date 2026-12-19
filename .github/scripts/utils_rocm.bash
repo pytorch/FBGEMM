@@ -218,7 +218,16 @@ install_rocm_amdsmi_ubuntu () {
   rocm_dir=$(rocm_install_dir) || return 1
 
   echo "[INSTALL] Installing libdw ..."
-  (apt-get install -y --allow-unauthenticated libdw-dev) || return 1
+  if command -v apt-get >/dev/null 2>&1; then
+    (apt-get install -y --allow-unauthenticated libdw-dev) || return 1
+  elif command -v dnf >/dev/null 2>&1; then
+    (dnf install -y elfutils-devel) || return 1
+  elif command -v yum >/dev/null 2>&1; then
+    (yum install -y elfutils-devel) || return 1
+  else
+    echo "[INSTALL] No package manager available to install libdw" >&2
+    return 1
+  fi
 
   # The pip-installed amdsmi package looks for libamd_smi.so next to itself
   # and under ${ROCM_PATH}/lib. The wheel only provides the versioned library.
