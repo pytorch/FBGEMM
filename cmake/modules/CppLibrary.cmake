@@ -220,6 +220,11 @@ function(fbgemm_get_warning_flags)
 
   # -Wvla-cxx-extension is available starting with Clang 18.
   set(_cc_suppressions_clang_ge18
+    # Match the fbcode severity policy for warnings introduced during the
+    # LLVM-19 migration.
+    -Wno-error=explicit-specialization-storage-class
+    -Wno-error=missing-designated-field-initializers
+    -Wno-error=nan-infinity-disabled
     -Wno-vla-cxx-extension)
 
   set(_cc_suppressions_clang_ge21
