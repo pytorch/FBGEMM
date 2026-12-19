@@ -195,10 +195,14 @@ function(fbgemm_get_warning_flags)
     -Wno-c++1z-compat
     -Wno-constant-logical-operand
     -Wno-defaulted-function-deleted
+    -Wno-exceptions
     -Wno-extra-semi-stmt
+    -Wno-implicit-const-int-float-conversion
     -Wno-inconsistent-missing-destructor-override
     -Wno-inconsistent-missing-override
     -Wno-nullability-completeness
+    -Wno-reorder-init-list
+    -Wno-unknown-warning-option
     -Wno-unused-private-field
     -Wno-unused-command-line-argument
     -Wno-c99-extensions
