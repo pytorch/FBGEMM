@@ -11,7 +11,7 @@ import os
 import subprocess
 import tempfile
 import unittest
-from typing import Optional
+from typing import Any, cast, Optional
 
 import torch
 
@@ -32,6 +32,7 @@ def _run(
     bag_parallelism: Optional[bool] = None,
     bags_per_thread: Optional[int] = None,
     output_pool: Optional[bool] = None,
+    cross_table_prefetch: Optional[int] = None,
 ) -> torch.Tensor:
     """Run the worker in a fresh process with the given threading env and load
     its forward output. The thread count is read once (cached) at the first
@@ -49,6 +50,7 @@ def _run(
     env.pop("FBGEMM_TBE_BAG_PARALLELISM_MIN_B", None)
     env.pop("FBGEMM_TBE_CPU_OUTPUT_POOL", None)
     env.pop("FBGEMM_TBE_CPU_OUTPUT_POOL_MIN_KB", None)
+    env.pop("FBGEMM_TBE_CROSS_TABLE_PREFETCH", None)
     # Stats collection forces the whole-table path, so it must not leak in from
     # the ambient environment and silently skip the scheduler under test.
     env.pop("FBGEMM_STATS_ENABLE", None)
@@ -77,15 +79,35 @@ def _run(
         # allocation is what runs (the worker reports block reuse).
         env["FBGEMM_TBE_CPU_OUTPUT_POOL"] = "1" if output_pool else "0"
         env["FBGEMM_TBE_CPU_OUTPUT_POOL_MIN_KB"] = "64"
+    if cross_table_prefetch is not None:
+        env["FBGEMM_TBE_CROSS_TABLE_PREFETCH"] = str(cross_table_prefetch)
     subprocess.run([worker, out_path, mode], env=env, check=True)
     return torch.load(out_path)
 
 
-def _paths_ran(out_path: str) -> dict[str, bool]:
-    """Which paths the pooled run that wrote `out_path` took: "fill" (the
-    up-front output fill) and "flattened"."""
+def _paths_ran(out_path: str) -> dict[str, Any]:
+    """What the pooled run that wrote `out_path` reported: which paths it took
+    ("fill", the up-front output fill, and "flattened"), the hint count of each
+    cross-table prefetch pass it ran ("prefetch_hints") and the counts a serial
+    run should report ("expected_hints"). Multi-case modes report one such dict
+    per case."""
     with open(out_path + ".paths") as f:
         return json.load(f)
+
+
+def _run_cases(
+    out_path: str, mode: str, cross_table_prefetch: Optional[int]
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Run a multi-case worker mode serially; return its outputs and reports,
+    keyed by case. A case that raised has a report but no output."""
+    outputs = _run(
+        out_path, None, None, mode=mode, cross_table_prefetch=cross_table_prefetch
+    )
+    return cast(dict[str, torch.Tensor], outputs), _paths_ran(out_path)
+
+
+def _raw_bytes(t: torch.Tensor) -> torch.Tensor:
+    return t.contiguous().view(-1).view(torch.uint8)
 
 
 @unittest.skipUnless(
@@ -144,6 +166,178 @@ class NBitForwardThreadingTest(unittest.TestCase):
                     f"{name} output differs from single_thread (threading changed the result)",
                 )
 
+    def _assert_same_bits(
+        self, out: torch.Tensor, base: torch.Tensor, what: str
+    ) -> None:
+        # Raw bytes, not torch.equal: that treats -0.0 as equal to 0.0.
+        self.assertEqual(out.shape, base.shape, f"{what}: shape")
+        self.assertEqual(out.dtype, base.dtype, f"{what}: dtype")
+        self.assertTrue(
+            torch.equal(_raw_bytes(out), _raw_bytes(base)), f"{what}: bits differ"
+        )
+
+    def test_cross_table_prefetch_does_not_change_result(self) -> None:
+        # Cross-table prefetch only issues prefetches, so every arm must match
+        # the default bit for bit. The request-only workload is the shape it
+        # targets: 511 features of mixed width/type, B=1, many empty bags.
+        # Config is (CROSS_TABLE_PREFETCH, MAX_NUM_THREADS). Each serial arm
+        # with K > 0 must report one pass hinting exactly the ids its window
+        # covers. The 4-thread arm runs one table per range, which takes the
+        # plain loop, so it must report no pass.
+        configs = {
+            "prefetch_0": (0, None),
+            "prefetch_1": (1, None),
+            "prefetch_16": (16, None),
+            "prefetch_256": (256, None),
+            "prefetch_past_end": (1_000_000, None),
+            "prefetch_256_4T": (256, 4),
+        }
+        with tempfile.TemporaryDirectory() as d:
+            for mode in (
+                "pooled_request_only",
+                "pooled_request_only_weighted",
+                "pooled_request_only_b3_int64_fp32",
+            ):
+                base_path = os.path.join(d, f"{mode}_default.pt")
+                base = _run(base_path, None, None, mode=mode)
+                self.assertTrue(
+                    torch.isfinite(base).all(), "reference output not finite"
+                )
+                self.assertGreater(int(torch.count_nonzero(base)), 0)
+                self.assertGreater(int((base == 0).sum()), 0, "no empty bags")
+                self.assertEqual(
+                    _paths_ran(base_path)["prefetch_hints"],
+                    [],
+                    f"{mode}: prefetch ran with the env var unset",
+                )
+                for name, (rows, threads) in configs.items():
+                    path = os.path.join(d, f"{mode}_{name}.pt")
+                    out = _run(
+                        path,
+                        threads,
+                        1 if threads else None,
+                        mode=mode,
+                        cross_table_prefetch=rows,
+                    )
+                    self._assert_same_bits(out, base, f"{mode}/{name}")
+                    report = _paths_ran(path)
+                    if rows == 0:
+                        self.assertEqual(report["expected_hints"], [])
+                    else:
+                        self.assertGreater(
+                            report["expected_hints"][0],
+                            0,
+                            f"{mode}/{name}: nothing to prefetch",
+                        )
+                    self.assertEqual(
+                        report["prefetch_hints"],
+                        [] if threads else report["expected_hints"],
+                        f"{mode}/{name}: prefetch hints",
+                    )
+
+    def test_cross_table_prefetch_covers_weight_types_and_layouts(self) -> None:
+        # The other pooled dispatches and layouts (see _prefetch_layouts in the
+        # worker): every weight type weighted and not, pruning, tables in both
+        # weights buffers, the INT4 GPU-rounding op, one table (no pass) and
+        # no indices (a pass that hints nothing). With K > 0 every case must
+        # keep the default's bits and hint exactly the rows a pass should.
+        # Every run must report and output all of these cases, so a case that
+        # one run drops cannot go unchecked.
+        cases = [
+            "int4_gpu_rounding",
+            "no_indices",
+            "placements",
+            "pruned",
+            "single_table",
+            "weight_types",
+            "weight_types_weighted",
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            base, base_reports = _run_cases(
+                os.path.join(d, "default.pt"), "prefetch_layouts", None
+            )
+            self.assertEqual(sorted(base_reports), cases, "default")
+            self.assertEqual(sorted(base), cases, "default")
+            for case, report in base_reports.items():
+                self.assertEqual(report["prefetch_hints"], [], case)
+                if case != "no_indices":
+                    self.assertGreater(int(torch.count_nonzero(base[case])), 0, case)
+            for rows in (1, 256):
+                outputs, reports = _run_cases(
+                    os.path.join(d, f"k{rows}.pt"), "prefetch_layouts", rows
+                )
+                self.assertEqual(sorted(reports), cases, f"K={rows}")
+                self.assertEqual(sorted(outputs), cases, f"K={rows}")
+                for case, report in reports.items():
+                    what = f"{case}/K={rows}"
+                    self._assert_same_bits(outputs[case], base[case], what)
+                    self.assertEqual(
+                        report["prefetch_hints"], report["expected_hints"], what
+                    )
+                    if case not in ("single_table", "no_indices"):
+                        self.assertGreater(report["expected_hints"][0], 0, what)
+
+    def test_cross_table_prefetch_bounds_regressions(self) -> None:
+        # Malformed and out-of-range input, a DEVICE table 0 and tensors whose
+        # storage is shorter than their shape (see _prefetch_bounds in the
+        # worker), int32 and int64. With K > 0 the op must raise an error whose
+        # first line is the one it raises with K = 0, so later tables cannot
+        # preempt an earlier table's error. Where it does not raise, it must
+        # keep the bits and hint only real rows.
+        with tempfile.TemporaryDirectory() as d:
+            base, base_reports = _run_cases(
+                os.path.join(d, "k0.pt"), "prefetch_bounds", 0
+            )
+            for case, report in base_reports.items():
+                self.assertEqual(
+                    report["error"] is not None, report["expect_error"], case
+                )
+            for rows in (1, 256):
+                outputs, reports = _run_cases(
+                    os.path.join(d, f"k{rows}.pt"), "prefetch_bounds", rows
+                )
+                self.assertEqual(sorted(reports), sorted(base_reports))
+                for case, report in reports.items():
+                    what = f"{case}/K={rows}"
+                    self.assertEqual(report["error"], base_reports[case]["error"], what)
+                    if report["error"] is None:
+                        self._assert_same_bits(outputs[case], base[case], what)
+                        self.assertEqual(
+                            report["prefetch_hints"], report["expected_hints"], what
+                        )
+
+    def test_cross_table_prefetch_skips_flattened_bags(self) -> None:
+        # With bag parallelism on, a lookup that takes the flattened path runs
+        # no prefetch pass; one that falls back to the serial loop runs one.
+        # Config is (MAX_NUM_THREADS, MIN_BAGS_PER_THREAD, expects flattened).
+        configs = {
+            "flattened_4T": (4, 1, True),
+            "flattened_8T_fine": (8, 8, True),
+            "serial_below_onset": (8, 10_000_000, False),
+        }
+        with tempfile.TemporaryDirectory() as d:
+            base = _run(os.path.join(d, "base.pt"), 1, None, mode="pooled_bags")
+            for name, (threads, bags_per_thread, flattened) in configs.items():
+                path = os.path.join(d, f"{name}.pt")
+                out = _run(
+                    path,
+                    threads,
+                    None,
+                    mode="pooled_bags",
+                    bag_parallelism=True,
+                    bags_per_thread=bags_per_thread,
+                    cross_table_prefetch=256,
+                )
+                self._assert_same_bits(out, base, name)
+                report = _paths_ran(path)
+                self.assertEqual(report["flattened"], flattened, name)
+                self.assertGreater(report["expected_hints"][0], 0, name)
+                self.assertEqual(
+                    report["prefetch_hints"],
+                    [] if flattened else report["expected_hints"],
+                    name,
+                )
+
     def _assert_bag_chunking_is_bitwise_identical(
         self, mode: str, flattened: bool = True, fill: bool = False
     ) -> None:
@@ -192,9 +386,10 @@ class NBitForwardThreadingTest(unittest.TestCase):
                 for name, (thr, bpt, gate, _) in configs.items()
             }
             for name, (_, _, _, flat) in configs.items():
+                paths = _paths_ran(os.path.join(d, f"{mode}_{name}.pt"))
                 self.assertEqual(
-                    _paths_ran(os.path.join(d, f"{mode}_{name}.pt")),
-                    {"fill": fill, "flattened": flat and flattened},
+                    (paths["fill"], paths["flattened"]),
+                    (fill, flat and flattened),
                     f"{mode}/{name}: unexpected path",
                 )
             base = outputs["single_thread"]
