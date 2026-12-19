@@ -92,11 +92,11 @@ class SimplicialAttentionFunction(torch.autograd.Function):
             k2,
             v1,
             v2,
-            ctx.w1,
-            ctx.w2,
             output,
             grad_output,
             max_plus_lse,
+            ctx.w1,
+            ctx.w2,
         )
 
         return (

@@ -681,24 +681,30 @@ def simplicial_bwd_pre_kernel(
     offs_s = tl.program_id(0) * BLOCK_SIZE_S + tl.arange(0, BLOCK_SIZE_S)
 
     bk = tl.program_id(1)
-    offs_b = bk // num_heads
-    offs_k = bk % num_heads
+    offs_b = (bk // num_heads).to(tl.int64)
+    offs_k = (bk % num_heads).to(tl.int64)
 
     O_ptr += offs_b * o_stride_b + offs_k * o_stride_k
     dO_ptr += offs_b * dO_stride_b + offs_k * dO_stride_k
-    d_ptr += offs_b * dO_stride_b + offs_k * d_stride_k
+    d_ptr += offs_b * d_stride_b + offs_k * d_stride_k
 
     offs_h = tl.arange(0, BLOCK_SIZE_H)
     mask_h = offs_h < head_dim
 
-    o_offs = offs_s[:, None] * o_stride_s + offs_h[None, :] * o_stride_h
-    dO_offs = offs_s[:, None] * dO_stride_s + offs_h[None, :] * o_stride_h
-    d_offs = offs_s * d_stride_s
+    o_offs = offs_s[:, None].to(tl.int64) * o_stride_s + offs_h[None, :] * o_stride_h
+    dO_offs = (
+        offs_s[:, None].to(tl.int64) * dO_stride_s + offs_h[None, :] * dO_stride_h
+    )
+    d_offs = offs_s.to(tl.int64) * d_stride_s
     mask_s = offs_s < seq_len
     mask = mask_s[:, None] & mask_h[None, :]
 
-    o = tl.load(O_ptr + o_offs, mask=mask)  # [BLOCK_SIZE_S, BLOCK_SIZE_H]
-    dO = tl.load(dO_ptr + dO_offs, mask=mask)  # [BLOCK_SIZE_S, BLOCK_SIZE_H]
+    o = tl.load(
+        O_ptr + o_offs, mask=mask, other=0.0
+    )  # [BLOCK_SIZE_S, BLOCK_SIZE_H]
+    dO = tl.load(
+        dO_ptr + dO_offs, mask=mask, other=0.0
+    )  # [BLOCK_SIZE_S, BLOCK_SIZE_H]
 
     delta = tl.sum(o * dO, -1)
 
