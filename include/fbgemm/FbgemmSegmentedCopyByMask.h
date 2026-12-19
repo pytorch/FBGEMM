@@ -67,7 +67,8 @@ std::string invalidSegmentLengthsMessage(
 }
 
 template <typename T, typename Index>
-SegmentedCopyByMaskOutputSizes segmentedCopyByMaskGeneric(
+PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes
+segmentedCopyByMaskGeneric(
     const PlatformSpecificKernels::SegmentedCopyByMaskArgs<T, Index>& args) {
   T* const outElements =
       args.allocateElements(countTrue({args.mask, args.numElements}));
@@ -98,6 +99,11 @@ SegmentedCopyByMaskOutputSizes segmentedCopyByMaskGeneric(
 
 } // namespace detail
 
+struct SegmentedCopyByMaskResult {
+  size_t elementsSize = 0;
+  size_t segmentLengthsSize = 0;
+};
+
 template <
     SupportedSegmentedCopyElementType T,
     SupportedSegmentedCopyIndexType Index,
@@ -105,7 +111,7 @@ template <
     typename AllocateSegmentLengths>
   requires std::is_invocable_r_v<T*, AllocateElements&, size_t> &&
     std::is_invocable_r_v<Index*, AllocateSegmentLengths&, size_t>
-SegmentedCopyByMaskOutputSizes segmentedCopyByMask(
+SegmentedCopyByMaskResult segmentedCopyByMask(
     std::span<const T> elements,
     std::span<const bool> mask,
     std::span<const Index> segmentLengths,
@@ -127,7 +133,7 @@ SegmentedCopyByMaskOutputSizes segmentedCopyByMask(
       .allocateSegmentLengths =
           abiCallback<Index*(size_t)>(allocateSegmentLengths),
   };
-  const SegmentedCopyByMaskOutputSizes sizes = [&] {
+  const PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes sizes = [&] {
     // At the time of writing the only important case.
     if constexpr (sizeof(T) == 8 && std::same_as<Index, int64_t>) {
       return platformKernels().SegmentedCopyByMask(args);
@@ -138,7 +144,9 @@ SegmentedCopyByMaskOutputSizes segmentedCopyByMask(
   FBGEMM_CHECK(
       !sizes.invalidInput,
       detail::invalidSegmentLengthsMessage(segmentLengths, elements.size()));
-  return sizes;
+  return {
+      .elementsSize = sizes.elements,
+      .segmentLengthsSize = sizes.segmentLengths};
 }
 
 } // namespace fbgemm

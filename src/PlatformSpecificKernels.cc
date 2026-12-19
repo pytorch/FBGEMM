@@ -96,7 +96,7 @@ std::vector<const PlatformSpecificKernels*> supportedPlatformKernels() {
   }
 #endif
 #ifdef FBGEMM_PLATFORM_KERNELS_SVE128
-  if (cpuinfo_has_arm_sve2() && cpuinfo_get_max_arm_sve_length() == 128) {
+  if (cpuinfo_has_arm_sve2() && volatileSvcntb() == 16) {
     res.push_back(&sve128::kernels());
   }
 #endif
@@ -151,12 +151,6 @@ struct SelectingKernels final : PlatformSpecificKernels {
       const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const override {
     initializePlatformDispatch();
     return platformKernels().SegmentedCopyByMask(args);
-  }
-
-  size_t RemoveZeroesTestKernel(int32_t* data, size_t size)
-      const noexcept override {
-    initializePlatformDispatch();
-    return platformKernels().RemoveZeroesTestKernel(data, size);
   }
 };
 

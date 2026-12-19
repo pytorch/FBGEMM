@@ -35,8 +35,10 @@ namespace fbgemm::FBGEMM_SIMD_NAMESPACE {
 
 #if FBGEMM_SIMD_IN(ref)
 
-SegmentedCopyByMaskOutputSizes Kernels::SegmentedCopyByMask(
+PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes
+Kernels::SegmentedCopyByMask(
     const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const {
+  PlatformGuard _;
   uint64_t* const outElements =
       args.allocateElements(this->CountTrue(args.mask, args.numElements));
   int64_t* const outSegmentLengths =
@@ -219,7 +221,7 @@ struct SegmentedCopyByMaskImpl {
       const PlatformSpecificKernels* kernels,
       const PlatformSpecificKernels::SegmentedCopyByMaskArgs<T, Index>& args);
 
-  SegmentedCopyByMaskOutputSizes operator()();
+  PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes operator()();
 
   T* copyMaskedElements() noexcept;
 
@@ -425,7 +427,8 @@ SegmentedCopyByMaskImpl<T, Index>::SegmentedCopyByMaskImpl(
 }
 
 template <typename T, typename Index>
-SegmentedCopyByMaskOutputSizes SegmentedCopyByMaskImpl<T, Index>::operator()() {
+PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes
+SegmentedCopyByMaskImpl<T, Index>::operator()() {
   copyMaskedElements();
   bool validInput = recomputeSegments();
 
@@ -439,8 +442,10 @@ SegmentedCopyByMaskOutputSizes SegmentedCopyByMaskImpl<T, Index>::operator()() {
 
 } // namespace
 
-SegmentedCopyByMaskOutputSizes Kernels::SegmentedCopyByMask(
+PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes
+Kernels::SegmentedCopyByMask(
     const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const {
+  PlatformGuard _;
   return SegmentedCopyByMaskImpl<uint64_t, int64_t>{this, args}();
 }
 
