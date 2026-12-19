@@ -39,6 +39,7 @@ torch.ops.import_module("fbgemm_gpu.sparse_ops")
 no_long_tests: bool = False
 
 
+# pyrefly: ignore [bad-argument-type]
 @optests.generate_opcheck_tests(fast=True)
 class TestFused8BitRowwiseQuantizationConversion(unittest.TestCase):
     # pyre-fixme[56]: Pyre was not able to infer the type of argument

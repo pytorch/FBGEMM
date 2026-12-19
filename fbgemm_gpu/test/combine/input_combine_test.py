@@ -24,6 +24,7 @@ else:
 DEFAULT_DEVICE = torch.device("cpu")
 
 
+# pyrefly: ignore [bad-argument-type]
 @optests.generate_opcheck_tests()
 class InputCombineTest(unittest.TestCase):
     # pyre-fixme[3]: Return type must be annotated.

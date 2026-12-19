@@ -33,6 +33,7 @@ class TBEBenchmarkingConfig:
     upload_perf_data: bool
 
     @classmethod
+    # pyrefly: ignore [not-a-type]
     def from_dict(cls, data: dict[str, Any]) -> "TBEBenchmarkingConfig":
         return cls(**data)
 
@@ -40,6 +41,7 @@ class TBEBenchmarkingConfig:
     def from_json(cls, data: str) -> "TBEBenchmarkingConfig":
         return cls.from_dict(json.loads(data))
 
+    # pyrefly: ignore [not-a-type]
     def dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
 

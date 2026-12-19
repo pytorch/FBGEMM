@@ -22,6 +22,7 @@ else:
     from fbgemm_gpu.test.test_utils import cpu_and_maybe_gpu, optests
 
 
+# pyrefly: ignore [bad-argument-type]
 @optests.generate_opcheck_tests()
 class EmptyWeightsTest(unittest.TestCase):
 
