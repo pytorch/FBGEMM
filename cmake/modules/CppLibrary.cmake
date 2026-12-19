@@ -207,6 +207,10 @@ function(fbgemm_get_warning_flags)
     -Wno-unused-command-line-argument
     -Wno-c99-extensions
     -Wno-gnu-zero-variadic-macro-arguments
+    "-Wno-error=#warnings"
+    # OSS keeps the stronger `-Wno-deprecated-declarations` compatibility
+    # suppression above. Retain the fbcode demotion here as policy parity.
+    -Wno-error=deprecated-declarations
     # A CUDA header declares `atexit(...) throw()`. This is a deprecated
     # dynamic exception specification. The header comes from the vendor, so we
     # cannot change it. Remove this line when the vendor corrects the header.
@@ -225,6 +229,7 @@ function(fbgemm_get_warning_flags)
     -Wno-error=explicit-specialization-storage-class
     -Wno-error=missing-designated-field-initializers
     -Wno-error=nan-infinity-disabled
+    -Wno-error=vla-cxx-extension
     -Wno-vla-cxx-extension)
 
   set(_cc_suppressions_clang_ge21
