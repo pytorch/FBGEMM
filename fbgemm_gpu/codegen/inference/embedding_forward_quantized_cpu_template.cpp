@@ -16,6 +16,7 @@
 
 #include "fbgemm_gpu/utils/cpu_utils.h"
 #include "fbgemm_gpu/utils/cpu_output_pool.h"
+#include "fbgemm_gpu/utils/embedding_cpu_thread_pool.h"
 #include "fbgemm_gpu/utils/embedding_cpu_threading.h"
 #include "fbgemm_gpu/utils/dispatch_macros.h"
 #include "fbgemm_gpu/embedding_common.h"
@@ -120,11 +121,35 @@ inline void parallel_for_table_threads(
   }
 }
 
+// Runs f(i) for i in [0, n) on the shared TBE thread pool.
+//
+// kPropagateTls: pool workers do not inherit the caller's ThreadLocalState
+// (dispatch keys, grad/inference mode, autocast, ...) the way at::parallel_for
+// workers do, so when `f` makes ATen calls (e.g. at::arange in the nobag path)
+// it is captured here and restored on each worker. Restoring it is not free:
+// the guard's ctor and dtor both snapshot the RecordFunction callbacks under
+// one process-global mutex, which serializes every worker of every call.
+// Callers whose `f` makes no ATen calls pass false.
+template <bool kPropagateTls, typename F>
+inline void tbe_parallel_for(int64_t n, int num_threads, const F& f) {
+  auto& pool = fbgemm_gpu::tbe_thread_pool();
+  if constexpr (kPropagateTls) {
+    const at::ThreadLocalState tls;
+    fbgemm_gpu::parallel_for_items(
+        pool, n, num_threads, f, [&tls](const auto& body) {
+          at::ThreadLocalStateGuard tls_guard(tls);
+          body();
+        });
+  } else {
+    fbgemm_gpu::parallel_for_items(pool, n, num_threads, f);
+  }
+}
+
 // Same contract as parallel_for_table_threads, but the unit of work is a
 // (table, row-range) chunk instead of a whole table. Used by the NOBAG path,
 // where splitting a table's rows is safe because each output row is an
-// independent gather writing a disjoint output slice. See
-// parallel_for_table_threads for kPropagateTls.
+// independent gather writing a disjoint output slice. Runs on the shared
+// thread pool rather than OpenMP. See tbe_parallel_for for kPropagateTls.
 template <bool kPropagateTls = true, typename F>
 inline void parallel_for_row_chunks(
     const std::vector<fbgemm_gpu::RowChunk>& chunks,
@@ -137,59 +162,11 @@ inline void parallel_for_row_chunks(
     return;
   }
 
-  std::optional<at::ThreadLocalState> tls;
-  if constexpr (kPropagateTls) {
-    tls.emplace();
-  }
-
-  bool have_err = false;
-  std::exception_ptr eptr;
-  const int64_t n_chunks = static_cast<int64_t>(chunks.size());
-
-  #ifdef _OPENMP
-  #pragma omp parallel num_threads(num_threads)
-  #endif
-  {
-    try {
-        std::optional<at::ThreadLocalStateGuard> tls_guard;
-        if constexpr (kPropagateTls) {
-          tls_guard.emplace(*tls);
-        }
-        #ifdef _OPENMP
-        #pragma omp for schedule(dynamic) nowait
-        #endif
-        for (int64_t i = 0; i < n_chunks; ++i) {
-            try {
-                f(chunks[i].t, chunks[i].r0, chunks[i].r1);
-            } catch (...) {
-                // std::exception_ptr is not atomic,
-                // hence we need a critical section here in case multiple threads have exceptions
-                #ifdef _OPENMP
-                #pragma omp critical(tbe_row_chunks_err)
-                #endif
-                {
-                    if (!have_err) {
-                        have_err = true;
-                        eptr = std::current_exception();
-                    }
-                }
-            }
-        }
-    } catch (...) {
-        #ifdef _OPENMP
-        #pragma omp critical(tbe_row_chunks_err)
-        #endif
-        {
-            if (!have_err) {
-                have_err = true;
-                eptr = std::current_exception();
-            }
-        }
-    }
-  }
-  if (eptr) {
-    std::rethrow_exception(eptr);
-  }
+  tbe_parallel_for<kPropagateTls>(
+      static_cast<int64_t>(chunks.size()), num_threads, [&](int64_t i) {
+        const auto& c = chunks[i];
+        f(c.t, c.r0, c.r1);
+      });
 }
 
 inline uint32_t pruned_hash_function(uint32_t h) {
