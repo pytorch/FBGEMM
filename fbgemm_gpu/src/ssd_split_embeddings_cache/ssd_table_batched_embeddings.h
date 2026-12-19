@@ -1045,11 +1045,13 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
   }
 
   bool is_valid_snapshot(const SnapshotHandle* snapshot_handle) const {
+    std::scoped_lock lock(snapshot_registry_mutex_);
     return snapshots_.contains(snapshot_handle);
   }
 
   /// Whether a snapshot with this SnapshotHandle::id() is still registered.
   bool is_valid_snapshot_id(int64_t snapshot_id) const {
+    std::scoped_lock lock(snapshot_registry_mutex_);
     return std::any_of(
         snapshots_.begin(), snapshots_.end(), [&](const auto& kv) {
           return kv.second->id() == snapshot_id;
@@ -1060,11 +1062,17 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
     return checkpoints_.contains(ckpt_uuid);
   }
 
+  bool has_deterministic_cold_rows() const {
+    return disable_random_init_;
+  }
+
   int64_t get_snapshot_count() const {
+    std::scoped_lock lock(snapshot_registry_mutex_);
     return snapshots_.size();
   }
 
   const SnapshotHandle* create_snapshot() {
+    std::scoped_lock lock(snapshot_registry_mutex_);
     const auto num_snapshots = snapshots_.size();
     if (num_snapshots > 0) {
       std::cerr << "WARNING: create_snapshot found " << num_snapshots
@@ -1448,13 +1456,20 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
     // this today, and dropping it is a fleet-wide behaviour change that has
     // nothing to do with the read-view switch.
     LOG(INFO) << "Snapshot " << snapshot_handle << " released";
-    snapshots_.erase(snapshot_handle);
+    decltype(snapshots_)::node_type released;
+    size_t remaining = 0;
+    {
+      std::scoped_lock lock(snapshot_registry_mutex_);
+      released = snapshots_.extract(snapshot_handle);
+      TORCH_CHECK(!released.empty(), "Snapshot was already released");
+      remaining = snapshots_.size();
+    }
+    // Destroy the RocksDB handles outside the registry lock.
     // VLOG(2), additive. Carries the tbe id and the resulting count, which
     // the line above does not, so one table's snapshot ledger can be followed
     // when someone turns this on.
     VLOG(2) << "[SSD_SNAPSHOT] tbe=" << get_unique_id()
-            << " released snap=" << snapshot_handle
-            << " snaps=" << snapshots_.size();
+            << " released snap=" << snapshot_handle << " snaps=" << remaining;
   }
 
   /// get existing ids from rocksdb in a given range at a given rocksdb
@@ -2394,9 +2409,11 @@ class EmbeddingRocksDB : public kv_db::EmbeddingKVDB {
   std::atomic<int64_t> flush_write_dur_{0};
   std::atomic<int64_t> total_rows_written_{0}; // cumulative actual rows written
 
-  // Snapshot registry. Ownership is shared rather than unique so that an
-  // in-flight read can keep a snapshot alive past release_snapshot(); see the
-  // "Active read snapshot" section above.
+  // Owns registered handles. The active read view drains its registered
+  // readers before a handle is removed.
+  // Checkpoint uploads can release a snapshot while the trainer creates the
+  // next one. This lock does not participate in active-view drain waits.
+  mutable std::mutex snapshot_registry_mutex_;
   std::unordered_map<const SnapshotHandle*, std::unique_ptr<SnapshotHandle>>
       snapshots_;
   int64_t next_snapshot_id_{1};
