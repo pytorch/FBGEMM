@@ -182,6 +182,8 @@ __global__ void quantize_float_to_mx4_kernel(
       // broadcast max shared_exp to every thread
       shared_exp =
           fbgemm_gpu::shfl_sync(shared_exp, 0, WARP_SIZE, FULL_WARP_MASK);
+      // Finish reading the shared exponent before reusing smem_base for FP4 data.
+      __syncthreads();
     }
 
     // Offset shared exponent by elem_emax, preserve NaNs
