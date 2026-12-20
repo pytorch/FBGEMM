@@ -6,7 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include "./PlatformSpecificKernelsIsa.h"
+#include "./Platforms.h"
 
 #if FBGEMM_SIMD_IN(sve128) && defined(__linux__)
 

@@ -12,7 +12,7 @@
 #include <cstdint>
 #include "fbgemm/FbgemmBuild.h"
 #include "fbgemm/Types.h"
-#include "fbgemm/detail/PlatformSpecificKernelsInterface.h"
+#include "fbgemm/detail/PlatformSpecificKernels.h"
 
 namespace fbgemm {
 
@@ -38,7 +38,7 @@ Bfloat16ToFloat_ref(const bfloat16* src, float* dst, size_t size);
  *
  */
 inline void FloatToBfloat16_simd(const float* src, bfloat16* dst, size_t size) {
-  platformKernels().Float32ToBFloat16(src, dst, size);
+  detail::platformSpecificKernels().Float32ToBFloat16(src, dst, size);
 }
 
 /**
@@ -47,7 +47,7 @@ inline void FloatToBfloat16_simd(const float* src, bfloat16* dst, size_t size) {
  *
  */
 inline void Bfloat16ToFloat_simd(const bfloat16* src, float* dst, size_t size) {
-  platformKernels().BFloat16ToFloat32(src, dst, size);
+  detail::platformSpecificKernels().BFloat16ToFloat32(src, dst, size);
 }
 
 /**
@@ -76,7 +76,7 @@ FBGEMM_API void Float16ToFloat_ref(const float16* src, float* dst, size_t size);
  *
  */
 inline void FloatToFloat16_simd(const float* src, float16* dst, size_t size) {
-  platformKernels().Float32ToFloat16(src, dst, size);
+  detail::platformSpecificKernels().Float32ToFloat16(src, dst, size);
 }
 
 /**
@@ -89,9 +89,9 @@ inline void FloatToFloat16_simd(const float* src, float16* dst, size_t size) {
 inline void
 FloatToFloat16_simd(const float* src, float16* dst, size_t size, bool do_clip) {
   if (do_clip) {
-    platformKernels().Float32ToFloat16Clipping(src, dst, size);
+    detail::platformSpecificKernels().Float32ToFloat16Clipping(src, dst, size);
   } else {
-    platformKernels().Float32ToFloat16(src, dst, size);
+    detail::platformSpecificKernels().Float32ToFloat16(src, dst, size);
   }
 }
 
@@ -101,7 +101,7 @@ FloatToFloat16_simd(const float* src, float16* dst, size_t size, bool do_clip) {
  *
  */
 inline void Float16ToFloat_simd(const float16* src, float* dst, size_t size) {
-  platformKernels().Float16ToFloat32(src, dst, size);
+  detail::platformSpecificKernels().Float16ToFloat32(src, dst, size);
 }
 
 #if !defined(__aarch64__)

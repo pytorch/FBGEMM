@@ -6,7 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include "./PlatformSpecificKernelsIsa.h"
+#include "./Platforms.h"
 
 #include <cstdint>
 #include <limits>

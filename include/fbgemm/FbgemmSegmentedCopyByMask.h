@@ -15,11 +15,11 @@
 #include <string>
 #include <type_traits>
 
-#include "fbgemm/Abi.h"
 #include "fbgemm/Assert.h"
 #include "fbgemm/FbgemmCountTrue.h"
 #include "fbgemm/Utils.h"
-#include "fbgemm/detail/PlatformSpecificKernelsInterface.h"
+#include "fbgemm/detail/Abi.h"
+#include "fbgemm/detail/PlatformSpecificKernels.h"
 
 namespace fbgemm {
 
@@ -123,24 +123,26 @@ SegmentedCopyByMaskResult segmentedCopyByMask(
     T* const out = allocateElements(size);
     return reinterpret_cast<Bits*>(out);
   };
-  const PlatformSpecificKernels::SegmentedCopyByMaskArgs<Bits, Index> args{
-      .numElements = elements.size(),
-      .elements = reinterpret_cast<const Bits*>(elements.data()),
-      .mask = mask.data(),
-      .numSegments = segmentLengths.size(),
-      .segmentLengths = segmentLengths.data(),
-      .allocateElements = abiCallback<Bits*(size_t)>(allocateBits),
-      .allocateSegmentLengths =
-          abiCallback<Index*(size_t)>(allocateSegmentLengths),
-  };
-  const PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes sizes = [&] {
-    // At the time of writing the only important case.
-    if constexpr (sizeof(T) == 8 && std::same_as<Index, int64_t>) {
-      return platformKernels().SegmentedCopyByMask(args);
-    } else {
-      return detail::segmentedCopyByMaskGeneric(args);
-    }
-  }();
+  const detail::PlatformSpecificKernels::SegmentedCopyByMaskArgs<Bits, Index>
+      args{
+          .numElements = elements.size(),
+          .elements = reinterpret_cast<const Bits*>(elements.data()),
+          .mask = mask.data(),
+          .numSegments = segmentLengths.size(),
+          .segmentLengths = segmentLengths.data(),
+          .allocateElements = detail::abiCallback<Bits*(size_t)>(allocateBits),
+          .allocateSegmentLengths =
+              detail::abiCallback<Index*(size_t)>(allocateSegmentLengths),
+      };
+  const detail::PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes sizes =
+      [&] {
+        // At the time of writing the only important case.
+        if constexpr (sizeof(T) == 8 && std::same_as<Index, int64_t>) {
+          return detail::platformSpecificKernels().SegmentedCopyByMask(args);
+        } else {
+          return detail::segmentedCopyByMaskGeneric(args);
+        }
+      }();
   FBGEMM_CHECK(
       !sizes.invalidInput,
       detail::invalidSegmentLengthsMessage(segmentLengths, elements.size()));

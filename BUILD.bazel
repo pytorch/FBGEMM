@@ -145,7 +145,7 @@ cc_library(
     cc_library(
         name = "fbgemm_platform_kernels_" + isa,
         srcs = get_fbgemm_platform_kernels_srcs(),
-        hdrs = glob(["src/*.h", "src/isa_specific/*.h"]),
+        hdrs = glob(["src/*.h", "src/platform_specific/*.h"]),
         copts = get_fbgemm_platform_kernels_flags(isa, compiler = "gcc"),
         local_defines = ["FBGEMM_SIMD_" + isa.upper()],
         deps = [

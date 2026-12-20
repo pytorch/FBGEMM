@@ -7,7 +7,7 @@
  */
 
 #define FBGEMM_EXPORTS
-#include "./PlatformSpecificKernels.h"
+#include "./PlatformSpecificKernelsDispatch.h"
 
 #include <stdexcept>
 
@@ -42,11 +42,11 @@ namespace fbgemm {
 #error "sve128 derives from neon, which isn't built"
 #endif
 
-std::vector<const PlatformSpecificKernels*> supportedPlatformKernels() {
+std::vector<const detail::PlatformSpecificKernels*> supportedPlatformKernels() {
   if (!cpuinfo_initialize()) {
     throw std::runtime_error("Failed to initialize cpuinfo!");
   }
-  std::vector<const PlatformSpecificKernels*> res{&ref::kernels()};
+  std::vector<const detail::PlatformSpecificKernels*> res{&ref::kernels()};
 #if CPUINFO_ARCH_X86 || CPUINFO_ARCH_X86_64
   using enum inst_set_t;
   const inst_set_t isa = fbgemmInstructionSet();
@@ -106,51 +106,51 @@ std::vector<const PlatformSpecificKernels*> supportedPlatformKernels() {
 
 namespace {
 
-struct SelectingKernels final : PlatformSpecificKernels {
+struct SelectingKernels final : detail::PlatformSpecificKernels {
   std::string_view name() const noexcept override {
     initializePlatformDispatch();
-    return platformKernels().name();
+    return detail::platformSpecificKernels().name();
   }
 
   void BFloat16ToFloat32(const bfloat16* src, float* dst, size_t size)
       const noexcept override {
     initializePlatformDispatch();
-    platformKernels().BFloat16ToFloat32(src, dst, size);
+    detail::platformSpecificKernels().BFloat16ToFloat32(src, dst, size);
   }
 
   void Float32ToBFloat16(const float* src, bfloat16* dst, size_t size)
       const noexcept override {
     initializePlatformDispatch();
-    platformKernels().Float32ToBFloat16(src, dst, size);
+    detail::platformSpecificKernels().Float32ToBFloat16(src, dst, size);
   }
 
   void Float16ToFloat32(const float16* src, float* dst, size_t size)
       const noexcept override {
     initializePlatformDispatch();
-    platformKernels().Float16ToFloat32(src, dst, size);
+    detail::platformSpecificKernels().Float16ToFloat32(src, dst, size);
   }
 
   void Float32ToFloat16(const float* src, float16* dst, size_t size)
       const noexcept override {
     initializePlatformDispatch();
-    platformKernels().Float32ToFloat16(src, dst, size);
+    detail::platformSpecificKernels().Float32ToFloat16(src, dst, size);
   }
 
   void Float32ToFloat16Clipping(const float* src, float16* dst, size_t size)
       const noexcept override {
     initializePlatformDispatch();
-    platformKernels().Float32ToFloat16Clipping(src, dst, size);
+    detail::platformSpecificKernels().Float32ToFloat16Clipping(src, dst, size);
   }
 
   size_t CountTrue(const bool* mask, size_t size) const noexcept override {
     initializePlatformDispatch();
-    return platformKernels().CountTrue(mask, size);
+    return detail::platformSpecificKernels().CountTrue(mask, size);
   }
 
   SegmentedCopyByMaskOutputSizes SegmentedCopyByMask(
       const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const override {
     initializePlatformDispatch();
-    return platformKernels().SegmentedCopyByMask(args);
+    return detail::platformSpecificKernels().SegmentedCopyByMask(args);
   }
 };
 
@@ -158,12 +158,12 @@ constinit SelectingKernels defaultKernels;
 
 } // namespace
 
-constinit std::atomic<const PlatformSpecificKernels*> platformSpecificKernels{
-    &defaultKernels};
+constinit std::atomic<const detail::PlatformSpecificKernels*>
+    detail::platformSpecificKernelsPtr{&defaultKernels};
 
 void initializePlatformDispatch(bool force) noexcept {
-  const PlatformSpecificKernels* selected =
-      []() -> const PlatformSpecificKernels* {
+  const detail::PlatformSpecificKernels* selected =
+      []() -> const detail::PlatformSpecificKernels* {
     try {
       return supportedPlatformKernels().back();
     } catch (...) {
@@ -171,11 +171,12 @@ void initializePlatformDispatch(bool force) noexcept {
     }
   }();
   if (force) {
-    platformSpecificKernels.store(selected, std::memory_order_relaxed);
+    detail::platformSpecificKernelsPtr.store(
+        selected, std::memory_order_relaxed);
     return;
   }
-  const PlatformSpecificKernels* expected = &defaultKernels;
-  platformSpecificKernels.compare_exchange_strong(
+  const detail::PlatformSpecificKernels* expected = &defaultKernels;
+  detail::platformSpecificKernelsPtr.compare_exchange_strong(
       expected, selected, std::memory_order_relaxed);
 }
 

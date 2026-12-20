@@ -13,11 +13,11 @@
 #include <cstdint>
 #include <string_view>
 
-#include "fbgemm/Abi.h"
 #include "fbgemm/FbgemmBuild.h"
 #include "fbgemm/Types.h"
+#include "fbgemm/detail/Abi.h"
 
-namespace fbgemm {
+namespace fbgemm::detail {
 
 struct PlatformSpecificKernels {
   PlatformSpecificKernels(const PlatformSpecificKernels&) = delete;
@@ -74,10 +74,10 @@ struct PlatformSpecificKernels {
 };
 
 extern FBGEMM_API constinit std::atomic<const PlatformSpecificKernels*>
-    platformSpecificKernels;
+    platformSpecificKernelsPtr;
 
-inline const PlatformSpecificKernels& platformKernels() noexcept {
-  return *platformSpecificKernels.load(std::memory_order_relaxed);
+inline const PlatformSpecificKernels& platformSpecificKernels() noexcept {
+  return *platformSpecificKernelsPtr.load(std::memory_order_relaxed);
 }
 
-} // namespace fbgemm
+} // namespace fbgemm::detail

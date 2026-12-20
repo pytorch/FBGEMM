@@ -9,9 +9,9 @@
 #include <gtest/gtest.h>
 #include <type_traits>
 
-#include "fbgemm/Abi.h"
+#include "fbgemm/detail/Abi.h"
 
-namespace fbgemm {
+namespace fbgemm::detail {
 namespace {
 
 TEST(AbiTest, ConstAndNoexcept) {
@@ -95,4 +95,4 @@ TEST(AbiTest, AcceptsAllKindsOfCallables) {
 }
 
 } // namespace
-} // namespace fbgemm
+} // namespace fbgemm::detail
