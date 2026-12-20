@@ -152,12 +152,6 @@ struct SelectingKernels final : PlatformSpecificKernels {
     initializePlatformDispatch();
     return platformKernels().SegmentedCopyByMask(args);
   }
-
-  size_t RemoveZeroesTestKernel(int32_t* data, size_t size)
-      const noexcept override {
-    initializePlatformDispatch();
-    return platformKernels().RemoveZeroesTestKernel(data, size);
-  }
 };
 
 constinit SelectingKernels defaultKernels;
