@@ -191,6 +191,37 @@ class GroupedInt4E4M3Test(unittest.TestCase):
             )
         )
 
+    def test_cpu_decode_matches_reference_for_every_scale_and_code(self) -> None:
+        dim, group_size = 128, 8
+        code_bytes = dim // 2
+        # Four rows per scale byte cover every code byte under that scale.
+        row_ids = torch.arange(256 * 4)
+        packed = torch.empty(
+            len(row_ids), code_bytes + dim // group_size, dtype=torch.uint8
+        )
+        packed[:, :code_bytes] = (
+            (row_ids % 4)[:, None] * code_bytes + torch.arange(code_bytes)
+        ).to(torch.uint8)
+        packed[:, code_bytes:] = (row_ids // 4).to(torch.uint8)[:, None]
+        codes, scales = unpack(packed, dim, group_size)
+        expected = (
+            (
+                codes.float().reshape(-1, dim // group_size, group_size)
+                * scales.float()[:, :, None]
+            )
+            .reshape(-1, dim)
+            .half()
+        )
+        decoded = torch.ops.fbgemm.GroupedInt4E4M3ToHalf(packed, group_size, dim)
+        nan_scale = scales.float().isnan().repeat_interleave(group_size, dim=1)
+        self.assertTrue(torch.equal(decoded.isnan(), nan_scale))
+        self.assertTrue(
+            torch.equal(
+                decoded.view(torch.int16)[~nan_scale],
+                expected.view(torch.int16)[~nan_scale],
+            )
+        )
+
     @unittest.skipIf(not torch.cuda.is_available(), "Requires CUDA")
     def test_cuda_decode_matches_cpu_decode(self) -> None:
         generator = torch.Generator().manual_seed(0)
