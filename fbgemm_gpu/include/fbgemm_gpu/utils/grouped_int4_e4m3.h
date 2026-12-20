@@ -79,23 +79,41 @@ void quantize_row(
   }
 }
 
+/// Decodes a packed row group by group: group_decoder(scale byte) gives the
+/// group's decoder, which maps each of its nibbles to an output value.
+template <typename output_t, typename GroupDecoder>
+void dequantize_row_by_group(
+    const uint8_t* input,
+    int64_t dim,
+    int64_t group_size,
+    output_t* output,
+    const GroupDecoder& group_decoder) {
+  const uint8_t* codes = input;
+  const uint8_t* scales = input + dim / 2;
+  for (int64_t start = 0; start < dim; start += group_size) {
+    const auto decode_nibble = group_decoder(scales[start / group_size]);
+    for (int64_t j = start; j < start + group_size; j += 2) {
+      const uint8_t byte = codes[j / 2];
+      output[j] = decode_nibble(byte & 0x0F);
+      output[j + 1] = decode_nibble(byte >> 4);
+    }
+  }
+}
+
 template <typename output_t>
 void dequantize_row(
     const uint8_t* input,
     int64_t dim,
     int64_t group_size,
     output_t* output) {
-  const uint8_t* codes = input;
-  const uint8_t* scales = input + dim / 2;
-  for (int64_t start = 0; start < dim; start += group_size) {
-    const float scale = static_cast<float>(c10::Float8_e4m3fn(
-        scales[start / group_size], c10::Float8_e4m3fn::from_bits()));
-    for (int64_t j = start; j < start + group_size; j += 2) {
-      const uint8_t byte = codes[j / 2];
-      output[j] = static_cast<output_t>(decode(byte & 0x0F, scale));
-      output[j + 1] = static_cast<output_t>(decode(byte >> 4, scale));
-    }
-  }
+  dequantize_row_by_group(
+      input, dim, group_size, output, [](uint8_t scale_bits) {
+        const float scale = static_cast<float>(
+            c10::Float8_e4m3fn(scale_bits, c10::Float8_e4m3fn::from_bits()));
+        return [scale](uint8_t nibble) {
+          return static_cast<output_t>(decode(nibble, scale));
+        };
+      });
 }
 
 } // namespace fbgemm_gpu::grouped_int4_e4m3
