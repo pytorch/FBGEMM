@@ -19,6 +19,7 @@
 
 namespace fbgemm::detail {
 
+// See src/platform_specific/README.md
 struct PlatformSpecificKernels {
   PlatformSpecificKernels(const PlatformSpecificKernels&) = delete;
   PlatformSpecificKernels(PlatformSpecificKernels&&) = delete;
