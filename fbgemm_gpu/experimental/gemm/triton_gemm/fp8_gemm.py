@@ -3203,12 +3203,21 @@ def quantize_fp8_row(
     a_scale = max_fp8 / row_max.to(torch.float32)  # pyre-ignore
     a_scale[a_scale == float("inf")] = 1.0  # pyre-ignore
     a_fp8 = a * a_scale[..., None]  # pyre-ignore
-    if align_rows_to is not None:
-        padding = -a_shape[-1] % align_rows_to
-        if padding:
-            a_fp8 = torch.nn.functional.pad(a_fp8, (0, padding))
     # Cast and move data to output device (for cpu weight loading).
-    a_fp8 = a_fp8.to(device=output_device, dtype=pt_dtype)
+    if align_rows_to is None:
+        a_fp8 = a_fp8.to(device=output_device, dtype=pt_dtype)
+    else:
+        # Match the contiguous layout of the fake and Triton outputs even for
+        # transposed inputs. Copy directly to FP8 to avoid padding in FP32.
+        width = a_shape[-1]
+        padded_width = width + (-width % align_rows_to)
+        padded = torch.empty(
+            (*a_shape[:-1], padded_width), device=output_device, dtype=pt_dtype
+        )
+        padded[..., :width].copy_(a_fp8)
+        if padded_width > width:
+            padded[..., width:].zero_()
+        a_fp8 = padded
     a_scale = a_scale.to(output_device)  # pyre-ignore
     del a
     return a_fp8, (1 / a_scale).view(a_shape[:-1])  # pyre-ignore

@@ -69,6 +69,23 @@ class TestFp8RowFallback(unittest.TestCase):
                 )
                 self.assertTrue(torch.equal(actual.float(), expected))
 
+    def test_aligned_output_strides(self) -> None:
+        for x in (
+            torch.randn(16, 23, device="cpu").t(),
+            torch.randn(2, 3, 4, 13, device="cpu").contiguous(
+                memory_format=torch.channels_last
+            ),
+        ):
+            with self.subTest(shape=x.shape):
+                actual, scale = quantize_fp8_row(x, align_rows_to=16)
+                meta, _ = quantize_fp8_row_meta(x, align_rows_to=16)
+                self.assertEqual(actual.stride(), meta.stride())
+                reference, ref_scale = quantize_fp8_row(
+                    x.contiguous(), align_rows_to=16
+                )
+                self.assertTrue(torch.equal(actual.float(), reference.float()))
+                self.assertTrue(torch.equal(scale, ref_scale))
+
 
 @unittest.skipIf(
     not torch.cuda.is_available()
