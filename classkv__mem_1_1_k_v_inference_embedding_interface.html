@@ -127,6 +127,7 @@ Public Member Functions</h2></td></tr>
 <tr class="memitem:a043b643b4a354b01ad77b61c0770e8f4" id="r_a043b643b4a354b01ad77b61c0770e8f4"><td class="memItemLeft">virtual std::optional&lt; int64_t &gt;&#160;</td><td class="memItemRight"><a class="el" href="#a043b643b4a354b01ad77b61c0770e8f4">request_dropped_keys</a> (int64_t)</td></tr>
 <tr class="memitem:a2c37a040c873298c88a3ad7ff1436464" id="r_a2c37a040c873298c88a3ad7ff1436464"><td class="memItemLeft">virtual std::optional&lt; at::Tensor &gt;&#160;</td><td class="memItemRight"><a class="el" href="#a2c37a040c873298c88a3ad7ff1436464">take_published_snapshot_dropped_keys</a> (int64_t)</td></tr>
 <tr class="memitem:a9f516adf28eb5af517e13dda7b217c33" id="r_a9f516adf28eb5af517e13dda7b217c33"><td class="memItemLeft">virtual int64_t&#160;</td><td class="memItemRight"><a class="el" href="#a9f516adf28eb5af517e13dda7b217c33">mark_existing_keys</a> (const at::Tensor &amp;indices, const at::Tensor &amp;count, uint32_t inplace_update_ts)=0</td></tr>
+<tr class="memitem:a76e45076fbf54da52e033a47f81d3920" id="r_a76e45076fbf54da52e033a47f81d3920"><td class="memItemLeft">virtual std::optional&lt; int64_t &gt;&#160;</td><td class="memItemRight"><a class="el" href="#a76e45076fbf54da52e033a47f81d3920">keep_live_keys</a> (const at::Tensor &amp;, const at::Tensor &amp;, uint32_t)</td></tr>
 <tr class="memitem:a6ea6cba4fe2f20e3a79aefe4c0a1dae6" id="r_a6ea6cba4fe2f20e3a79aefe4c0a1dae6"><td class="memItemLeft">virtual void&#160;</td><td class="memItemRight"><a class="el" href="#a6ea6cba4fe2f20e3a79aefe4c0a1dae6">trigger_feature_evict</a> (std::optional&lt; uint32_t &gt; inplace_update_ts=std::nullopt)=0</td></tr>
 <tr class="memitem:a850d5c94ddabe014ab85a73154bc2506" id="r_a850d5c94ddabe014ab85a73154bc2506"><td class="memItemLeft">virtual size_t&#160;</td><td class="memItemRight"><a class="el" href="#a850d5c94ddabe014ab85a73154bc2506">get_map_used_memsize_in_bytes</a> () const =0</td></tr>
 <tr class="memitem:ad95407045f6e9e18e6e5fd0ad5a03295" id="r_ad95407045f6e9e18e6e5fd0ad5a03295"><td class="memItemLeft">virtual size_t&#160;</td><td class="memItemRight"><a class="el" href="#ad95407045f6e9e18e6e5fd0ad5a03295">get_map_actual_used_chunk_in_bytes</a> () const =0</td></tr>
@@ -609,6 +610,46 @@ template&lt;typename weight_type&gt; </div>
 </dl>
 
 <p>Implemented in <a class="el" href="classkv__mem_1_1_dram_k_v_inference_embedding.html#a79b8b6ccaad97e6cf989a4051d6b3ac2">DramKVInferenceEmbedding&lt; weight_type &gt;</a>.</p>
+
+</div>
+</div>
+<a id="a76e45076fbf54da52e033a47f81d3920" name="a76e45076fbf54da52e033a47f81d3920"></a>
+<h2 class="memtitle"><span class="permalink"><a href="#a76e45076fbf54da52e033a47f81d3920">&#9670;&#160;</a></span>keep_live_keys()</h2>
+
+<div class="memitem">
+<div class="memproto">
+<div class="memtemplate">
+template&lt;typename weight_type&gt; </div>
+<table class="mlabels">
+  <tr>
+  <td class="mlabels-left">
+      <table class="memname">
+        <tr>
+          <td class="memname">virtual std::optional&lt; int64_t &gt; keep_live_keys </td>
+          <td>(</td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em></em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">const at::Tensor &amp;</td>          <td class="paramname"><span class="paramname"><em></em></span>, </td>
+        </tr>
+        <tr>
+          <td class="paramkey"></td>
+          <td></td>
+          <td class="paramtype">uint32_t</td>          <td class="paramname"><span class="paramname"><em></em></span>&#160;)</td>
+        </tr>
+      </table>
+  </td>
+  <td class="mlabels-right">
+<span class="mlabels"><span class="mlabel inline">inline</span><span class="mlabel virtual">virtual</span></span>  </td>
+  </tr>
+</table>
+</div><div class="memdoc">
+<p>Keep the rows the store already has for <span class="tt">indices</span> through the full snapshot update in progress, without reading or writing any embedding data: a store that evicts by timestamp stamps them with <span class="tt">inplace_update_ts</span> (mark_existing_keys), and one staging the snapshot carries them into it unchanged unless the snapshot wrote them. No eviction may run until it returns.</p>
+<dl class="section return"><dt>Returns</dt><dd>How many of <span class="tt">indices</span> the store has, or nullopt when the backend cannot keep rows this way, e.g. a store without timestamp eviction </dd></dl>
+
+<p>Reimplemented in <a class="el" href="classkv__mem_1_1_dram_k_v_inference_embedding.html#a95e0be99cc2b4de4d7254fddc3096f7e">DramKVInferenceEmbedding&lt; weight_type &gt;</a>.</p>
 
 </div>
 </div>
