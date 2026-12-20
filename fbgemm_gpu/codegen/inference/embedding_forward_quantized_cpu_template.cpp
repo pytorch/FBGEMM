@@ -16,6 +16,7 @@
 
 #include "fbgemm_gpu/utils/cpu_utils.h"
 #include "fbgemm_gpu/utils/cpu_output_pool.h"
+#include "fbgemm_gpu/utils/embedding_cpu_prefetch.h"
 #include "fbgemm_gpu/utils/embedding_cpu_threading.h"
 #include "fbgemm_gpu/utils/dispatch_macros.h"
 #include "fbgemm_gpu/embedding_common.h"
@@ -803,20 +804,46 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
               }
             }
             {% else %}
+            const int cross_table_prefetch_rows =
+                fbgemm_gpu::get_tbe_cross_table_prefetch_rows();
+            const auto run_table = [&](int t) { run_chunk(t, 0, rows_of(t)); };
+            // Runs tables [begin, end) in order. With cross-table prefetch on,
+            // a range of two or more tables also prefetches the rows of the
+            // following tables before each one, unless an index or metadata
+            // tensor is not backed by its storage. The table-threaded path
+            // runs one-table ranges, which take the plain loop.
+            const auto run_tables = [&](int begin, int end) {
+                if (cross_table_prefetch_rows == 0 || end - begin < 2) {
+                    for (int t = begin; t < end; ++t) {
+                        run_table(t);
+                    }
+                    return;
+                }
+                fbgemm_gpu::run_tables_with_cross_table_prefetch(
+                    fbgemm_gpu::readable_lookup_indices<index_t>(indices, offsets, B),
+                    fbgemm_gpu::readable_lookup_tables(
+                        weights_placements,
+                        weights_tys,
+                        weights_offsets,
+                        D_offsets,
+                        physical_offsets,
+                        dev_weights,
+                        uvm_weights,
+                        row_alignment,
+                        scale_bias_last),
+                    begin,
+                    end,
+                    cross_table_prefetch_rows,
+                    run_table);
+            };
             // Paths decided at allocation (see bag_threads). Gate off keeps TLS
             // propagation. The flattened path skips it: pooled run_chunk makes
             // no dispatched ATen calls (raw pointers, fbgemm kernels,
             // TORCH_CHECK). Restore it if one is added.
             if (!bag_parallelism_on) {
-              parallel_for_table_threads(0, T, [&](int begin, int end) {
-                for (int t = begin; t < end; ++t) {
-                  run_chunk(t, 0, rows_of(t));
-                }
-              });
+              parallel_for_table_threads(0, T, run_tables);
             } else if (bag_threads <= 1) {
-              for (int t = 0; t < T; ++t) {
-                run_chunk(t, 0, rows_of(t));
-              }
+              run_tables(0, T);
             } else {
               // Profiler marker; tests assert this path ran.
               RECORD_USER_SCOPE("fbgemm::tbe_cpu_flattened_bags");
