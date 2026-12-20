@@ -19,6 +19,8 @@ from fbgemm_gpu.experimental.gemm.triton_gemm.fp8_gemm import (
     MINIMUM_BLOCK_N,
     prune_configs,
     prune_configs_h100_static,
+    quantize_fp8_row,
+    quantize_fp8_row_meta,
     USED_MATMUL_NON_PERSISTENT_CONFIGS,
 )
 from fbgemm_gpu.experimental.gemm.triton_gemm.matmul_perf_model import (
@@ -42,10 +44,30 @@ if torch.cuda.is_available():
         # packed_row unpacks the values, packed_row_raw returns just the packed tensor
         quantize_fp8_packed_row,
         quantize_fp8_packed_row_raw,
-        quantize_fp8_row,
-        quantize_fp8_row_meta,
         scale_fp8_row,
     )
+
+
+class TestFp8RowFallback(unittest.TestCase):
+    def test_align_rows_to(self) -> None:
+        for width, padded_width in ((3, 8), (8, 8), (13, 16)):
+            with self.subTest(width=width):
+                x = torch.arange(6 * width, dtype=torch.float32, device="cpu").reshape(
+                    2, 3, width
+                )
+                baseline, baseline_scale = quantize_fp8_row(x)
+                actual, scale = quantize_fp8_row(x, align_rows_to=8)
+                meta, meta_scale = quantize_fp8_row_meta(x, align_rows_to=8)
+
+                self.assertEqual(actual.shape, (2, 3, padded_width))
+                self.assertEqual(actual.shape, meta.shape)
+                self.assertEqual(scale.shape, meta_scale.shape)
+                self.assertEqual(actual.dtype, meta.dtype)
+                self.assertTrue(torch.equal(scale, baseline_scale))
+                expected = torch.nn.functional.pad(
+                    baseline.float(), (0, padded_width - width)
+                )
+                self.assertTrue(torch.equal(actual.float(), expected))
 
 
 @unittest.skipIf(
