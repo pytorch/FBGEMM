@@ -1105,17 +1105,18 @@ std::tuple<Tensor, Tensor> masked_select_jagged_1d(
                 return;
               }
               try {
-                const auto output_sizes = fbgemm::segmentedCopyByMask(
-                    elements,
-                    mask_span,
-                    segment_lengths,
-                    allocate_values,
-                    allocate_lengths);
+                const auto [elements_size, segment_lengths_size] =
+                    fbgemm::segmentedCopyByMask(
+                        elements,
+                        mask_span,
+                        segment_lengths,
+                        allocate_values,
+                        allocate_lengths);
 
                 masked_values.unsafeGetTensorImpl()->set_sizes_contiguous(
-                    {static_cast<int64_t>(output_sizes.elements)});
+                    {static_cast<int64_t>(elements_size)});
                 masked_lengths.unsafeGetTensorImpl()->set_sizes_contiguous(
-                    {static_cast<int64_t>(output_sizes.segmentLengths)});
+                    {static_cast<int64_t>(segment_lengths_size)});
               } catch (const fbgemm::Error& e) {
                 if (check_length.value_or(false)) {
                   throw;
