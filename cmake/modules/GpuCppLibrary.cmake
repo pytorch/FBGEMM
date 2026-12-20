@@ -299,11 +299,15 @@ function(gpu_cpp_library)
         # RocmSetup.cmake, and those suppressions must keep winning -- otherwise
         # `-Wall` re-enables things HIP deliberately turned off, such as
         # `-Wformat`. Do not reorder these two.
+        string(REPLACE ";" "\n" lib_hipcc_warning_flags "${_hipcc_warning_flags}")
+        string(SHA256 lib_hipcc_warning_hash "${lib_hipcc_warning_flags}")
+        set(lib_hipcc_warning_rsp "${CMAKE_CURRENT_BINARY_DIR}/hipcc_warnings_${lib_hipcc_warning_hash}.rsp")
+        file(WRITE "${lib_hipcc_warning_rsp}" "${lib_hipcc_warning_flags}\n")
         hip_add_library(${lib_name} ${args_TYPE}
             ${lib_sources_hipified}
             ${args_OTHER_SRCS}
             ${FBGEMM_HIP_HCC_LIBRARIES}
-            HIPCC_OPTIONS ${_hipcc_warning_flags} ${HIP_HCC_FLAGS} ${lib_hipcc_system_includes} ${args_HIPCC_FLAGS})
+            HIPCC_OPTIONS "@${lib_hipcc_warning_rsp}" ${HIP_HCC_FLAGS} ${lib_hipcc_system_includes} ${args_HIPCC_FLAGS})
 
         # Append ROCM includes
         target_include_directories(${lib_name} PUBLIC
