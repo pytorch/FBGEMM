@@ -37,6 +37,7 @@ namespace fbgemm::FBGEMM_SIMD_NAMESPACE {
 
 SegmentedCopyByMaskOutputSizes Kernels::SegmentedCopyByMask(
     const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const {
+  PlatformGuard _;
   uint64_t* const outElements =
       args.allocateElements(this->CountTrue(args.mask, args.numElements));
   int64_t* const outSegmentLengths =
@@ -441,6 +442,7 @@ SegmentedCopyByMaskOutputSizes SegmentedCopyByMaskImpl<T, Index>::operator()() {
 
 SegmentedCopyByMaskOutputSizes Kernels::SegmentedCopyByMask(
     const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const {
+  PlatformGuard _;
   return SegmentedCopyByMaskImpl<uint64_t, int64_t>{this, args}();
 }
 

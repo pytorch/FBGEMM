@@ -14,6 +14,8 @@
 namespace fbgemm::FBGEMM_SIMD_NAMESPACE {
 
 struct Kernels : FBGEMM_SIMD_BASE {
+  class PlatformGuard;
+
   static const Kernels instance;
 
   Kernels(const Kernels&) = delete;

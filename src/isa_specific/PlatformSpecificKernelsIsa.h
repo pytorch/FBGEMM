@@ -70,3 +70,5 @@
 #undef FBGEMM_SIMD_NAMESPACE
 
 #pragma pop_macro("FBGEMM_SIMD_NAMESPACE")
+
+#include "./KernelGuards.h"
