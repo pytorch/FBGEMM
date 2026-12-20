@@ -279,6 +279,12 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   int64_t mark_existing_keys(
       const at::Tensor& indices,
       int64_t inplace_update_ts_64b);
+  // The backend's keep_live_keys for CPU `indices`: keeps the rows it has
+  // through the full snapshot update in progress without reading or writing
+  // them. nullopt when the backend cannot.
+  std::optional<int64_t> keep_live_keys(
+      const at::Tensor& indices,
+      int64_t inplace_update_ts_64b);
 
   void log_inplace_update_stats();
 

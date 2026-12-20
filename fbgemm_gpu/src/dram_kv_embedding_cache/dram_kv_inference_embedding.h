@@ -659,6 +659,17 @@ class DramKVInferenceEmbedding
 
   void compact() override {}
 
+  std::optional<int64_t> keep_live_keys(
+      const at::Tensor& indices,
+      const at::Tensor& count,
+      uint32_t inplace_update_ts) override {
+    // Without timestamp eviction there are no stamps to keep rows by.
+    if (!feature_evict_) {
+      return std::nullopt;
+    }
+    return mark_existing_keys(indices, count, inplace_update_ts);
+  }
+
   int64_t mark_existing_keys(
       const at::Tensor& indices,
       const at::Tensor& count,
