@@ -38,6 +38,17 @@ __global__ __launch_bounds__(kMaxThreads) void jagged_softmax_kernel(
     const index_t row_end = offsets[b + 1];
     const auto length = min(row_end - row_start, (index_t)max_L);
 
+    // Zero only the truncated rows, including when max_L is zero.
+    if (length >= 0 && length < row_end - row_start) {
+      for (int64_t d = blockIdx.x; d < D; d += gridDim.x) {
+        for (int64_t l = static_cast<int64_t>(length) + tid;
+             l < row_end - row_start;
+             l += blockDim.x) {
+          output[row_start + l][d] = 0;
+        }
+      }
+    }
+
     if (length > 0) {
       const auto num_l_blocks =
           (length + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;

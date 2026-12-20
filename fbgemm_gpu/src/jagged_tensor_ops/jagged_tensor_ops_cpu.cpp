@@ -1480,6 +1480,14 @@ void jagged_softmax_kernel(
     const auto row_end = offsets[b + 1];
     const auto length =
         std::min(row_end - row_start, static_cast<index_t>(max_L));
+    // Truncated rows remain in the jagged output but do not enter softmax.
+    if (length >= 0 && length < row_end - row_start) {
+      for (const auto row : c10::irange(row_start + length, row_end)) {
+        for (const auto d : c10::irange(D)) {
+          output[row][d] = 0;
+        }
+      }
+    }
 
     if (length == 0)
       continue;
@@ -1543,6 +1551,14 @@ void jagged_softmax_backward_kernel(
     const auto row_end = offsets[b + 1];
     const auto length =
         std::min(row_end - row_start, static_cast<index_t>(max_L));
+    // Rows excluded from the softmax have zero gradient.
+    if (length >= 0 && length < row_end - row_start) {
+      for (const auto row : c10::irange(row_start + length, row_end)) {
+        for (const auto d : c10::irange(D)) {
+          grad_input[row][d] = 0;
+        }
+      }
+    }
     if (length == 0)
       continue;
     for (const auto d : c10::irange(D)) {
