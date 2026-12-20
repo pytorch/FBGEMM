@@ -19,12 +19,6 @@
 
 namespace fbgemm {
 
-struct SegmentedCopyByMaskOutputSizes {
-  size_t elements = 0;
-  size_t segmentLengths = 0;
-  bool invalidInput = false;
-};
-
 struct PlatformSpecificKernels {
   PlatformSpecificKernels(const PlatformSpecificKernels&) = delete;
   PlatformSpecificKernels(PlatformSpecificKernels&&) = delete;
@@ -63,6 +57,12 @@ struct PlatformSpecificKernels {
     // for the algorithm. The algorithm returns the sizes it actually used.
     const AbiCallbackBase<T*(size_t)>& allocateElements;
     const AbiCallbackBase<Index*(size_t)>& allocateSegmentLengths;
+  };
+
+  struct SegmentedCopyByMaskOutputSizes {
+    size_t elements = 0;
+    size_t segmentLengths = 0;
+    bool invalidInput = false;
   };
 
   virtual SegmentedCopyByMaskOutputSizes SegmentedCopyByMask(

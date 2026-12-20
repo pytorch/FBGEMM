@@ -60,7 +60,7 @@ std::optional<SegmentedCopyByMaskTestUtils::Output> segmentedCopyByMaskControl(
       std::move(outElements), std::move(outSegmentLengths)};
 }
 
-SegmentedCopyByMaskOutputSizes callKernel(
+PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes callKernel(
     const PlatformSpecificKernels& kernel,
     std::span<const uint64_t> elements,
     std::span<const bool> mask,
@@ -105,23 +105,24 @@ std::optional<SegmentedCopyByMaskTestUtils::Output> kernelOutput(
   size_t segmentLengthsAllocations = 0;
   size_t allocatedElements = 0;
   size_t allocatedSegmentLengths = 0;
-  const SegmentedCopyByMaskOutputSizes sizes = callKernel(
-      kernel,
-      elements,
-      mask,
-      segmentLengths,
-      abiCallback<uint64_t*(size_t)>([&](size_t size) {
-        ++elementsAllocations;
-        allocatedElements = size;
-        outElements = allocate.elements(size);
-        return outElements.get();
-      }),
-      abiCallback<int64_t*(size_t)>([&](size_t size) {
-        ++segmentLengthsAllocations;
-        allocatedSegmentLengths = size;
-        outSegmentLengths = allocate.segmentLengths(size);
-        return outSegmentLengths.get();
-      }));
+  const PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes sizes =
+      callKernel(
+          kernel,
+          elements,
+          mask,
+          segmentLengths,
+          abiCallback<uint64_t*(size_t)>([&](size_t size) {
+            ++elementsAllocations;
+            allocatedElements = size;
+            outElements = allocate.elements(size);
+            return outElements.get();
+          }),
+          abiCallback<int64_t*(size_t)>([&](size_t size) {
+            ++segmentLengthsAllocations;
+            allocatedSegmentLengths = size;
+            outSegmentLengths = allocate.segmentLengths(size);
+            return outSegmentLengths.get();
+          }));
 
   const std::string name(kernel.name());
   expectRangesEqual(elements, inputElements, name + " input elements", loc);
