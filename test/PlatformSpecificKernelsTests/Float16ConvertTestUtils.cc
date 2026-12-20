@@ -38,7 +38,7 @@ void Float16ConvertTestUtils::f16ToF32(
     std::span<float> out) const {
   runAllKernels(
       kernels,
-      [](const PlatformSpecificKernels& k, auto... args) {
+      [](const detail::PlatformSpecificKernels& k, auto... args) {
         k.Float16ToFloat32(args...);
       },
       in,
@@ -52,7 +52,7 @@ void Float16ConvertTestUtils::f32ToF16(
   runAllKernels(
       kernels,
       [doClip](
-          const PlatformSpecificKernels& k,
+          const detail::PlatformSpecificKernels& k,
           const float* src,
           float16* dst,
           size_t size) {

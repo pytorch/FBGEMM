@@ -362,7 +362,6 @@ def get_fbgemm_generic_srcs(with_base = False):
 
 def get_fbgemm_public_headers():
     return [
-        "include/fbgemm/Abi.h",
         "include/fbgemm/Assert.h",
         "include/fbgemm/ConvUtils.h",
         "include/fbgemm/Fbgemm.h",
@@ -370,8 +369,9 @@ def get_fbgemm_public_headers():
         "include/fbgemm/FbgemmConvert.h",
         "include/fbgemm/FbgemmCountTrue.h",
         "include/fbgemm/FbgemmEmbedding.h",
+        "include/fbgemm/detail/Abi.h",
         "include/fbgemm/detail/EmbeddingSpMDMFP8.h",
-        "include/fbgemm/detail/PlatformSpecificKernelsInterface.h",
+        "include/fbgemm/detail/PlatformSpecificKernels.h",
         "include/fbgemm/FbgemmFP16.h",
         "include/fbgemm/FbgemmFP32.h",
         "include/fbgemm/FbgemmFPCommon.h",
@@ -401,19 +401,19 @@ def get_fbgemm_public_headers():
 def get_fbgemm_platform_kernels_dispatch_srcs():
     return [
         "src/InstructionSet.cc",
-        "src/PlatformSpecificKernels.cc",
+        "src/PlatformSpecificKernelsDispatch.cc",
     ]
 
 def get_fbgemm_platform_kernels_srcs():
     return [
-        "src/isa_specific/FbgemmBfloat16ConvertKernelsAutovectorized.cc",
-        "src/isa_specific/FbgemmBfloat16ConvertKernelsIntrinsics.cc",
-        "src/isa_specific/FbgemmCountTrueKernelsAutovectorized.cc",
-        "src/isa_specific/FbgemmFloat16ConvertKernelsAutovectorized.cc",
-        "src/isa_specific/FbgemmFloat16ConvertKernelsIntrinsics.cc",
-        "src/isa_specific/FbgemmSegmentedCopyByMaskKernels.cc",
-        "src/isa_specific/KernelGuards.cc",
-        "src/isa_specific/PlatformSpecificKernelsIsa.cc",
+        "src/platform_specific/FbgemmBfloat16ConvertKernelsAutovectorized.cc",
+        "src/platform_specific/FbgemmBfloat16ConvertKernelsIntrinsics.cc",
+        "src/platform_specific/FbgemmCountTrueKernelsAutovectorized.cc",
+        "src/platform_specific/FbgemmFloat16ConvertKernelsAutovectorized.cc",
+        "src/platform_specific/FbgemmFloat16ConvertKernelsIntrinsics.cc",
+        "src/platform_specific/FbgemmSegmentedCopyByMaskKernels.cc",
+        "src/platform_specific/Kernels.cc",
+        "src/platform_specific/PlatformGuard.cc",
     ]
 
 _PLATFORM_KERNELS_ISAS = {

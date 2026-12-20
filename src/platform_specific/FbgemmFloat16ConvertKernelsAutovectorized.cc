@@ -6,7 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include "./PlatformSpecificKernelsIsa.h"
+#include "./Platforms.h"
 
 #if FBGEMM_SIMD_IN(ref) || \
     (defined(FBGEMM_HAS_FLOAT16) && FBGEMM_SIMD_IN(avx2, avx512, neon))

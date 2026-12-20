@@ -17,7 +17,7 @@
 #include <cstdlib>
 #include <string>
 #include <unordered_map>
-#include "./PlatformSpecificKernels.h"
+#include "./PlatformSpecificKernelsDispatch.h"
 #include "fbgemm/Utils.h"
 
 namespace fbgemm {

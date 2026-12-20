@@ -8,7 +8,7 @@
 
 #include <gtest/gtest.h>
 
-#include "src/isa_specific/PlatformSpecificKernelsMacros.h" // @manual
+#include "src/platform_specific/PlatformSpecificKernelsMacros.h" // @manual
 
 TEST(PlatformSpecificKernelsMacrosTest, RefOnlyWhenListed) {
 #define FBGEMM_SIMD_NAMESPACE ref

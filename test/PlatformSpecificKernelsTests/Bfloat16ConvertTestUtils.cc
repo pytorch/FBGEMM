@@ -21,7 +21,7 @@ void Bfloat16ConvertTestUtils::b16ToF32(
     std::span<float> out) const {
   runAllKernels(
       kernels,
-      [](const PlatformSpecificKernels& k, auto... args) {
+      [](const detail::PlatformSpecificKernels& k, auto... args) {
         k.BFloat16ToFloat32(args...);
       },
       in,
@@ -33,7 +33,7 @@ void Bfloat16ConvertTestUtils::f32ToB16(
     std::span<bfloat16> out) const {
   runAllKernels(
       kernels,
-      [](const PlatformSpecificKernels& k, auto... args) {
+      [](const detail::PlatformSpecificKernels& k, auto... args) {
         k.Float32ToBFloat16(args...);
       },
       in,
