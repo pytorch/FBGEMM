@@ -12,12 +12,12 @@
 #include <vector>
 
 #include "fbgemm/Types.h"
-#include "src/PlatformSpecificKernels.h" // @manual
+#include "src/PlatformSpecificKernelsDispatch.h" // @manual
 
 namespace fbgemm {
 
 struct Bfloat16ConvertTestUtils {
-  std::vector<const PlatformSpecificKernels*> kernels =
+  std::vector<const detail::PlatformSpecificKernels*> kernels =
       supportedPlatformKernels();
 
   void b16ToF32(std::span<const bfloat16> in, std::span<float> out) const;

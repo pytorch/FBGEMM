@@ -6,7 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include "./PlatformSpecificKernelsIsa.h"
+#include "./Platforms.h"
 
 // We use autovectorization if the compiler can, see
 // FbgemmFloat16ConvertKernelsAutovectorized.cc.

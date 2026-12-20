@@ -11,39 +11,39 @@
 #include <vector>
 
 #include "fbgemm/FbgemmBuild.h"
-#include "fbgemm/detail/PlatformSpecificKernelsInterface.h"
+#include "fbgemm/detail/PlatformSpecificKernels.h"
 
 namespace fbgemm {
 
 namespace ref {
-const PlatformSpecificKernels& kernels() noexcept;
+const detail::PlatformSpecificKernels& kernels() noexcept;
 } // namespace ref
 namespace avx2 {
-const PlatformSpecificKernels& kernels() noexcept;
+const detail::PlatformSpecificKernels& kernels() noexcept;
 } // namespace avx2
 namespace avx2_bmi {
-const PlatformSpecificKernels& kernels() noexcept;
+const detail::PlatformSpecificKernels& kernels() noexcept;
 } // namespace avx2_bmi
 namespace avx512_256 {
-const PlatformSpecificKernels& kernels() noexcept;
+const detail::PlatformSpecificKernels& kernels() noexcept;
 } // namespace avx512_256
 namespace avx512_256_bf16 {
-const PlatformSpecificKernels& kernels() noexcept;
+const detail::PlatformSpecificKernels& kernels() noexcept;
 } // namespace avx512_256_bf16
 namespace avx512 {
-const PlatformSpecificKernels& kernels() noexcept;
+const detail::PlatformSpecificKernels& kernels() noexcept;
 } // namespace avx512
 namespace avx512_bf16 {
-const PlatformSpecificKernels& kernels() noexcept;
+const detail::PlatformSpecificKernels& kernels() noexcept;
 } // namespace avx512_bf16
 namespace neon {
-const PlatformSpecificKernels& kernels() noexcept;
+const detail::PlatformSpecificKernels& kernels() noexcept;
 } // namespace neon
 namespace sve128 {
-const PlatformSpecificKernels& kernels() noexcept;
+const detail::PlatformSpecificKernels& kernels() noexcept;
 } // namespace sve128
 
-FBGEMM_API std::vector<const PlatformSpecificKernels*>
+FBGEMM_API std::vector<const detail::PlatformSpecificKernels*>
 supportedPlatformKernels();
 
 FBGEMM_API void initializePlatformDispatch(bool force = false) noexcept;

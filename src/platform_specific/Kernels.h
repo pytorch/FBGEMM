@@ -8,7 +8,7 @@
 
 #ifndef FBGEMM_SIMD_BASE
 #error \
-    "Internal: PlatformSpecificKernelsIsa.h includes this once per platform. To call platform kernels, include PlatformSpecificKernels.h and use fbgemm::platformKernels()."
+    "Internal: Platforms.h includes this once per platform. To call platform kernels, include fbgemm/detail/PlatformSpecificKernels.h and use fbgemm::detail::platformSpecificKernels()."
 #endif
 
 namespace fbgemm::FBGEMM_SIMD_NAMESPACE {

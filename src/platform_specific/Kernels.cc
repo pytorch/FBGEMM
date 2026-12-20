@@ -6,7 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include "./PlatformSpecificKernelsIsa.h"
+#include "./Platforms.h"
 
 #define FBGEMM_SIMD_STRINGIFY_IMPL(x) #x
 #define FBGEMM_SIMD_STRINGIFY(x) FBGEMM_SIMD_STRINGIFY_IMPL(x)
@@ -19,7 +19,7 @@ std::string_view Kernels::name() const noexcept {
   return FBGEMM_SIMD_STRINGIFY(FBGEMM_SIMD_NAMESPACE);
 }
 
-const PlatformSpecificKernels& kernels() noexcept {
+const detail::PlatformSpecificKernels& kernels() noexcept {
   return Kernels::instance;
 }
 
