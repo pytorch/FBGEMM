@@ -27,7 +27,7 @@ using Tensor = at::Tensor;
 namespace nbit {
 
 {% if nobag and not weighted %}
-{% for long_l_type, long_l_dim in [("INT4", 64), ("INT8", 128)] %}
+{% for long_l_type, long_l_dim in [("INT4", 64), ("INT8", 128)] + ([] if is_rocm else [("INT8", 64)]) %}
 __launch_bounds__(4 * {{ 64 if is_rocm else 32 }})
 __global__ void
 {{ long_l_type }}_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d{{ long_l_dim }}{{ "_gfx942" if is_rocm and long_l_type == "INT4" else "" }}(
@@ -612,6 +612,7 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
         {%- endif %}
         {%- if nobag and not weighted and not is_rocm %}
         {{- launch_cuda_long_l("INT8", 128, 32, 64) }}
+        {{- launch_cuda_long_l("INT8", 64, 16, 32) }}
         {%- endif %}
         if(use_rocm_packed_bag_mode) {
           if (max_int8_128b_rows > 0) {
