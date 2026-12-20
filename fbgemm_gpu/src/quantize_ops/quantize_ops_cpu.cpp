@@ -10,6 +10,7 @@
 #include <ATen/core/op_registration/op_registration.h>
 #include <fbgemm_gpu/sparse_ops.h>
 #include <torch/library.h>
+#include <array>
 #include "fbgemm/QuantUtils.h"
 #include "fbgemm_gpu/embedding_common.h"
 #include "fbgemm_gpu/quantize_ops_utils.h"
@@ -549,6 +550,25 @@ static Tensor float_or_half_to_grouped_int4_e4m3_cpu(
   return output;
 }
 
+/// The FP16 value of every nibble under every float8_e4m3fn scale byte, at
+/// [scale byte * 16 + nibble], so decoding a value is a table read that gives
+/// the bits grouped_int4_e4m3::dequantize_row computes.
+static const std::array<at::Half, 256 * 16>& grouped_int4_e4m3_half_table() {
+  static const auto table = [] {
+    std::array<at::Half, 256 * 16> values;
+    for (const auto scale_bits : c10::irange(256)) {
+      const auto scale = static_cast<float>(c10::Float8_e4m3fn(
+          static_cast<uint8_t>(scale_bits), c10::Float8_e4m3fn::from_bits()));
+      for (const auto nibble : c10::irange(16)) {
+        values[scale_bits * 16 + nibble] = static_cast<at::Half>(
+            grouped_int4_e4m3::decode(static_cast<uint8_t>(nibble), scale));
+      }
+    }
+    return values;
+  }();
+  return table;
+}
+
 /// @ingroup quantize-data-cpu
 ///
 /// Decodes the first `dim` values of each packed row; trailing row bytes past
@@ -581,9 +601,20 @@ static Tensor grouped_int4_e4m3_to_half_cpu(
   auto output = at::empty({nrows, dim}, input.options().dtype(at::kHalf));
   const auto* input_data = input_contig->const_data_ptr<uint8_t>();
   auto* output_data = output.mutable_data_ptr<at::Half>();
+  // Each value is a table read instead of a multiply and an FP32 to FP16
+  // conversion.
+  const auto* table = grouped_int4_e4m3_half_table().data();
   for (const auto row : c10::irange(nrows)) {
-    grouped_int4_e4m3::dequantize_row(
-        input_data + row * row_bytes, dim, group_size, output_data + row * dim);
+    grouped_int4_e4m3::dequantize_row_by_group(
+        input_data + row * row_bytes,
+        dim,
+        group_size,
+        output_data + row * dim,
+        [table](uint8_t scale_bits) {
+          const at::Half* group_values = table + scale_bits * 16;
+          return
+              [group_values](uint8_t nibble) { return group_values[nibble]; };
+        });
   }
   return as_bytes ? output.view(at::kByte) : output;
 }

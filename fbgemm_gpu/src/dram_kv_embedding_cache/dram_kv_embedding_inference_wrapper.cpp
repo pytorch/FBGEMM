@@ -3342,6 +3342,16 @@ int64_t DramKVEmbeddingInferenceWrapper::mark_existing_keys(
       indices, count, static_cast<std::uint32_t>(inplace_update_ts_64b));
 }
 
+std::optional<int64_t> DramKVEmbeddingInferenceWrapper::keep_live_keys(
+    const at::Tensor& indices,
+    int64_t inplace_update_ts_64b) {
+  TORCH_CHECK(indices.device().is_cpu(), "keep_live_keys takes CPU indices");
+  const auto keys = indices.to(at::kLong).contiguous().reshape({-1});
+  const auto count = at::tensor({keys.numel()}, at::ScalarType::Long);
+  return backend_binding().backend->keep_live_keys(
+      keys, count, static_cast<std::uint32_t>(inplace_update_ts_64b));
+}
+
 void DramKVEmbeddingInferenceWrapper::log_inplace_update_stats() {
   backend_binding().backend->log_inplace_update_stats();
   const auto written = fill_written_rows_.load();

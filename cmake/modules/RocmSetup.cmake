@@ -17,9 +17,10 @@ if(FBGEMM_BUILD_VARIANT STREQUAL BUILD_VARIANT_ROCM)
   include(Hipify)
 
   # Configure compiler for HIP
+  set(FBGEMM_HIP_WARNING_FLAGS "${CMAKE_CURRENT_BINARY_DIR}/fbgemm_hip_warning_flags.rsp")
+  file(WRITE "${FBGEMM_HIP_WARNING_FLAGS}" "-Wno-#pragma-messages\n-Wno-#warnings\n")
   list(APPEND HIP_HCC_FLAGS
-    " \"-Wno-#pragma-messages\" "
-    " \"-Wno-#warnings\" "
+    "@${FBGEMM_HIP_WARNING_FLAGS}"
     -fclang-abi-compat=17
     -Wno-cuda-compat
     -Wno-deprecated-declarations

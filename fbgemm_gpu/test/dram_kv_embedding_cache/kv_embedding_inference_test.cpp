@@ -299,6 +299,40 @@ TEST_F(KVEmbeddingInferenceTest, MarkExistingKeysCountsOnlyResidentRows) {
   EXPECT_EQ(markRange(50, 10, 5000), 0);
 }
 
+// keep_live_keys stamps the rows the store has, so the full update's evict at
+// that cutoff keeps them, and counts only those.
+TEST_F(KVEmbeddingInferenceTest, KeptRowsSurviveTheEvictAtTheirCutoff) {
+  insertEmbedding(1, 1000);
+  insertEmbedding(2, 1000);
+
+  const auto kept = backend_->keep_live_keys(
+      at::tensor({int64_t{1}, int64_t{50}}, at::kLong),
+      at::tensor({int64_t{2}}, at::kLong),
+      5000);
+
+  ASSERT_TRUE(kept.has_value());
+  EXPECT_EQ(*kept, 1);
+  backend_->trigger_feature_evict(5000);
+  backend_->wait_until_eviction_done();
+  EXPECT_EQ(backend_->get_num_rows(), 1);
+  EXPECT_TRUE(verifyEmbedding(readEmbedding(1), generateEmbedding(1)));
+}
+
+TEST_F(KVEmbeddingInferenceTest, KeepNeedsTimestampEviction) {
+  DramKVInferenceEmbedding<float> store(
+      EMBEDDING_DIM,
+      -0.1,
+      0.1,
+      /*feature_evict_config=*/std::nullopt,
+      NUM_SHARDS);
+  EXPECT_FALSE(store
+                   .keep_live_keys(
+                       at::tensor({int64_t{1}}, at::kLong),
+                       at::tensor({int64_t{1}}, at::kLong),
+                       5000)
+                   .has_value());
+}
+
 // Concurrent reads test
 TEST_F(KVEmbeddingInferenceTest, ConcurrentReads) {
   LOG(INFO) << "=== ConcurrentReads Test ===";

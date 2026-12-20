@@ -2333,10 +2333,17 @@ class NBitFowardTest(NBitFowardTestCommon):
 LONG_L_MAX_BAGS = 4096
 LONG_L_MIN_ROWS_PER_BAG = 8
 # Long-L dispatch also requires its backend-specific feature gate.
-LONG_L_KERNEL_NAME = "long_L_d64"
+LONG_L_KERNEL_NAME = (
+    "INT4_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d64"
+)
 # The INT8 counterpart takes the same configuration with INT8 tables and
 # D == 128, on gfx942 or gfx950, behind TBE_ROCM_INFERENCE_NOBAG_LONG_L_INT8.
 LONG_L_INT8_KERNEL_NAME = "long_L_d128"
+# On CUDA, INT8 tables with D == 64 also take a long-L kernel, behind
+# TBE_CUDA_INFERENCE_NOBAG_LONG_L like the others.
+LONG_L_INT8_D64_KERNEL_NAME = (
+    "INT8_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d64"
+)
 
 
 def is_gfx942(device: torch.device | int) -> bool:
@@ -2411,6 +2418,7 @@ class NBitLongLNobagTest(unittest.TestCase):
         row_alignment: int = 16,
         expect_long_l: bool = False,
         expect_long_l_int8: bool = False,
+        expect_long_l_int8_d64: bool | None = None,
     ) -> None:
         """Compare a no-bag forward with directly gathered dequantized rows.
 
@@ -2527,7 +2535,9 @@ class NBitLongLNobagTest(unittest.TestCase):
         check_int8 = check_cuda or (
             self.assert_long_l_int8_dispatch and is_long_l_int8_arch(device)
         )
-        if check_int4 or check_int8:
+        # Only CUDA has the INT8 D64 kernel; None leaves its dispatch unchecked.
+        check_int8_d64 = check_cuda and expect_long_l_int8_d64 is not None
+        if check_int4 or check_int8 or check_int8_d64:
             # With a gate on, ``expect_long_l`` (INT4) or ``expect_long_l_int8``
             # says whether this case is inside that specialization's guard.
             with torch.profiler.profile(
@@ -2542,6 +2552,11 @@ class NBitLongLNobagTest(unittest.TestCase):
             if check_int8:
                 ran_long_l_int8 = any(LONG_L_INT8_KERNEL_NAME in n for n in names)
                 self.assertEqual(ran_long_l_int8, expect_long_l_int8)
+            if check_int8_d64:
+                ran_long_l_int8_d64 = any(
+                    LONG_L_INT8_D64_KERNEL_NAME in n for n in names
+                )
+                self.assertEqual(ran_long_l_int8_d64, expect_long_l_int8_d64)
         else:
             output = op(indices=lookup_indices, offsets=lookup_offsets)
 
@@ -2881,10 +2896,11 @@ class NBitLongLNobagTest(unittest.TestCase):
         pruned_prob: float,
         seed: int,
     ) -> None:
-        """Moving any one INT8 guard condition just outside falls back correctly."""
+        """Moving any one INT8 guard condition just outside falls back correctly.
+        D moves to 32, as D == 64 takes the INT8 D64 kernel on CUDA."""
         just_outside: dict[str, dict[str, Any]] = {
             "weights_ty": {"weights_tys": [SparseType.INT4] * T},
-            "D": {"D": 64},
+            "D": {"D": 32},
             "location": {"location": EmbeddingLocation.MANAGED},
             "row_alignment": {"row_alignment": 32},
             "output_dtype": {"output_dtype": SparseType.FP32},
@@ -2907,6 +2923,7 @@ class NBitLongLNobagTest(unittest.TestCase):
                     num_trailing=0,
                     seed=seed,
                     expect_long_l_int8=False,
+                    expect_long_l_int8_d64=False,
                     **config,
                 )
 
@@ -2958,6 +2975,161 @@ class NBitLongLNobagTest(unittest.TestCase):
             bounds_check_version=bounds_check_version,
             D=128,
             expect_long_l_int8=True,
+        )
+
+    @unittest.skipIf(*gpu_unavailable)
+    @given(
+        tables_and_bags=long_l_tables_and_bags(),
+        E=st.integers(min_value=1, max_value=2000),
+        mean_L=st.sampled_from([LONG_L_MIN_ROWS_PER_BAG, 64, 512]),
+        empty_bag_prob=st.sampled_from([0.0, 0.25]),
+        pruned_prob=st.sampled_from([0.0, 0.1]),
+        num_trailing=st.sampled_from([0, 1, 37]),
+        num_leading=st.sampled_from([0, 1, 37]),
+        bounds_check_version=st.sampled_from([1, 2]),
+        indices_dtype=st.sampled_from([torch.int32, torch.int64]),
+        seed=st.integers(min_value=0, max_value=2**31 - 1),
+    )
+    @example(
+        tables_and_bags=(1, 12),
+        E=1000,
+        mean_L=512,
+        empty_bag_prob=0.0,
+        pruned_prob=0.0,
+        num_trailing=0,
+        num_leading=0,
+        bounds_check_version=1,
+        indices_dtype=torch.int32,
+        seed=0,
+    )
+    @settings(verbosity=VERBOSITY, max_examples=MAX_EXAMPLES, deadline=None)
+    def test_int8_d64_long_l(
+        self,
+        tables_and_bags: tuple[int, int],
+        E: int,
+        mean_L: int,
+        empty_bag_prob: float,
+        pruned_prob: float,
+        num_trailing: int,
+        num_leading: int,
+        bounds_check_version: int,
+        indices_dtype: torch.dtype,
+        seed: int,
+    ) -> None:
+        """Every case satisfies the CUDA INT8 D64 specialization's guard."""
+        T, B = tables_and_bags
+        self._check_long_l_nobag(
+            [SparseType.INT8] * T,
+            E,
+            B,
+            mean_L,
+            empty_bag_prob,
+            pruned_prob,
+            num_trailing,
+            seed,
+            num_leading=num_leading,
+            bounds_check_version=bounds_check_version,
+            D=64,
+            indices_dtype=indices_dtype,
+            expect_long_l_int8_d64=True,
+        )
+
+    @unittest.skipIf(*gpu_unavailable)
+    @given(
+        T=st.integers(min_value=1, max_value=6),
+        E=st.integers(min_value=1, max_value=2000),
+        B=st.integers(min_value=1, max_value=48),
+        empty_bag_prob=st.sampled_from([0.0, 0.25]),
+        pruned_prob=st.sampled_from([0.0, 0.1]),
+        seed=st.integers(min_value=0, max_value=2**31 - 1),
+    )
+    @settings(
+        verbosity=VERBOSITY, max_examples=MAX_EXAMPLES_LONG_RUNNING, deadline=None
+    )
+    def test_int8_d64_long_l_dispatch_boundaries(
+        self,
+        T: int,
+        E: int,
+        B: int,
+        empty_bag_prob: float,
+        pruned_prob: float,
+        seed: int,
+    ) -> None:
+        """Moving any one INT8 D64 guard condition just outside falls back
+        correctly. INT4 tables keep D == 128 so no specialization takes them."""
+        just_outside: dict[str, dict[str, Any]] = {
+            "weights_ty": {"weights_tys": [SparseType.INT4] * T, "D": 128},
+            "D": {"D": 32},
+            "location": {"location": EmbeddingLocation.MANAGED},
+            "row_alignment": {"row_alignment": 32},
+            "output_dtype": {"output_dtype": SparseType.FP32},
+            "num_bags": {"B": LONG_L_MAX_BAGS // T + 1},
+            "mean_L": {"mean_L": LONG_L_MIN_ROWS_PER_BAG - 1},
+        }
+        for outside, override in just_outside.items():
+            config: dict[str, Any] = {
+                "weights_tys": [SparseType.INT8] * T,
+                "B": B,
+                "mean_L": LONG_L_MIN_ROWS_PER_BAG,
+                "D": 64,
+                **override,
+            }
+            with self.subTest(outside=outside):
+                self._check_long_l_nobag(
+                    E=E,
+                    empty_bag_prob=empty_bag_prob,
+                    pruned_prob=pruned_prob,
+                    num_trailing=0,
+                    seed=seed,
+                    expect_long_l_int8_d64=False,
+                    **config,
+                )
+
+    @unittest.skipIf(*gpu_unavailable)
+    @given(
+        weights_tys=long_l_mixed_weights_tys(primary=SparseType.INT8),
+        E=st.integers(min_value=1, max_value=2000),
+        B=st.integers(min_value=1, max_value=LONG_L_MAX_BAGS // 6),
+        mean_L=st.sampled_from([LONG_L_MIN_ROWS_PER_BAG, 64, 512]),
+        empty_bag_prob=st.sampled_from([0.0, 0.25]),
+        pruned_prob=st.sampled_from([0.0, 0.1]),
+        num_trailing=st.sampled_from([0, 1, 37]),
+        num_leading=st.sampled_from([0, 1, 37]),
+        bounds_check_version=st.sampled_from([1, 2]),
+        seed=st.integers(min_value=0, max_value=2**31 - 1),
+    )
+    @settings(
+        verbosity=VERBOSITY, max_examples=MAX_EXAMPLES_LONG_RUNNING, deadline=None
+    )
+    def test_int8_d64_long_l_mixed_types(
+        self,
+        weights_tys: list[SparseType],
+        E: int,
+        B: int,
+        mean_L: int,
+        empty_bag_prob: float,
+        pruned_prob: float,
+        num_trailing: int,
+        num_leading: int,
+        bounds_check_version: int,
+        seed: int,
+    ) -> None:
+        """INT8 D64 tables mixed with other weight types keep every table
+        correct. INT4 tables here are inside the INT4 D64 specialization."""
+        self._check_long_l_nobag(
+            weights_tys,
+            E,
+            B,
+            mean_L,
+            empty_bag_prob,
+            pruned_prob,
+            num_trailing,
+            seed,
+            num_leading=num_leading,
+            bounds_check_version=bounds_check_version,
+            D=64,
+            expect_long_l=SparseType.INT4 in weights_tys,
+            expect_long_l_int8_d64=True,
         )
 
 

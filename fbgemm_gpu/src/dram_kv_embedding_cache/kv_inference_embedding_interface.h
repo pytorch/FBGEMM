@@ -191,6 +191,22 @@ class KVInferenceEmbeddingInterface {
       const at::Tensor& count,
       uint32_t inplace_update_ts) = 0;
 
+  /// Keep the rows the store already has for `indices` through the full
+  /// snapshot update in progress, without reading or writing any embedding
+  /// data: a store that evicts by timestamp stamps them with
+  /// `inplace_update_ts` (mark_existing_keys), and one staging the snapshot
+  /// carries them into it unchanged unless the snapshot wrote them. No
+  /// eviction may run until it returns.
+  ///
+  /// @return How many of `indices` the store has, or nullopt when the backend
+  /// cannot keep rows this way, e.g. a store without timestamp eviction
+  virtual std::optional<int64_t> keep_live_keys(
+      const at::Tensor& /* indices */,
+      const at::Tensor& /* count */,
+      uint32_t /* inplace_update_ts */) {
+    return std::nullopt;
+  }
+
   /// Trigger feature eviction
   ///
   /// @param inplace_update_ts Optional timestamp for eviction threshold
