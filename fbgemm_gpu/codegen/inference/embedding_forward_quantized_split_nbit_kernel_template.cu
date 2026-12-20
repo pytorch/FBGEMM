@@ -54,8 +54,8 @@ __device__ __forceinline__ int32_t find_table_for_output_row_long_l(
 
 {% if nobag and not weighted and emb_weight_type.enum_name in ["INT4", "INT8"] %}
 {% set long_l_int4 = emb_weight_type.enum_name == "INT4" %}
-{% set long_l_dim = 64 if long_l_int4 else 128 %}
 {% set long_l_outputs_per_thread = 8 if long_l_int4 else 4 %}
+{% for long_l_dim in ([64] if long_l_int4 else ([128] if is_rocm else [128, 64])) %}
 
 __launch_bounds__(4 * {{ 64 if is_rocm else 32 }})
 __global__ void
@@ -93,7 +93,7 @@ __global__ void
   static_assert(kLanesPerRow * kOutputsPerThread == kD);
   static_assert(kLanesPerRow * sizeof(uint32_t) == kD / {{ 2 if long_l_int4 else 1 }});
   static_assert(kWaveSize % kLanesPerRow == 0);
-  static_assert(kRowBytes == {{ 48 if long_l_int4 else 144 }});
+  static_assert(kRowBytes == {{ 48 if long_l_int4 else (144 if long_l_dim == 128 else 80) }});
 
   {%- if is_rocm %}
   const int32_t T = weights_offsets.size(0);
@@ -161,6 +161,7 @@ __global__ void
         kOutputsPerThread);
   }
 }
+{% endfor %}
 {% endif %}
 
 // TODO: increase code sharing (templates for accumulator_ty, accumulation, outputs per thread, etc?)
