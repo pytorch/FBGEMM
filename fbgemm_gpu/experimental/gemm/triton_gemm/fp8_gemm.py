@@ -2718,7 +2718,8 @@ def triton_quantize_fp8_row(
     Args:
         a (Tensor): higher precision input tensor of 4 dimension.
         scale_ub (Tensor): Maximum allowed value for scale.
-        zero_start_index_M (Tensor): Indicates number of nonzero elements in each row.
+        zero_start_index_M (Tensor): Number of valid rows per matrix in the last two dimensions.
+            Rows at or beyond this count are zero-filled.
         align_rows_to: Pad rows to align to this value. Useful for downstream kernels accepting specific sizes (e.g., multiple of 16)
 
     Returns:
@@ -3165,7 +3166,8 @@ def quantize_fp8_row(
     Args:
         a (Tensor): Input high precision tensor. Required to have no more than 4 dimension
         scale_ub (Tensor): Maximum allowed value for scale.
-        zero_start_index_M (Tensor): Indicates number of nonzero elements in each row.
+        zero_start_index_M (Tensor): Number of valid rows per matrix in the last two dimensions.
+            Rows at or beyond this count are zero-filled.
         use_triton (bool): Whether to use triton kernel or pytorch.
         output_device (torch.device): Device to optionally move the scaled tensors to.
         align_rows_to: Pad rows to align to this value. Useful for downstream kernels accepting specific sizes (e.g., multiple of 16)
@@ -3203,21 +3205,29 @@ def quantize_fp8_row(
     a_scale = max_fp8 / row_max.to(torch.float32)  # pyre-ignore
     a_scale[a_scale == float("inf")] = 1.0  # pyre-ignore
     a_fp8 = a * a_scale[..., None]  # pyre-ignore
-    # Cast and move data to output device (for cpu weight loading).
-    if align_rows_to is None:
-        a_fp8 = a_fp8.to(device=output_device, dtype=pt_dtype)
-    else:
-        # Match the contiguous layout of the fake and Triton outputs even for
-        # transposed inputs. Copy directly to FP8 to avoid padding in FP32.
-        width = a_shape[-1]
-        padded_width = width + (-width % align_rows_to)
+    if zero_start_index_M is not None:
+        # Match the Triton kernel's empty rows without copying the input or
+        # allocating a full-size mask. Multiplication by zero would retain NaNs.
+        rows = a_shape[-2] if a.ndim >= 2 else 1
+        counts = zero_start_index_M.reshape(*a_shape[:-2], 1)
+        padding = (torch.arange(rows, device=a.device) >= counts).reshape(a_shape[:-1])
+        a_fp8.masked_fill_(padding[..., None], 0.0)
+        a_scale.masked_fill_(padding, max_fp8 / eps)
+    # Match the contiguous layout of the fake and Triton outputs even for
+    # transposed inputs. Copy directly to FP8 to avoid padding in FP32.
+    width = a_shape[-1]
+    extra = 0 if align_rows_to is None else -width % align_rows_to
+    if extra:
         padded = torch.empty(
-            (*a_shape[:-1], padded_width), device=output_device, dtype=pt_dtype
+            (*a_shape[:-1], width + extra), device=output_device, dtype=pt_dtype
         )
         padded[..., :width].copy_(a_fp8)
-        if padded_width > width:
-            padded[..., width:].zero_()
+        padded[..., width:].zero_()
         a_fp8 = padded
+    else:
+        a_fp8 = a_fp8.to(
+            device=output_device, dtype=pt_dtype, memory_format=torch.contiguous_format
+        )
     a_scale = a_scale.to(output_device)  # pyre-ignore
     del a
     return a_fp8, (1 / a_scale).view(a_shape[:-1])  # pyre-ignore

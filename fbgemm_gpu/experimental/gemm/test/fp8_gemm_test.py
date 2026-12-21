@@ -69,22 +69,45 @@ class TestFp8RowFallback(unittest.TestCase):
                 )
                 self.assertTrue(torch.equal(actual.float(), expected))
 
-    def test_aligned_output_strides(self) -> None:
+    def test_grouped_row_padding(self) -> None:
+        # Each of the four matrices has a different valid row count. Padding
+        # may contain stale values, including NaNs, when a buffer is reused.
+        counts = torch.tensor([2, 0, 1, 3], device="cpu")
+        x = torch.arange(1, 61, dtype=torch.float32, device="cpu").view(2, 2, 3, 5)
+        x[0, 1].fill_(float("nan"))
+        reference = x.clone()
+        reference[0, 0, 2:] = 0
+        reference[0, 1] = 0
+        reference[1, 0, 1:] = 0
+        for alignment in (None, 8):
+            expected, expected_scale = quantize_fp8_row(
+                reference, align_rows_to=alignment
+            )
+            for dtype in (torch.float32, torch.bfloat16, torch.float16):
+                with self.subTest(dtype=dtype, alignment=alignment):
+                    actual, scale = quantize_fp8_row(
+                        x.to(dtype), zero_start_index_M=counts, align_rows_to=alignment
+                    )
+                    self.assertTrue(torch.equal(actual.float(), expected.float()))
+                    self.assertTrue(torch.equal(scale, expected_scale))
+
+    def test_output_strides(self) -> None:
         for x in (
             torch.randn(16, 23, device="cpu").t(),
             torch.randn(2, 3, 4, 13, device="cpu").contiguous(
                 memory_format=torch.channels_last
             ),
         ):
-            with self.subTest(shape=x.shape):
-                actual, scale = quantize_fp8_row(x, align_rows_to=16)
-                meta, _ = quantize_fp8_row_meta(x, align_rows_to=16)
-                self.assertEqual(actual.stride(), meta.stride())
-                reference, ref_scale = quantize_fp8_row(
-                    x.contiguous(), align_rows_to=16
-                )
-                self.assertTrue(torch.equal(actual.float(), reference.float()))
-                self.assertTrue(torch.equal(scale, ref_scale))
+            for alignment in (None, 16):
+                with self.subTest(shape=x.shape, alignment=alignment):
+                    actual, scale = quantize_fp8_row(x, align_rows_to=alignment)
+                    meta, _ = quantize_fp8_row_meta(x, align_rows_to=alignment)
+                    self.assertEqual(actual.stride(), meta.stride())
+                    reference, ref_scale = quantize_fp8_row(
+                        x.contiguous(), align_rows_to=alignment
+                    )
+                    self.assertTrue(torch.equal(actual.float(), reference.float()))
+                    self.assertTrue(torch.equal(scale, ref_scale))
 
 
 @unittest.skipIf(
