@@ -116,7 +116,7 @@ struct RowChunk {
   int64_t r1;
 };
 
-// Minimum rows per thread before threading is worth the OpenMP overhead.
+// Minimum rows per thread before threading is worth the dispatch overhead.
 constexpr int64_t DEFAULT_MIN_ROWS_PER_THREAD = 4096;
 // Several chunks per thread lets a dynamic schedule absorb stragglers.
 constexpr int64_t DEFAULT_CHUNKS_PER_THREAD = 4;
