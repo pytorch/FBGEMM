@@ -494,6 +494,26 @@ class TestFp8Matmul(unittest.TestCase):
             # kernel whose partial trailing column block these shapes exercise.
             _test_scale_fp8_row(shape, torch.device("cuda"))
 
+    def test_scale_fp8_row_int64_offsets(self) -> None:
+        # (M - 1) * N == 2**31 overflows signed int32 in pid * stride_am/om.
+        if torch.cuda.mem_get_info()[0] < 10 * 1024**3:
+            self.skipTest("Insufficient free GPU memory for >2^31 element tensor")
+        M, N = 65537, 32768
+        # lint-fixme: TorchDeviceCuda, TorchFunctionCallCudaDevice
+        a = torch.ones((M, N), dtype=torch.bfloat16, device="cuda")
+        # lint-fixme: TorchDeviceCuda, TorchFunctionCallCudaDevice
+        x_scale = torch.full((M,), 2.0, dtype=torch.float32, device="cuda")
+        # lint-fixme: TorchDeviceCuda, TorchFunctionCallCudaDevice
+        w_scale = torch.full((N,), 3.0, dtype=torch.float32, device="cuda")
+        x_scale[-1] = 5.0
+        w_scale[-1] = 7.0
+
+        scaled_out = scale_fp8_row(a, x_scale, w_scale)
+        torch.cuda.synchronize()
+        self.assertEqual(scaled_out[0, 0].item(), 6.0)
+        self.assertEqual(scaled_out[-1, 0].item(), 15.0)
+        self.assertEqual(scaled_out[-1, -1].item(), 35.0)
+
     def test_matmul_fp8_row(self) -> None:
         def _test_matmul_fp8_row(
             shape: tuple[int, int, int],
