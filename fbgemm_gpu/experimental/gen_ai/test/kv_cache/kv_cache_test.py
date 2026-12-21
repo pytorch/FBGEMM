@@ -633,6 +633,30 @@ class KVCacheTests(unittest.TestCase):
             self.assertTrue(torch.equal(cache, torch.zeros_like(cache)))
             torch.testing.assert_close(qparam, reference)
 
+    @unittest.skipUnless(torch.version.hip, "FP8 cache conversion requires AMD")
+    def test_fp8_kv_conversion_preserves_nan(self) -> None:
+        # e4m3fn +NaN (0x7f) and -NaN (0xff) must map to e4m3fnuz NaN (0x80),
+        # while -0.0 (0x80) maps to +0.0 (0x00) and finite bytes stay unchanged.
+        pattern = torch.tensor(
+            [0x7F, 0xFF, 0x80, 0x38], dtype=torch.uint8, device=self.device
+        ).repeat(32)
+        expected = torch.tensor(
+            [0x80, 0x80, 0x00, 0x38], dtype=torch.uint8, device=self.device
+        ).repeat(32)
+        caches = [pattern.clone().reshape(1, 1, 1, 1, 128) for _ in range(2)]
+        qparams = [
+            torch.tensor([1.0, 0.0], dtype=torch.float16, device=self.device).reshape(
+                1, 1, 1, 1, 2
+            )
+            for _ in range(2)
+        ]
+        torch.ops.fbgemm.convert_e4m3fn_kv_cache_to_e4m3fnuz_inplace(
+            *caches, *(tensor.view(torch.int32) for tensor in qparams)
+        )
+        for cache, qparam in zip(caches, qparams):
+            self.assertTrue(torch.equal(cache.flatten(), expected))
+            self.assertTrue(torch.all(qparam[..., 0] == 2.0).item())
+
     @unittest.skipUnless(
         torch._dynamo.is_dynamo_supported(), "torch.compile is unavailable"
     )

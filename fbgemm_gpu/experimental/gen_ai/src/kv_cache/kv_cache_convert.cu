@@ -80,24 +80,25 @@ __global__ void convert_e4m3fn_kv_cache_to_e4m3fnuz_inplace_kernel(
         tidx -= 32;
       }
       auto D_H_idx = tidx * 4; // Reading 4 bytes at once.
-      auto negative_zero = 0x80;
 
-      // Our only goal here is to detect negative zeros that are valid
-      // in e4m3fn, but not valid in e4m3fnuz, and overwrite them with positive
-      // zeros.
+      // Remap special encodings between e4m3fn and e4m3fnuz:
+      //   0x80 (-0.0 in e4m3fn, NaN in e4m3fnuz) -> 0x00 (+0.0)
+      //   0x7f / 0xff (NaN in e4m3fn, +-240 in e4m3fnuz) -> 0x80 (NaN)
+      auto convert_byte = [](uint32_t b) -> uint32_t {
+        if (b == 0x80u) {
+          return 0x00u;
+        }
+        if ((b & 0x7fu) == 0x7fu) {
+          return 0x80u;
+        }
+        return b;
+      };
       uint32_t packed_fp8x4_vals = *reinterpret_cast<uint32_t*>(&head[D_H_idx]);
-      if (((packed_fp8x4_vals >> 24) & 0xff) == negative_zero) {
-        packed_fp8x4_vals &= 0x00ffffff;
-      }
-      if (((packed_fp8x4_vals >> 16) & 0xff) == negative_zero) {
-        packed_fp8x4_vals &= 0xff00ffff;
-      }
-      if (((packed_fp8x4_vals >> 8) & 0xff) == negative_zero) {
-        packed_fp8x4_vals &= 0xffff00ff;
-      }
-      if ((packed_fp8x4_vals & 0xff) == negative_zero) {
-        packed_fp8x4_vals &= 0xffffff00;
-      }
+      packed_fp8x4_vals =
+          (convert_byte((packed_fp8x4_vals >> 24) & 0xffu) << 24) |
+          (convert_byte((packed_fp8x4_vals >> 16) & 0xffu) << 16) |
+          (convert_byte((packed_fp8x4_vals >> 8) & 0xffu) << 8) |
+          convert_byte(packed_fp8x4_vals & 0xffu);
       *reinterpret_cast<uint32_t*>(&head[D_H_idx]) = packed_fp8x4_vals;
 
       // Multiply qparam scale (member x) by 2 to compensate for the exponent
