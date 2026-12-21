@@ -6,7 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include "./PlatformSpecificKernelsIsa.h"
+#include "./Platforms.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -35,8 +35,10 @@ namespace fbgemm::FBGEMM_SIMD_NAMESPACE {
 
 #if FBGEMM_SIMD_IN(ref)
 
-SegmentedCopyByMaskOutputSizes Kernels::SegmentedCopyByMask(
+detail::PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes
+Kernels::SegmentedCopyByMask(
     const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const {
+  PlatformGuard _;
   uint64_t* const outElements =
       args.allocateElements(this->CountTrue(args.mask, args.numElements));
   int64_t* const outSegmentLengths =
@@ -216,10 +218,11 @@ struct SegmentedCopyByMaskImpl {
   }();
 
   SegmentedCopyByMaskImpl(
-      const PlatformSpecificKernels* kernels,
-      const PlatformSpecificKernels::SegmentedCopyByMaskArgs<T, Index>& args);
+      const detail::PlatformSpecificKernels* kernels,
+      const detail::PlatformSpecificKernels::SegmentedCopyByMaskArgs<T, Index>&
+          args);
 
-  SegmentedCopyByMaskOutputSizes operator()();
+  detail::PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes operator()();
 
   T* copyMaskedElements() noexcept;
 
@@ -388,8 +391,9 @@ bool SegmentedCopyByMaskImpl<T, Index>::recomputeSegments() noexcept {
 
 template <typename T, typename Index>
 SegmentedCopyByMaskImpl<T, Index>::SegmentedCopyByMaskImpl(
-    const PlatformSpecificKernels* kernels,
-    const PlatformSpecificKernels::SegmentedCopyByMaskArgs<T, Index>& args)
+    const detail::PlatformSpecificKernels* kernels,
+    const detail::PlatformSpecificKernels::SegmentedCopyByMaskArgs<T, Index>&
+        args)
     // + 2 for up to one extra in the beginning and in the end
     : mappingForAlignedPtrsBuf{
           static_cast<std::size_t>(args.numElements) / kSimdStep + 2} {
@@ -425,7 +429,8 @@ SegmentedCopyByMaskImpl<T, Index>::SegmentedCopyByMaskImpl(
 }
 
 template <typename T, typename Index>
-SegmentedCopyByMaskOutputSizes SegmentedCopyByMaskImpl<T, Index>::operator()() {
+detail::PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes
+SegmentedCopyByMaskImpl<T, Index>::operator()() {
   copyMaskedElements();
   bool validInput = recomputeSegments();
 
@@ -439,8 +444,10 @@ SegmentedCopyByMaskOutputSizes SegmentedCopyByMaskImpl<T, Index>::operator()() {
 
 } // namespace
 
-SegmentedCopyByMaskOutputSizes Kernels::SegmentedCopyByMask(
+detail::PlatformSpecificKernels::SegmentedCopyByMaskOutputSizes
+Kernels::SegmentedCopyByMask(
     const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const {
+  PlatformGuard _;
   return SegmentedCopyByMaskImpl<uint64_t, int64_t>{this, args}();
 }
 

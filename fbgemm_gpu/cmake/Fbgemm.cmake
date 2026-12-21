@@ -17,7 +17,7 @@ set(fbgemm_sources_normal
   "${FBGEMM}/src/FbgemmFloat16Convert.cc"
   "${FBGEMM}/src/InstructionSet.cc"
   "${FBGEMM}/src/JitPerfMap.cc"
-  "${FBGEMM}/src/PlatformSpecificKernels.cc"
+  "${FBGEMM}/src/PlatformSpecificKernelsDispatch.cc"
   "${FBGEMM}/src/QuantUtils.cc"
   "${FBGEMM}/src/QuantUtilsNeon.cc"
   "${FBGEMM}/src/RefImplementations.cc"

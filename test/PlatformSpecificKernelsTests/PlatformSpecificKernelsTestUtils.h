@@ -25,7 +25,7 @@
 
 #include "fbgemm/Assert.h"
 #include "fbgemm/Types.h"
-#include "src/PlatformSpecificKernels.h" // @manual
+#include "src/PlatformSpecificKernelsDispatch.h" // @manual
 
 namespace fbgemm {
 
@@ -134,7 +134,7 @@ void expectRangesEqual(
 
 template <typename In, typename Out>
 void runAllKernels(
-    std::span<const PlatformSpecificKernels* const> kernels,
+    std::span<const detail::PlatformSpecificKernels* const> kernels,
     const auto& convert,
     std::span<const In> in,
     std::span<Out> out) {

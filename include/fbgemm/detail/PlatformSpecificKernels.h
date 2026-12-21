@@ -13,18 +13,13 @@
 #include <cstdint>
 #include <string_view>
 
-#include "fbgemm/Abi.h"
 #include "fbgemm/FbgemmBuild.h"
 #include "fbgemm/Types.h"
+#include "fbgemm/detail/Abi.h"
 
-namespace fbgemm {
+namespace fbgemm::detail {
 
-struct SegmentedCopyByMaskOutputSizes {
-  size_t elements = 0;
-  size_t segmentLengths = 0;
-  bool invalidInput = false;
-};
-
+// See src/platform_specific/README.md
 struct PlatformSpecificKernels {
   PlatformSpecificKernels(const PlatformSpecificKernels&) = delete;
   PlatformSpecificKernels(PlatformSpecificKernels&&) = delete;
@@ -65,11 +60,14 @@ struct PlatformSpecificKernels {
     const AbiCallbackBase<Index*(size_t)>& allocateSegmentLengths;
   };
 
+  struct SegmentedCopyByMaskOutputSizes {
+    size_t elements = 0;
+    size_t segmentLengths = 0;
+    bool invalidInput = false;
+  };
+
   virtual SegmentedCopyByMaskOutputSizes SegmentedCopyByMask(
       const SegmentedCopyByMaskArgs<uint64_t, int64_t>& args) const = 0;
-
-  virtual size_t RemoveZeroesTestKernel(int32_t* data, size_t size)
-      const noexcept = 0;
 
  protected:
   constexpr PlatformSpecificKernels() = default;
@@ -77,10 +75,10 @@ struct PlatformSpecificKernels {
 };
 
 extern FBGEMM_API constinit std::atomic<const PlatformSpecificKernels*>
-    platformSpecificKernels;
+    platformSpecificKernelsPtr;
 
-inline const PlatformSpecificKernels& platformKernels() noexcept {
-  return *platformSpecificKernels.load(std::memory_order_relaxed);
+inline const PlatformSpecificKernels& platformSpecificKernels() noexcept {
+  return *platformSpecificKernelsPtr.load(std::memory_order_relaxed);
 }
 
-} // namespace fbgemm
+} // namespace fbgemm::detail

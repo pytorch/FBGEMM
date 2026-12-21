@@ -36,7 +36,7 @@ endfunction()
 # Creates one OBJECT library per ISA from fbgemm_platform_kernels_isas(),
 # compiling get_fbgemm_platform_kernels_srcs() with FBGEMM_SIMD_<ISA> and that
 # ISA's flags. PREPROCESSOR_MACROS_VAR receives the preprocessor macros that
-# tell PlatformSpecificKernels.cc which platforms are built.
+# tell PlatformSpecificKernelsDispatch.cc which platforms are built.
 function(fbgemm_add_platform_kernels_libraries outputvar)
   cmake_parse_arguments(args "" "PREPROCESSOR_MACROS_VAR" "INCLUDE_DIRS;DEPS" ${ARGN})
   set(targets)
