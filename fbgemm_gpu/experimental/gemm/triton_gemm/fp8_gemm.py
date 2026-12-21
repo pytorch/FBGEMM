@@ -3194,17 +3194,20 @@ def quantize_fp8_row(
     a_shape = a.shape
     # Get constants.
     pt_dtype, _, max_fp8, eps = get_fp8_constants()
-    row_max: torch.Tensor = torch.max(torch.abs(a), dim=-1)[0]
-    # Apply clamping.
+    # Apply the FP32 bounds after the reduction. In FP16, eps rounds to zero.
+    row_max: torch.Tensor = torch.max(torch.abs(a), dim=-1)[0].float()
     if scale_ub is not None:
         row_max = torch.clamp(row_max, min=eps, max=scale_ub.item())
     else:
         # pyre-ignore[6]: Incompatible parameter type [6]
         row_max = torch.clamp(row_max, min=eps)
-    a_scale = torch.empty((a.shape[:-1]), dtype=torch.float32, device=output_device)
-    a_scale = max_fp8 / row_max.to(torch.float32)  # pyre-ignore
+    a_scale: torch.Tensor = max_fp8 / row_max  # pyre-ignore
     a_scale[a_scale == float("inf")] = 1.0  # pyre-ignore
     a_fp8 = a * a_scale[..., None]  # pyre-ignore
+    if scale_ub is not None:
+        # A capped row maximum can leave outliers beyond the FP8 range.
+        # Match Triton even when the cast itself does not saturate.
+        a_fp8.clamp_(-max_fp8, max_fp8)
     if zero_start_index_M is not None:
         # Match the Triton kernel's empty rows without copying the input or
         # allocating a full-size mask. Multiplication by zero would retain NaNs.

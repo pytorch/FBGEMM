@@ -69,11 +69,31 @@ class TestFp8RowFallback(unittest.TestCase):
                 )
                 self.assertTrue(torch.equal(actual.float(), expected))
 
+    def test_scale_upper_bound(self) -> None:
+        # Neither the FP32 bound nor the scaled outliers fit exactly in the
+        # lower-precision types. Both signs should saturate at the bound.
+        bound = torch.tensor([0.3], device="cpu")
+        expected = torch.tensor([[0.3, -0.3, 0.0]], device="cpu")
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            x = torch.tensor([[1.0, -2.0, 0.0]], dtype=dtype, device="cpu")
+            for alignment in (None, 8):
+                with self.subTest(dtype=dtype, alignment=alignment):
+                    actual, scale = quantize_fp8_row(
+                        x, scale_ub=bound, align_rows_to=alignment
+                    )
+                    torch.testing.assert_close(
+                        actual[:, :3].float() * scale[:, None],
+                        expected,
+                        atol=0,
+                        rtol=1e-6,
+                    )
+
     def test_grouped_row_padding(self) -> None:
         # Each of the four matrices has a different valid row count. Padding
         # may contain stale values, including NaNs, when a buffer is reused.
         counts = torch.tensor([2, 0, 1, 3], device="cpu")
         x = torch.arange(1, 61, dtype=torch.float32, device="cpu").view(2, 2, 3, 5)
+        x[0, 0, 1].zero_()  # A valid zero row should have the same scale as padding.
         x[0, 1].fill_(float("nan"))
         reference = x.clone()
         reference[0, 0, 2:] = 0
