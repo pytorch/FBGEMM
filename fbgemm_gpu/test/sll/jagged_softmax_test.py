@@ -206,3 +206,26 @@ class JaggedSoftmaxTest(unittest.TestCase):
         # pyre-fixme[16]: Optional type has no attribute `is_meta`.
         # pyre-fixme[16]: Optional type has no attribute `size`.
         assert x.grad.is_meta and x.grad.size() == x.size()
+
+
+class Jagged2SoftmaxCPUTest(unittest.TestCase):
+    def test_truncated_square(self) -> None:
+        x = torch.arange(9.0, requires_grad=True)
+        offsets = torch.tensor([0, 3])
+        total = torch.tensor([0, 9])
+        # Gradients outside the retained square must not enter the reduction.
+        grad = torch.tensor(
+            [1.0, 2.0, torch.nan, 3.0, 4.0, torch.nan] + [torch.nan] * 3
+        )
+        for transpose in (False, True):
+            with self.subTest(transpose=transpose):
+                actual = torch.ops.fbgemm.sll_jagged2_softmax(
+                    x, offsets, total, 2, transpose
+                )
+                prefix = x.view(3, 3)[:2, :2].softmax(0 if transpose else 1)
+                expected = torch.nn.functional.pad(prefix, (0, 1, 0, 1)).flatten()
+                torch.testing.assert_close(actual, expected)
+                torch.testing.assert_close(
+                    torch.autograd.grad(actual, x, grad),
+                    torch.autograd.grad(expected, x, grad),
+                )
