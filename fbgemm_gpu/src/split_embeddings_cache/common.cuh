@@ -98,7 +98,8 @@ std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_cuda(
     const Tensor& next,
     const Tensor& touched,
     int64_t tick,
-    int64_t generation);
+    int64_t generation,
+    int64_t min_fused_keys);
 
 std::tuple<int64_t, int64_t, bool, bool, bool, bool>
 kv_hbm_cache_admit_direct_cuda(
@@ -116,7 +117,8 @@ kv_hbm_cache_admit_direct_cuda(
     const Tensor& miss_rank,
     const Tensor& output_rows,
     int64_t tick,
-    int64_t generation);
+    int64_t generation,
+    int64_t min_fused_keys);
 
 namespace {
 

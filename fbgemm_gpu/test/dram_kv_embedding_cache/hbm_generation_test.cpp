@@ -425,6 +425,60 @@ struct RocmFastPaths {
   bool saved_;
 };
 
+// Sets --kv_hbm_cache_min_fused_admission_keys and restores it.
+struct MinFusedAdmissionKeys {
+  explicit MinFusedAdmissionKeys(int32_t keys)
+      : saved_{FLAGS_kv_hbm_cache_min_fused_admission_keys} {
+    FLAGS_kv_hbm_cache_min_fused_admission_keys = keys;
+  }
+  ~MinFusedAdmissionKeys() {
+    FLAGS_kv_hbm_cache_min_fused_admission_keys = saved_;
+  }
+  int32_t saved_;
+};
+
+// Sets --kv_hbm_cache_direct_max_keys and restores it.
+struct DirectMaxKeys {
+  explicit DirectMaxKeys(int64_t keys)
+      : saved_{FLAGS_kv_hbm_cache_direct_max_keys} {
+    FLAGS_kv_hbm_cache_direct_max_keys = keys;
+  }
+  ~DirectMaxKeys() {
+    FLAGS_kv_hbm_cache_direct_max_keys = saved_;
+  }
+  int64_t saved_;
+};
+
+// Sets --kv_hbm_cache_skip_redundant_syncs and restores it.
+struct SkipRedundantSyncs {
+  explicit SkipRedundantSyncs(bool skip)
+      : saved_{FLAGS_kv_hbm_cache_skip_redundant_syncs} {
+    FLAGS_kv_hbm_cache_skip_redundant_syncs = skip;
+  }
+  ~SkipRedundantSyncs() {
+    FLAGS_kv_hbm_cache_skip_redundant_syncs = saved_;
+  }
+  bool saved_;
+};
+
+// The rows of the wrapper's HBM cache on cuda:0, each set's rows ordered by
+// their first byte, so caches holding the same rows in each set compare equal
+// whichever ways their admissions took.
+at::Tensor cache_rows_by_set(DramKVEmbeddingInferenceWrapper& wrapper) {
+  constexpr int64_t kWays = DramKVEmbeddingInferenceWrapper::kHbmCacheSetRows;
+  const auto rows =
+      at::from_blob(
+          // The wrapper exports the cache's device address as an int64.
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
+          reinterpret_cast<void*>(wrapper.get_hbm_cache_data_ptr()),
+          {wrapper.get_hbm_cache_rows() / kWays, kWays, 80},
+          at::TensorOptions().device(at::kCUDA, 0).dtype(at::kByte))
+          .cpu();
+  const auto order =
+      rows.select(2, 0).argsort(/*stable=*/true, /*dim=*/1).unsqueeze(2);
+  return rows.gather(1, order.expand_as(rows));
+}
+
 // Sets --kv_hbm_cache_async_fetch_threads and its timeout, and restores them.
 struct AsyncFetch {
   explicit AsyncFetch(int32_t timeout_ms = 10000)
@@ -785,6 +839,154 @@ TEST_P(HbmGenerationTest, FastPathsMatchTheSortedLookupAndHostAdmission) {
   EXPECT_EQ(direct[2], 0);
   EXPECT_EQ(sorted->get_hbm_cache_fused_admission_stats()[0], 0);
   EXPECT_EQ(sorted->get_hbm_cache_direct_output_stats()[0], 0);
+}
+
+// With --kv_hbm_cache_min_fused_admission_keys=0, admissions of 1 to 33 keys
+// take the fused kernels (direct output, or the fused lookup), which leave
+// each cache set holding the rows host admission leaves there and the same
+// cache stats; the next lookup serves every key from the cache. With the
+// default 32, admissions of at most 32 keys take the host path.
+TEST_P(HbmGenerationTest, SmallAdmissionsTakeTheFusedPathWithoutAMinimum) {
+  const RocmFastPaths rocm_fast_paths;
+  const auto stored = at::arange(100, 133, at::kLong);
+  const auto make = [&](bool fast) {
+    auto backend = std::make_shared<ControlledBackend>();
+    auto wrapper = make_unplanned_wrapper(backend);
+    wrapper->set_hbm_cache_rows(1024);
+    wrapper->set_hbm_cache_fused_lookup(fast);
+    wrapper->set_hbm_cache_fused_admission(fast);
+    wrapper->set_hbm_cache_direct_output(fast && GetParam());
+    wrapper->set_embeddings(stored, key_rows(stored), 1000);
+    return std::make_pair(backend, wrapper);
+  };
+  for (const int32_t minimum : {0, 32}) {
+    const MinFusedAdmissionKeys min_fused_keys(minimum);
+    for (const int64_t count : {1, 2, 31, 32, 33}) {
+      SCOPED_TRACE(
+          "minimum " + std::to_string(minimum) + " keys " +
+          std::to_string(count));
+      const auto [fast_backend, fast] = make(true);
+      const auto [host_backend, host] = make(false);
+      const auto keys = stored.narrow(0, 0, count);
+      const auto lookup = at::cat({keys, keys.flip(0)});
+      const auto expected = expected_key_rows(lookup, stored);
+      for (int pass = 0; pass < 2; ++pass) {
+        EXPECT_TRUE(read_keys(fast, lookup, 0).equal(expected)) << pass;
+        EXPECT_TRUE(read_keys(host, lookup, 0).equal(expected)) << pass;
+        EXPECT_EQ(fast->get_hbm_cache_stats(), host->get_hbm_cache_stats())
+            << pass;
+      }
+      const auto stats = fast->get_hbm_cache_stats();
+      // [hits, misses, admitted, rejected]: the second pass hit every key.
+      EXPECT_EQ(
+          std::vector<int64_t>(stats.begin(), stats.begin() + 4),
+          (std::vector<int64_t>{count, count, count, 0}));
+      EXPECT_TRUE(cache_rows_by_set(*fast).equal(cache_rows_by_set(*host)));
+      const int64_t fused = count > minimum;
+      EXPECT_EQ(
+          fast->get_hbm_cache_fused_admission_stats(),
+          (std::vector<int64_t>{1, fused, fused * count, 1 - fused, 0, 0, 0}));
+      EXPECT_EQ(host->get_hbm_cache_fused_admission_stats()[0], 0);
+    }
+  }
+}
+
+// Direct-output lookups of more than --kv_hbm_cache_direct_max_keys keys (512Ki
+// by default) take the sorted lookup. Raising the flag lets the direct kernels
+// serve lookups of up to 1Mi keys; larger values are taken as 1Mi.
+TEST_P(HbmGenerationTest, DirectOutputKeyLimitFollowsTheFlag) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups have the key limit";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const auto stored = at::arange(100, 140, at::kLong);
+  full_->set_embeddings(stored, key_rows(stored), 1000);
+  // The 40 stored ids and absent id 140, repeated.
+  const auto batch = [](int64_t count) {
+    return at::arange(count, at::kLong).remainder(41).add_(100);
+  };
+  const auto expect_rows = [&](const at::Tensor& keys) {
+    EXPECT_TRUE(
+        read_keys(full_, keys, 0).equal(expected_key_rows(keys, stored)))
+        << keys.numel();
+  };
+  // [direct calls, sorted miss keys, unsupported fallbacks].
+  const auto direct_stats = [&] {
+    const auto stats = full_->get_hbm_cache_direct_output_stats();
+    return std::vector<int64_t>(stats.begin(), stats.begin() + 3);
+  };
+
+  const auto over_default = batch(512 * 1024 + 1);
+  expect_rows(over_default);
+  EXPECT_EQ(direct_stats(), (std::vector<int64_t>{0, 0, 1}));
+  {
+    const DirectMaxKeys max_keys(1 << 20);
+    // The sorted lookup cached every stored id, so only id 140 misses.
+    expect_rows(over_default);
+    expect_rows(batch(1 << 20));
+    EXPECT_EQ(direct_stats(), (std::vector<int64_t>{2, 2, 1}));
+  }
+  {
+    const DirectMaxKeys max_keys(int64_t{1} << 30);
+    expect_rows(batch((1 << 20) + 1));
+    EXPECT_EQ(direct_stats(), (std::vector<int64_t>{2, 2, 2}));
+  }
+}
+
+// With and without --kv_hbm_cache_skip_redundant_syncs, direct-output lookups
+// serve the same rows and leave the same stats through each of the syncs it
+// skips: an admission of 20 misses through the host path, lookups without
+// misses, and an admission rejected because a write completed during its read.
+TEST_P(HbmGenerationTest, SkippingRedundantSyncsKeepsTheRowsAndStats) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups and admissions skip syncs";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const auto small = at::arange(100, 120, at::kLong);
+  const auto keys = at::arange(40, at::kLong);
+  std::vector<std::vector<int64_t>> stats;
+  for (const bool skip : {false, true}) {
+    SCOPED_TRACE(skip ? "skipped" : "synced");
+    const SkipRedundantSyncs skip_syncs(skip);
+    auto backend = std::make_shared<ControlledBackend>();
+    auto full = make_wrapper(backend);
+    auto early = make_wrapper(backend);
+    full->set_embeddings(small, key_rows(small), 1000);
+    for (int pass = 0; pass < 2; ++pass) {
+      EXPECT_TRUE(
+          read_keys(full, small, 0).equal(expected_key_rows(small, small)))
+          << pass;
+    }
+    full->set_embeddings(keys, at::full({40, 72}, 10, at::kByte), 1000);
+    auto gate = std::make_shared<Gate>();
+    backend->pause_next_read(gate);
+    auto pending = std::async(
+        std::launch::async, [&] { return read_keys(full, keys, 0); });
+    const ReleaseGate release{gate};
+    ASSERT_TRUE(gate->wait_entered());
+    early->set_embeddings(keys, at::full({40, 72}, 20, at::kByte), 1000);
+    gate->release();
+    expect_rows(pending.get(), 10);
+    expect_rows(read_keys(full, keys, 0), 20);
+    expect_rows(read_keys(full, keys, 0), 20);
+
+    EXPECT_EQ(full->get_hbm_cache_generation_stats()[3], 40);
+    const auto fused = full->get_hbm_cache_fused_admission_stats();
+    // [attempts, calls, rows, small-batch fallbacks].
+    EXPECT_EQ(
+        std::vector<int64_t>(fused.begin(), fused.begin() + 4),
+        (std::vector<int64_t>{2, 1, 40, 1}));
+    EXPECT_EQ(full->get_hbm_cache_direct_output_stats()[0], 5);
+    auto all = full->get_hbm_cache_stats();
+    for (const auto& more :
+         {full->get_hbm_cache_generation_stats(),
+          fused,
+          full->get_hbm_cache_direct_output_stats()}) {
+      all.insert(all.end(), more.begin(), more.end());
+    }
+    stats.push_back(std::move(all));
+  }
+  EXPECT_EQ(stats[0], stats[1]);
 }
 
 // kv_hbm_cache_wait_host_flag holds the work queued after it on its stream
