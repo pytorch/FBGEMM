@@ -4,8 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-unsafe
-
 # Two Simplicial attention variant reference implementations.
 # Note these are unoptimized references that use O(s^3) and
 # WILL OOM for large seq length.
@@ -83,8 +81,9 @@ class SimplicialAttentionFunction(torch.autograd.Function):
     @staticmethod
     def backward(
         ctx,
-        grad_output,
+        *grad_outputs,
     ):
+        (grad_output,) = grad_outputs
         q, k1, k2, v1, v2, output, max_plus_lse = ctx.saved_tensors
         dq, dk1, dk2, dv1, dv2 = triton_bwd(
             q,
@@ -92,11 +91,11 @@ class SimplicialAttentionFunction(torch.autograd.Function):
             k2,
             v1,
             v2,
-            ctx.w1,
-            ctx.w2,
             output,
             grad_output,
             max_plus_lse,
+            ctx.w1,
+            ctx.w2,
         )
 
         return (

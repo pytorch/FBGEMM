@@ -82,7 +82,6 @@ def _gqa_pack_fwd_inner(
             V2_ptr + v2_offs, mask=kv2_mask_s[:, None]
         )  # [BLOCK_SIZE_KV, HEAD_DIM]
     else:
-        kv2_mask_s = None
         k2t_tile = tl.load(K2_ptr + k2_offs)  # [HEAD_DIM, BLOCK_SIZE_KV]
         v2_tile = tl.load(V2_ptr + v2_offs)  # [BLOCK_SIZE_KV, HEAD_DIM]
 
