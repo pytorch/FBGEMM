@@ -93,3 +93,6 @@ jobs:
         {
           "ENFORCE_CUDA_DEVICE": 1
         }
+    # The called job's `environment: pypi` only exposes PYPI_TOKEN if the
+    # caller forwards secrets.
+    secrets: inherit
