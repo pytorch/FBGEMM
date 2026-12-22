@@ -65,6 +65,10 @@ TORCH_LIBRARY_FRAGMENT(fbgemm, m) {
   // device that no other code gets: created at the first call for the device
   // and never destroyed.
   m.def("kv_hbm_cache_private_stream(Tensor device_anchor) -> int[]");
+  // [rows, row_bytes] uint8 views of one pinned host allocation mapped for
+  // device_anchor's device: on the CPU, and on that device.
+  m.def(
+      "kv_hbm_cache_mapped_rows(int rows, int row_bytes, Tensor device_anchor) -> (Tensor, Tensor)");
   m.def(
       "reset_weight_momentum(Tensor dev_weights, Tensor uvm_weights, Tensor lxu_cache_weights, Tensor weights_placements, Tensor weights_offsets, Tensor momentum1_dev, Tensor momentum1_uvm, Tensor momentum1_placements, Tensor momentum1_offsets, Tensor D_offsets, Tensor pruned_indices, Tensor pruned_indices_offsets, Tensor logical_table_ids, Tensor buffer_ids, Tensor cache_hash_size_cumsum, Tensor lxu_cache_state, int total_cache_hash_size) -> ()");
   m.def(

@@ -90,6 +90,14 @@ void kv_hbm_cache_wait_host_flag_cuda(
 std::vector<int64_t> kv_hbm_cache_private_stream_cuda(
     const Tensor& device_anchor);
 
+// [rows, row_bytes] uint8 views of one pinned host allocation mapped for
+// device_anchor's device: a CPU view, and a view on that device through which
+// kernels read and write the host memory. Freed with the last of them.
+std::tuple<Tensor, Tensor> kv_hbm_cache_mapped_rows_cuda(
+    int64_t rows,
+    int64_t row_bytes,
+    const Tensor& device_anchor);
+
 std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_cuda(
     const Tensor& keys,
     const Tensor& input_rows,

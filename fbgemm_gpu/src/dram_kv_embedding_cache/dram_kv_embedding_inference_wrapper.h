@@ -32,6 +32,8 @@ DECLARE_bool(kv_hbm_cache_sweep_absent_off_lock);
 DECLARE_int32(kv_hbm_cache_async_fetch_threads);
 DECLARE_int32(kv_hbm_cache_async_fetch_timeout_ms);
 DECLARE_bool(kv_hbm_cache_hostfn_timing);
+DECLARE_bool(kv_hbm_cache_async_zero_copy_rows);
+DECLARE_int64(kv_hbm_cache_async_zero_copy_max_rows);
 
 namespace fbgemm_gpu {
 
@@ -277,6 +279,12 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   // this wrapper's HBM cache waited for its asynchronous miss reads with
   // --kv_hbm_cache_hostfn_timing, as collected when the reads finished.
   std::vector<int64_t> get_hbm_cache_async_hostfn_stats();
+
+  // [reads into a zero-copy slot, reads that copied their rows instead,
+  // retired slots, slots in use, reads among those that copied because they
+  // had more rows than a slot holds] of this wrapper's HBM cache's ring of
+  // device-mapped pinned host buffers (--kv_hbm_cache_async_zero_copy_rows).
+  std::vector<int64_t> get_hbm_cache_async_zero_copy_stats();
 
   // [attempts, fused calls, fused rows, small-batch fallbacks, set-overflow
   // fallbacks, generation-overflow fallbacks, unsupported fallbacks].
