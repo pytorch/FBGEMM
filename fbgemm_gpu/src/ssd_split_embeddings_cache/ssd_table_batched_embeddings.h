@@ -2553,7 +2553,10 @@ class ReadOnlyEmbeddingKVDB : public torch::jit::CustomClassHolder {
 
     options.statistics =
         std::make_shared<facebook::rocks::FB303Stats>("tbe_metrics");
-    options.stats_dump_period_sec = 600;
+    // RocksDB's stats timer can call DumpStats() while the process exits and
+    // segfault after the last read. Nothing reads its output here, so never
+    // schedule it.
+    options.stats_dump_period_sec = 0;
 
     // no bloom filter on the last level, checkout https://fburl.com/ne99girf
     options.optimize_filters_for_hits = true;
