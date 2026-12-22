@@ -69,6 +69,23 @@ Tensor kv_hbm_cache_pad_output_cuda(
     const Tensor& miss_rank,
     const Tensor& output_rows);
 
+// Holds the work queued after it on the current stream of device_anchor's
+// device until `ready`, one int32 in unpinned CPU memory, is set or timed out
+// (fbgemm_gpu::kKvHbmCacheHostFlag*). timeout_ms after it was queued it moves a
+// flag still unset to timed out and adds 1 to `timeouts`, one int64 in
+// unpinned CPU memory, if given; a publishing flag holds it until it is set.
+void kv_hbm_cache_wait_host_flag_cuda(
+    const Tensor& ready,
+    const Tensor& device_anchor,
+    int64_t timeout_ms,
+    const std::optional<Tensor>& timeouts);
+
+// [stream id, device index, device type] of a non-blocking stream of
+// device_anchor's device that is created at the first call for that device,
+// never destroyed, and not in the stream pool, so that no other code gets it.
+std::vector<int64_t> kv_hbm_cache_private_stream_cuda(
+    const Tensor& device_anchor);
+
 std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_cuda(
     const Tensor& keys,
     const Tensor& input_rows,
