@@ -26,9 +26,6 @@ namespace {
 constexpr int64_t kKvHbmEmptyTag = -1;
 // Ways of a set probed by one warp.
 constexpr int64_t kKvHbmMaxWays = 32;
-// Admissions of at most this many keys, or with at most this many absent
-// keys, are left to the caller's host path.
-constexpr int64_t kKvAdmitMinFusedKeys = 32;
 
 constexpr int64_t kKvDirectHit = -1;
 constexpr int64_t kKvDirectBadMapping = -2;
@@ -135,7 +132,11 @@ __global__ __launch_bounds__(kMaxThreads) void kv_hbm_cache_lookup_kernel(
 
 constexpr int kKvAdmitWarps = 8;
 constexpr int kKvDirectThreads = 256;
-constexpr int64_t kKvDirectMaxKeys = 512 * 1024;
+// The workspace of a direct lookup of this many keys stays well under its cap
+// in kv_hbm_cache_lookup_direct_cuda, and its key indices and miss-table slots
+// fit int32. KVHbmRowCache::lookup_direct takes at most
+// --kv_hbm_cache_direct_max_keys.
+constexpr int64_t kKvDirectMaxKeys = kKvHbmCacheDirectMaxKeys;
 constexpr int64_t kKvDirectRowBytes = 80;
 // Rowwise INT4 rows of 128 dims pad to 72 bytes; group-wise INT4 rows of 128
 // dims are 80 bytes.
@@ -723,7 +724,7 @@ kv_hbm_cache_lookup_direct_cuda(
   TORCH_CHECK(
       keys.dim() == 1 && keys.scalar_type() == at::kLong &&
           keys.is_contiguous() && keys.numel() <= kKvDirectMaxKeys,
-      "KV HBM direct keys must be contiguous int64 data with at most 512K keys");
+      "KV HBM direct keys must be contiguous int64 data with at most 1M keys");
   TORCH_CHECK(
       tags.dim() == 2 && tags.scalar_type() == at::kLong &&
           tags.is_contiguous() && tags.size(0) > 0 && tags.size(1) > 0 &&
@@ -779,11 +780,11 @@ kv_hbm_cache_lookup_direct_cuda(
           0,
           64,
           stream));
-  constexpr int64_t kMaxScratchBytes = 64 * 1024 * 1024;
+  constexpr int64_t kMaxScratchBytes = 128 * 1024 * 1024;
   TORCH_CHECK(
       sort_bytes + 8 * table_capacity + 28 * num_keys + 4 * probe_blocks + 8 <=
           kMaxScratchBytes,
-      "KV HBM direct workspace exceeds 64 MiB");
+      "KV HBM direct workspace exceeds 128 MiB");
   auto sort_temp = at::empty(
       {static_cast<int64_t>(sort_bytes)}, keys.options().dtype(at::kByte));
   auto miss_table =
@@ -1132,7 +1133,8 @@ std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(
     const Tensor* miss_rank,
     const Tensor* output_rows,
     int64_t tick,
-    int64_t generation) {
+    int64_t generation,
+    int64_t min_fused_keys) {
   TENSORS_ON_SAME_CUDA_GPU_IF_NOT_OPTIONAL(
       keys,
       input_rows,
@@ -1183,7 +1185,9 @@ std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(
       num_sets > std::numeric_limits<int32_t>::max()) {
     return {0, 0, false, false, false, true};
   }
-  if (num_keys <= kKvAdmitMinFusedKeys) {
+  // Admissions of at most min_fused_keys keys, or with at most that many
+  // absent keys, are left to the caller's host path.
+  if (num_keys <= min_fused_keys) {
     return {0, 0, true, false, false, false};
   }
   TORCH_CHECK(
@@ -1237,7 +1241,7 @@ std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(
   if (absent == 0 && !direct) {
     return {0, 0, false, false, false, false};
   }
-  if (absent > 0 && absent <= kKvAdmitMinFusedKeys) {
+  if (absent > 0 && absent <= min_fused_keys) {
     return {0, 0, true, false, false, false};
   }
   if (result[kKvAdmitOverflow]) {
@@ -1325,7 +1329,8 @@ kv_hbm_cache_admit_cuda(
     const Tensor& next,
     const Tensor& touched,
     int64_t tick,
-    int64_t generation) {
+    int64_t generation,
+    int64_t min_fused_keys) {
   return kv_hbm_cache_admit_impl(
       keys,
       input_rows,
@@ -1341,7 +1346,8 @@ kv_hbm_cache_admit_cuda(
       nullptr,
       nullptr,
       tick,
-      generation);
+      generation,
+      min_fused_keys);
 }
 
 DLL_PUBLIC std::tuple<int64_t, int64_t, bool, bool, bool, bool>
@@ -1360,7 +1366,8 @@ kv_hbm_cache_admit_direct_cuda(
     const Tensor& miss_rank,
     const Tensor& output_rows,
     int64_t tick,
-    int64_t generation) {
+    int64_t generation,
+    int64_t min_fused_keys) {
   return kv_hbm_cache_admit_impl(
       keys,
       input_rows,
@@ -1376,7 +1383,8 @@ kv_hbm_cache_admit_direct_cuda(
       &miss_rank,
       &output_rows,
       tick,
-      generation);
+      generation,
+      min_fused_keys);
 }
 
 DLL_PUBLIC int64_t host_lxu_cache_slot(int64_t h_in, int64_t C) {

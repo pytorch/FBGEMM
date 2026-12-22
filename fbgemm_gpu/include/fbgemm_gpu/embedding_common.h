@@ -211,6 +211,11 @@ inline SparseType getSparseType(at::ScalarType dtype) {
 [[maybe_unused]] constexpr int32_t kKvHbmCacheHostFlagTimedOut = 2;
 [[maybe_unused]] constexpr int32_t kKvHbmCacheHostFlagPublishing = 3;
 
+// The most keys of a KV HBM row cache direct-output lookup: the limit of
+// fbgemm::kv_hbm_cache_lookup_direct, and the cap on the limit that
+// KVHbmRowCache::lookup_direct applies before it falls back.
+[[maybe_unused]] constexpr int64_t kKvHbmCacheDirectMaxKeys = 1 << 20;
+
 } // namespace fbgemm_gpu
 
 namespace nbit {

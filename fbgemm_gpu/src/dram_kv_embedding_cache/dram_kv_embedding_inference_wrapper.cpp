@@ -78,6 +78,27 @@ DEFINE_bool(
     "On ROCm, let KV HBM row caches run the direct-output lookup and fused "
     "admission kernels when they are enabled, as on CUDA. Without it ROCm "
     "uses the sorted lookup and host admission. No effect on CUDA.");
+DEFINE_int32(
+    kv_hbm_cache_min_fused_admission_keys,
+    32,
+    "KV HBM row cache admissions of at most this many keys, or of more keys "
+    "of which the fused kernels find at most this many not cached yet, take "
+    "the host admission path instead of the fused kernels. 0 leaves every "
+    "admission the fused kernels can take to them; negative values are taken "
+    "as 0.");
+DEFINE_int64(
+    kv_hbm_cache_direct_max_keys,
+    512 * 1024,
+    "KV HBM row cache direct-output lookups of more keys than this take the "
+    "sorted lookup instead. Values above 1048576, the most the direct-output "
+    "kernels take, are taken as 1048576.");
+DEFINE_bool(
+    kv_hbm_cache_skip_redundant_syncs,
+    false,
+    "Skip three KV HBM row cache stream syncs that follow work which already "
+    "waited for the stream: in a direct-output lookup without misses, at the "
+    "end of a direct-output admission through the host path, and after the "
+    "padding of a direct-output admission rejected by generation.");
 DEFINE_bool(
     kv_hbm_cache_admit_zero_rows,
     false,
@@ -325,9 +346,8 @@ constexpr int64_t kHbmCacheTagAndLruBytes = 2 * sizeof(int64_t);
 // scratch, about 320 bytes per key, stays bounded however many keys a write
 // or a snapshot names.
 constexpr int64_t kHbmCacheProbeChunkKeys = 1 << 16;
-// Batches of at most this many keys take the host admission path instead of
-// the fused kernels.
-constexpr int64_t kHbmCacheMinFusedAdmissionKeys = 32;
+// The most keys fbgemm::kv_hbm_cache_lookup_direct takes.
+constexpr int64_t kHbmCacheDirectMaxKeys = kKvHbmCacheDirectMaxKeys;
 
 // USE_ROCM is not defined for this CPU library, so ROCm is detected at run
 // time. There the direct-output lookup and fused admission kernels run only
@@ -821,8 +841,10 @@ class KVBackendMutationState {
 // Set-associative LRU cache of KV rows in HBM, shared by every wrapper bound to
 // the same backend on the same device. Lookups copy hit rows into a per-call
 // buffer under the lock, so later evictions cannot change rows a caller has
-// already taken. Every locked section ends with a stream sync, which orders
-// cache mutations across the callers' streams.
+// already taken. Every locked section waits for its stream after the last
+// kernel it queued on the cache's tensors, which orders cache mutations across
+// the callers' streams; kernels on a call's own tensors may still be running
+// when the lock is released.
 class KVHbmRowCache {
  public:
   // Tag of empty and invalidated ways. Key -1 is never cached, so it cannot
@@ -909,8 +931,10 @@ class KVHbmRowCache {
       const at::Tensor& keys,
       int64_t logical_row_bytes,
       bool fused_enabled) {
+    const auto max_keys = std::min<int64_t>(
+        FLAGS_kv_hbm_cache_direct_max_keys, kHbmCacheDirectMaxKeys);
     if (!fused_enabled || !keys.is_cuda() || keys.dim() != 1 ||
-        keys.numel() == 0 || keys.numel() > 512 * 1024 || assoc_ > 32 ||
+        keys.numel() == 0 || keys.numel() > max_keys || assoc_ > 32 ||
         row_bytes_ != 80 ||
         (logical_row_bytes != 72 && logical_row_bytes != 80)) {
       ++direct_fallback_unsupported_;
@@ -966,7 +990,9 @@ class KVHbmRowCache {
     auto miss_keys_cpu = miss_keys.to(at::kCPU);
     // The miss key copy waits for the stream unless there is nothing to copy.
     if (miss_keys.numel() == 0) {
-      sync();
+      // The op waited for the stream after its probe, its only kernel on the
+      // cache's tensors.
+      redundant_sync();
     }
     hits_ += hits;
     misses_ += miss_keys.numel();
@@ -1064,10 +1090,12 @@ class KVHbmRowCache {
     const auto lock_start = lock_wait_start();
     std::scoped_lock lock(mutex_);
     record_lock_wait(kAdmitLockNs, lock_start);
+    // The padding touches only the lookup's tensors; the fused op and
+    // admit_locked wait for the stream after their kernels on the cache's.
     if (!mutation_->can_admit(lookup.generation)) {
       generation_rejected_ += lookup.miss_keys.numel();
       pad_direct_output(lookup, packed_rows);
-      sync();
+      redundant_sync();
       return;
     }
     const auto kept = nonzero_row_positions_locked(packed_rows);
@@ -1083,7 +1111,7 @@ class KVHbmRowCache {
           lookup.miss_keys.index_select(0, *kept),
           padded_rows.index_select(0, *kept));
     }
-    sync();
+    redundant_sync();
   }
 
   // Writes the packed miss rows into the lookup's rows and returns them padded
@@ -1821,7 +1849,8 @@ class KVHbmRowCache {
   }
 
   // Counts the zero rows of one admission in coverage_sample_every() on the
-  // device; the locked section's closing sync orders the add across streams.
+  // device; a later stream wait in the same locked section (the fused op's
+  // sync, or admit_locked's nonzero) orders the add across streams.
   void sample_zero_row_admits_locked(const at::Tensor& rows) {
     const auto every = coverage_sample_every().load(std::memory_order_relaxed);
     if (++zero_row_admit_calls_ % every != 0) {
@@ -1915,7 +1944,10 @@ class KVHbmRowCache {
       ++fallback_unsupported_;
       return false;
     }
-    if (keys.numel() <= kHbmCacheMinFusedAdmissionKeys) {
+    // Read once: the op applies the same minimum to the keys it finds absent.
+    const int64_t min_fused_keys =
+        std::max(FLAGS_kv_hbm_cache_min_fused_admission_keys, 0);
+    if (keys.numel() <= min_fused_keys) {
       ++fallback_small_batch_;
       return false;
     }
@@ -1949,6 +1981,7 @@ class KVHbmRowCache {
         const at::Tensor&,
         const at::Tensor&,
         int64_t,
+        int64_t,
         int64_t);
     Result result;
     // A kernel fault after the write began can leave tags paired with other
@@ -1970,6 +2003,7 @@ class KVHbmRowCache {
             const at::Tensor&,
             const at::Tensor&,
             int64_t,
+            int64_t,
             int64_t);
         static const auto op =
             c10::Dispatcher::singleton()
@@ -1990,7 +2024,8 @@ class KVHbmRowCache {
             direct->miss_rank,
             direct->rows,
             tick_,
-            admission_generation_);
+            admission_generation_,
+            min_fused_keys);
       } else {
         static const auto op =
             c10::Dispatcher::singleton()
@@ -2008,7 +2043,8 @@ class KVHbmRowCache {
             next,
             touched,
             tick_,
-            admission_generation_);
+            admission_generation_,
+            min_fused_keys);
       }
     } catch (...) {
       mutation_->disable();
@@ -2140,6 +2176,13 @@ class KVHbmRowCache {
   // Copying a cache value to the host waits for all prior work on the stream.
   void sync() const {
     tags_.view(-1).narrow(0, 0, 1).to(at::kCPU);
+  }
+
+  // A sync after work that already waited for the stream.
+  void redundant_sync() const {
+    if (!FLAGS_kv_hbm_cache_skip_redundant_syncs) {
+      sync();
+    }
   }
 
   const int64_t assoc_;
