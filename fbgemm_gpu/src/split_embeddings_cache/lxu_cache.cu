@@ -10,10 +10,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include "common.cuh"
 #include "fbgemm_gpu/utils/cuda_utilities.cuh"
@@ -1530,6 +1532,166 @@ DLL_PUBLIC std::tuple<Tensor, Tensor> kv_hbm_cache_mapped_rows_cuda(
   return {
       view(host, at::TensorOptions(at::kCPU)),
       view(device, device_anchor.options())};
+}
+
+namespace {
+
+// Bytes of a kv_hbm_cache_wait_value flag allocation: an HSA signal value on
+// ROCm, whose low 4 bytes are the flag.
+constexpr size_t kKvWaitValueFlagBytes = 8;
+// kv_hbm_cache_wait_value releases its stream once the flag is at least this.
+constexpr uint32_t kKvWaitValueReleased = 1;
+
+#ifdef USE_ROCM
+// Whether HIP evaluates stream waits on memory values in the command processor
+// (an AQL barrier-value packet) rather than in a one-wave blit kernel that
+// polls the value: GPU_STREAMOPS_CP_WAIT, which HIP reads at startup and parses
+// this way (rocclr/utils/flags.cpp). The environment may have changed since
+// HIP read it, so only the log line of kv_hbm_cache_wait_value_flag_cuda reads
+// it.
+bool kv_hip_stream_waits_in_cp() {
+  const char* value = std::getenv("GPU_STREAMOPS_CP_WAIT");
+  return value != nullptr &&
+      (std::strcmp(value, "true") == 0 || std::atoi(value) != 0);
+}
+#else
+using KvStreamWaitValue32 =
+    CUresult (*)(CUstream, CUdeviceptr, cuuint32_t, unsigned int);
+
+// The driver's cuStreamWaitValue32 of CUDA 12.0, or nullptr when the driver
+// has none. Looked up through the runtime, as c10/cuda/driver_api.cpp does, so
+// fbgemm does not link the driver library.
+KvStreamWaitValue32 kv_stream_wait_value32() {
+  static const auto function = []() -> KvStreamWaitValue32 {
+    void* symbol = nullptr;
+    cudaDriverEntryPointQueryResult found{};
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12050
+    const auto status = cudaGetDriverEntryPointByVersion(
+        "cuStreamWaitValue32", &symbol, 12000, cudaEnableDefault, &found);
+#else
+    const auto status = cudaGetDriverEntryPoint(
+        "cuStreamWaitValue32", &symbol, cudaEnableDefault, &found);
+#endif
+    if (status == cudaSuccess && found == cudaDriverEntryPointSuccess &&
+        symbol != nullptr) {
+      return reinterpret_cast<KvStreamWaitValue32>(symbol);
+    }
+    // Leaves no error of the failed lookup for the next CUDA check.
+    static_cast<void>(cudaGetLastError());
+    return nullptr;
+  }();
+  return function;
+}
+#endif
+
+} // namespace
+
+DLL_PUBLIC std::tuple<Tensor, Tensor> kv_hbm_cache_wait_value_flag_cuda(
+    const Tensor& device_anchor) {
+  TORCH_CHECK(
+      device_anchor.is_cuda(), "KV HBM wait-value flags need a CUDA anchor");
+  CUDA_DEVICE_GUARD(device_anchor);
+  void* host = nullptr;
+  void* device = nullptr;
+  std::shared_ptr<void> memory;
+#ifdef USE_ROCM
+  // With GPU_STREAMOPS_CP_WAIT=1, HIP sends barrier-value packets for these
+  // waits without checking the GPU, and only these GPUs take them
+  // (rocclr/device/rocm/rocsettings.cpp). The check does not depend on the
+  // environment, which may differ from what HIP read at startup.
+  const std::string arch =
+      at::cuda::getDeviceProperties(device_anchor.get_device())->gcnArchName;
+  TORCH_CHECK(
+      arch.rfind("gfx90a", 0) == 0 || arch.rfind("gfx940", 0) == 0 ||
+          arch.rfind("gfx941", 0) == 0 || arch.rfind("gfx942", 0) == 0 ||
+          arch.rfind("gfx950", 0) == 0,
+      "KV HBM wait-value flags need a GPU that takes AQL barrier-value "
+      "packets (gfx90a, gfx940, gfx941, gfx942, gfx950), which ",
+      arch,
+      " is not");
+  // The value of an HSA signal that ROCr created for HIP as a GPU-only default
+  // signal, in fine-grained host memory, which the host may access with
+  // atomics. With GPU_STREAMOPS_CP_WAIT=1, hipStreamWaitValue32 takes no other
+  // memory.
+  AT_CUDA_CHECK(hipExtMallocWithFlags(
+      &host, kKvWaitValueFlagBytes, hipMallocSignalMemory));
+  memory.reset(
+      host, [](void* pointer) { C10_CUDA_CHECK_WARN(hipFree(pointer)); });
+  // Signals start at 1.
+  __atomic_store_n(static_cast<int64_t*>(host), int64_t{0}, __ATOMIC_RELEASE);
+  device = host;
+  static std::once_flag logged;
+  std::call_once(logged, [] {
+    if (kv_hip_stream_waits_in_cp()) {
+      LOG(INFO) << "KV HBM wait-value flags: GPU_STREAMOPS_CP_WAIT is set, so "
+                << "streams wait on them in AQL barrier-value packets";
+    } else {
+      LOG(WARNING)
+          << "KV HBM wait-value flags: GPU_STREAMOPS_CP_WAIT is not "
+          << "set, so each wait on one is a dispatch of a one-wave HIP "
+          << "kernel that polls it and stays resident until it is set, "
+          << "which rocprofiler-sdk counts against its 16 dispatch "
+          << "slots; set GPU_STREAMOPS_CP_WAIT=1 for barrier-value "
+          << "packets, which it does not count";
+    }
+  });
+#else
+  TORCH_CHECK(
+      kv_stream_wait_value32() != nullptr,
+      "KV HBM wait-value flags need cuStreamWaitValue32, which the CUDA driver "
+      "does not have");
+  AT_CUDA_CHECK(
+      cudaHostAlloc(&host, kKvWaitValueFlagBytes, cudaHostAllocMapped));
+  memory.reset(
+      host, [](void* pointer) { C10_CUDA_CHECK_WARN(cudaFreeHost(pointer)); });
+  std::memset(host, 0, kKvWaitValueFlagBytes);
+  AT_CUDA_CHECK(cudaHostGetDevicePointer(&device, host, 0));
+#endif
+  // Freed with the last view of it.
+  const auto view = [&](void* data, const at::TensorOptions& options) {
+    return at::from_blob(
+        data,
+        {1},
+        [memory](void*) {},
+        options.dtype(at::kInt),
+        options.device());
+  };
+  return {
+      view(host, at::TensorOptions(at::kCPU)),
+      view(device, device_anchor.options())};
+}
+
+DLL_PUBLIC void kv_hbm_cache_wait_value_cuda(const Tensor& flag) {
+  TORCH_CHECK(
+      flag.is_cuda() && flag.scalar_type() == at::kInt && flag.numel() == 1,
+      "KV HBM wait-value flag must be the device view of a flag from "
+      "kv_hbm_cache_wait_value_flag");
+  CUDA_DEVICE_GUARD(flag);
+  const auto stream = at::cuda::getCurrentCUDAStream();
+#ifdef USE_ROCM
+  AT_CUDA_CHECK(hipStreamWaitValue32(
+      stream,
+      flag.data_ptr(),
+      kKvWaitValueReleased,
+      hipStreamWaitValueGte,
+      0xFFFFFFFFu));
+#else
+  const auto wait_value = kv_stream_wait_value32();
+  TORCH_CHECK(
+      wait_value != nullptr,
+      "KV HBM wait-value waits need cuStreamWaitValue32, which the CUDA "
+      "driver does not have");
+  // A cyclic greater-or-equal: (int32_t)(flag - 1) >= 0.
+  const auto result = wait_value(
+      stream.stream(),
+      reinterpret_cast<CUdeviceptr>(flag.data_ptr()),
+      kKvWaitValueReleased,
+      CU_STREAM_WAIT_VALUE_GEQ);
+  TORCH_CHECK(
+      result == CUDA_SUCCESS,
+      "cuStreamWaitValue32 failed with CUresult ",
+      static_cast<int>(result));
+#endif
 }
 
 namespace {
