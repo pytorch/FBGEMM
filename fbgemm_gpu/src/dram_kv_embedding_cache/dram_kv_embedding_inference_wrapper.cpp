@@ -47,6 +47,14 @@ DEFINE_int32(
     0,
     "Periodic per-backend KV lookup statistics in INFO logs. Zero disables logging.");
 DEFINE_bool(
+    kv_hbm_cache_lookup_phase_timing,
+    false,
+    "Time every KV HBM row-cached lookup by phase (cache probe, backend read "
+    "of the misses, admission, total) and the waits of lookups and admissions "
+    "for the cache lock, at a few clock reads and relaxed atomic adds per "
+    "lookup, and log the window averages with the periodic lookup statistics "
+    "(--kv_embedding_table_log_lookup_stats_interval_secs).");
+DEFINE_bool(
     kv_hbm_cache_invalidate_dropped_keys_only,
     false,
     "After a served snapshot publishes, invalidate only the keys the backend "
@@ -284,6 +292,18 @@ constexpr int64_t kHbmCacheMinFusedAdmissionKeys = 32;
 bool hbm_cache_fast_paths_supported() {
   static const bool rocm = at::detail::getCUDAHooks().hasROCM();
   return !rocm || FLAGS_kv_hbm_cache_rocm_fast_paths;
+}
+
+// Timing sums are kept in nanoseconds and converted only when logged.
+int64_t nanos_between(
+    std::chrono::steady_clock::time_point from,
+    std::chrono::steady_clock::time_point to) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(to - from)
+      .count();
+}
+
+int64_t nanos_since(std::chrono::steady_clock::time_point start) {
+  return nanos_between(start, std::chrono::steady_clock::now());
 }
 
 // How often lookups retry HBM caches disabled after a failed cache update;
@@ -791,6 +811,7 @@ class KVHbmRowCache {
       ++generation_bypasses_;
       return std::nullopt;
     }
+    const auto lock_start = lock_wait_start();
     std::scoped_lock lock(mutex_);
     const auto generation = mutation_->read_generation();
     if (!generation) {
@@ -801,6 +822,7 @@ class KVHbmRowCache {
       ++direct_fallback_capacity_;
       return std::nullopt;
     }
+    record_lock_wait(kProbeLockNs, lock_start);
     auto lease = std::make_shared<DirectLease>(direct_inflight_);
     using Result =
         std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, int64_t>;
@@ -847,12 +869,14 @@ class KVHbmRowCache {
     }
     auto unique = at::_unique2(keys, /*sorted=*/true, /*return_inverse=*/true);
     const auto& unique_keys = std::get<0>(unique);
+    const auto lock_start = lock_wait_start();
     std::scoped_lock lock(mutex_);
     const auto generation = mutation_->read_generation();
     if (!generation) {
       ++generation_bypasses_;
       return std::nullopt;
     }
+    record_lock_wait(kProbeLockNs, lock_start);
     ++tick_;
     at::Tensor rows;
     at::Tensor hit;
@@ -882,7 +906,9 @@ class KVHbmRowCache {
       const at::Tensor& rows,
       bool fused_admission,
       int64_t generation) {
+    const auto lock_start = lock_wait_start();
     std::scoped_lock lock(mutex_);
+    record_lock_wait(kAdmitLockNs, lock_start);
     if (!mutation_->can_admit(generation)) {
       generation_rejected_ += keys.numel();
       return;
@@ -908,7 +934,9 @@ class KVHbmRowCache {
       const DirectLookup& lookup,
       const at::Tensor& packed_rows,
       bool fused_admission) {
+    const auto lock_start = lock_wait_start();
     std::scoped_lock lock(mutex_);
+    record_lock_wait(kAdmitLockNs, lock_start);
     if (!mutation_->can_admit(lookup.generation)) {
       generation_rejected_ += lookup.miss_keys.numel();
       pad_direct_output_locked(lookup, packed_rows);
@@ -937,6 +965,48 @@ class KVHbmRowCache {
         direct_sorted_miss_keys_.load(),
         direct_fallback_unsupported_.load(),
         direct_fallback_capacity_.load()};
+  }
+
+  // Wall time of one cached lookup, split where the backend read of its misses
+  // starts and where it ends.
+  struct CallTiming {
+    std::chrono::steady_clock::time_point start;
+    std::chrono::steady_clock::time_point probed;
+    std::chrono::steady_clock::time_point read;
+    std::chrono::steady_clock::time_point admitted;
+    std::chrono::steady_clock::time_point end;
+    int64_t backend_keys;
+  };
+
+  void record_call_timing(const CallTiming& timing) {
+    constexpr auto relaxed = std::memory_order_relaxed;
+    call_timing_[0].fetch_add(1, relaxed);
+    call_timing_[1].fetch_add(
+        nanos_between(timing.start, timing.probed), relaxed);
+    call_timing_[2].fetch_add(
+        nanos_between(timing.probed, timing.read), relaxed);
+    call_timing_[3].fetch_add(
+        nanos_between(timing.read, timing.admitted), relaxed);
+    call_timing_[4].fetch_add(nanos_between(timing.start, timing.end), relaxed);
+    call_timing_[5].fetch_add(timing.backend_keys, relaxed);
+  }
+
+  static std::optional<std::chrono::steady_clock::time_point>
+  lock_wait_start() {
+    if (!FLAGS_kv_hbm_cache_lookup_phase_timing) {
+      return std::nullopt;
+    }
+    return std::chrono::steady_clock::now();
+  }
+
+  void record_lock_wait(
+      size_t field,
+      std::optional<std::chrono::steady_clock::time_point> start) {
+    if (!start.has_value()) {
+      return;
+    }
+    call_timing_[field].fetch_add(
+        nanos_since(*start), std::memory_order_relaxed);
   }
 
   std::vector<int64_t> generation_stats() const {
@@ -1772,11 +1842,37 @@ class KVHbmRowCache {
                 << " zero_row_sweeps=" << zero_row_sweeps_.load()
                 << " skipped=" << zero_row_sweeps_skipped_.load();
     }
+    if (FLAGS_kv_hbm_cache_lookup_phase_timing) {
+      log_call_timing_locked();
+    }
     last_log_time_ = now;
     last_logged_ = current;
     last_logged_fused_ = fused;
     last_logged_direct_ = direct;
     last_logged_lookups_ = lookups_.load();
+  }
+
+  void log_call_timing_locked() {
+    std::array<int64_t, kCallTimingFields> timing{};
+    for (size_t i = 0; i < timing.size(); ++i) {
+      timing[i] = call_timing_[i].load() - last_logged_timing_[i];
+      last_logged_timing_[i] += timing[i];
+    }
+    const auto per_call = [&](size_t field) {
+      return timing[0] ? static_cast<double>(timing[field]) / timing[0] : 0.0;
+    };
+    const auto per_call_us = [&](size_t field) {
+      return per_call(field) / 1000.0;
+    };
+    LOG(INFO) << "KV HBM row cache on " << device_
+              << ": window call timing calls=" << timing[0]
+              << " avg_us probe=" << per_call_us(1)
+              << " backend=" << per_call_us(2) << " admit=" << per_call_us(3)
+              << " total=" << per_call_us(4)
+              << " (lock waits in probe=" << per_call_us(kProbeLockNs)
+              << " admit=" << per_call_us(kAdmitLockNs)
+              << ") backend_keys=" << per_call(5) << " backend_ns_per_key="
+              << (timing[5] ? static_cast<double>(timing[2]) / timing[5] : 0.0);
   }
 
   // Copying a cache value to the host waits for all prior work on the stream.
@@ -1838,6 +1934,14 @@ class KVHbmRowCache {
   std::vector<int64_t> last_logged_fused_ = std::vector<int64_t>(7, 0);
   std::vector<int64_t> last_logged_direct_ = std::vector<int64_t>(4, 0);
   int64_t last_logged_lookups_ = 0;
+  // Calls, then probe, backend, admit and total nanoseconds, then backend
+  // keys, summed over record_call_timing; then the nanoseconds lookups and
+  // admissions waited for mutex_, which the probe and admit times include.
+  static constexpr size_t kProbeLockNs = 6;
+  static constexpr size_t kAdmitLockNs = 7;
+  static constexpr size_t kCallTimingFields = 8;
+  std::array<std::atomic<int64_t>, kCallTimingFields> call_timing_{};
+  std::array<int64_t, kCallTimingFields> last_logged_timing_{};
 };
 
 namespace {
@@ -2897,6 +3001,12 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
     const BackendBinding& binding,
     CudaLookupCoverage* coverage,
     at::Tensor* hits) {
+  using Clock = std::chrono::steady_clock;
+  const bool timed = FLAGS_kv_hbm_cache_lookup_phase_timing;
+  const auto now = [timed] {
+    return timed ? Clock::now() : Clock::time_point();
+  };
+  KVHbmRowCache::CallTiming timing{.start = now()};
   const auto keys = indices.to(at::kLong).contiguous();
   const auto uncached = [&] {
     if (coverage != nullptr) {
@@ -2915,14 +3025,20 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
         hbm_cache_fused_admission_.load(std::memory_order_relaxed);
     if (auto direct = cache->lookup_direct(
             keys, lookup_max_row_bytes_, fused_lookup && fused_admission)) {
+      timing.probed = timing.read = timing.admitted = now();
+      timing.backend_keys = direct->miss_keys.numel();
       if (direct->miss_keys.numel() > 0) {
         at::Tensor dram_hits;
-        auto packed_rows = get_embeddings_cpu(
-                               direct->miss_keys_cpu,
-                               /*for_cuda=*/true,
-                               binding,
-                               hits != nullptr ? &dram_hits : nullptr)
-                               .to(keys.device(), /*non_blocking=*/true);
+        // The pinned rows are freed once their copy is queued.
+        auto packed_rows = [&] {
+          const auto miss_rows = get_embeddings_cpu(
+              direct->miss_keys_cpu,
+              /*for_cuda=*/true,
+              binding,
+              hits != nullptr ? &dram_hits : nullptr);
+          timing.read = now();
+          return miss_rows.to(keys.device(), /*non_blocking=*/true);
+        }();
         if (hits != nullptr) {
           using Signature = at::Tensor(
               const at::Tensor&, const at::Tensor&, const at::Tensor&);
@@ -2940,11 +3056,16 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
             *direct,
             packed_rows,
             hbm_cache_fused_admission_.load(std::memory_order_relaxed));
+        timing.admitted = now();
       } else if (hits != nullptr) {
         *hits = at::ones({keys.numel()}, keys.options().dtype(at::kBool));
       }
       if (coverage != nullptr) {
         coverage->host.backend_keys = direct->miss_keys.numel();
+      }
+      timing.end = now();
+      if (timed) {
+        cache->record_call_timing(timing);
       }
       return direct->rows;
     }
@@ -2953,6 +3074,8 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
   if (!lookup) {
     return uncached();
   }
+  timing.probed = timing.read = timing.admitted = now();
+  timing.backend_keys = lookup->miss_keys.numel();
   auto unique_hits = hits != nullptr
       ? at::ones({lookup->rows.size(0)}, keys.options().dtype(at::kBool))
       : at::Tensor();
@@ -2961,13 +3084,18 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
     auto miss_rows = at::zeros(
         {lookup->miss_keys.numel(), cache->row_bytes()},
         lookup->rows.options());
-    miss_rows.narrow(1, 0, lookup_max_row_bytes_)
-        .copy_(get_embeddings_cpu(
-                   lookup->miss_keys_cpu,
-                   /*for_cuda=*/true,
-                   binding,
-                   hits != nullptr ? &dram_hits : nullptr)
-                   .to(keys.device(), /*non_blocking=*/true));
+    timing.probed = now();
+    // As on the direct path, the pinned rows are freed once their copy is
+    // queued.
+    miss_rows.narrow(1, 0, lookup_max_row_bytes_).copy_([&] {
+      const auto backend_rows = get_embeddings_cpu(
+          lookup->miss_keys_cpu,
+          /*for_cuda=*/true,
+          binding,
+          hits != nullptr ? &dram_hits : nullptr);
+      timing.read = now();
+      return backend_rows.to(keys.device(), /*non_blocking=*/true);
+    }());
     if (hits != nullptr) {
       unique_hits.index_copy_(
           0,
@@ -2980,6 +3108,7 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
         miss_rows,
         hbm_cache_fused_admission_.load(std::memory_order_relaxed),
         lookup->generation);
+    timing.admitted = now();
   }
   auto rows = lookup->rows.index_select(0, lookup->inverse);
   if (hits != nullptr) {
@@ -2996,6 +3125,10 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
     }
     coverage->host.hbm_unique_keys = unique_keys;
     coverage->host.hbm_unique_hits = unique_keys - lookup->miss_keys.numel();
+  }
+  timing.end = now();
+  if (timed) {
+    cache->record_call_timing(timing);
   }
   return rows;
 }
