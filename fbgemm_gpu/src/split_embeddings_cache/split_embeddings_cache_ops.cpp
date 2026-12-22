@@ -42,15 +42,57 @@ TORCH_LIBRARY_FRAGMENT(fbgemm, m) {
   m.def(
       "kv_hbm_cache_lookup(Tensor unique_keys, Tensor tags, Tensor cache_rows, Tensor(a!) lru, int tick) -> (Tensor, Tensor)");
   m.def(
-      "kv_hbm_cache_admit(Tensor keys, Tensor input_rows, Tensor(a!) tags, Tensor(b!) cache_rows, Tensor(c!) lru, Tensor(d!) epochs, Tensor(e!) heads, Tensor(f!) counts, Tensor(g!) next, Tensor(h!) touched, int tick, int generation) -> (int, int, bool, bool, bool, bool)");
+      "kv_hbm_cache_admit(Tensor keys, Tensor input_rows, Tensor(a!) tags, Tensor(b!) cache_rows, Tensor(c!) lru, Tensor(d!) epochs, Tensor(e!) heads, Tensor(f!) counts, Tensor(g!) next, Tensor(h!) touched, int tick, int generation, int min_fused_keys=32) -> (int, int, bool, bool, bool, bool)");
   m.def(
       "kv_hbm_cache_lookup_direct(Tensor keys, Tensor tags, Tensor cache_rows, Tensor(a!) lru, int tick) -> (Tensor, Tensor, Tensor, Tensor, int)");
+  // kv_hbm_cache_lookup_direct that hands its status and miss keys to the host
+  // through status_host and status_device, which must be the CPU and device
+  // int64 views of one mapped pinned buffer laid out as [sequence, hits,
+  // misses, miss keys...]: the schema gives them separate alias sets, and the
+  // op cannot check that they alias. Only one call at a time may use a buffer
+  // (KVHbmRowCache passes its own under its cache lock). Its last kernel
+  // publishes `sequence`, which must not be there yet, after the rest, and the
+  // op polls for it. Returns [rows, miss keys, host miss keys, miss slots, miss
+  // rank, hits, copied], the misses in compact order. copied is 0 when the
+  // status and miss keys came from the buffer, 1 when the miss keys did not
+  // fit there and were copied from the device, and 2 when the stream went
+  // idle without the sequence in the buffer (e.g. views of different buffers),
+  // or with misses out of range, so both were copied from the device.
   m.def(
-      "kv_hbm_cache_admit_direct(Tensor keys, Tensor input_rows, Tensor(a!) tags, Tensor(b!) cache_rows, Tensor(c!) lru, Tensor(d!) epochs, Tensor(e!) heads, Tensor(f!) counts, Tensor(g!) next, Tensor(h!) touched, Tensor miss_slots, Tensor miss_rank, Tensor(i!) output_rows, int tick, int generation) -> (int, int, bool, bool, bool, bool)");
+      "kv_hbm_cache_lookup_direct_mapped(Tensor keys, Tensor tags, Tensor cache_rows, Tensor(a!) lru, int tick, Tensor(b!) status_host, Tensor(c!) status_device, int sequence) -> (Tensor, Tensor, Tensor, Tensor, Tensor, int, int)");
+  m.def(
+      "kv_hbm_cache_admit_direct(Tensor keys, Tensor input_rows, Tensor(a!) tags, Tensor(b!) cache_rows, Tensor(c!) lru, Tensor(d!) epochs, Tensor(e!) heads, Tensor(f!) counts, Tensor(g!) next, Tensor(h!) touched, Tensor miss_slots, Tensor miss_rank, Tensor(i!) output_rows, int tick, int generation, int min_fused_keys=32) -> (int, int, bool, bool, bool, bool)");
   m.def(
       "kv_hbm_cache_merge_direct_hits(Tensor miss_slots, Tensor miss_rank, Tensor backend_hits) -> Tensor");
   m.def(
       "kv_hbm_cache_pad_output(Tensor input_rows, Tensor miss_slots, Tensor miss_rank, Tensor(a!) output_rows) -> Tensor");
+  // Holds later work on the current stream of device_anchor's device until
+  // another thread sets `ready` (one int32 in unpinned CPU memory) to 1. If it
+  // is still 0 timeout_ms after the wait was queued, the wait sets it to 2 and
+  // adds 1 to `timeouts` (one int64 in unpinned CPU memory) if given; 3 holds
+  // the stream until 1 regardless of the timeout. With `timing` (three int64
+  // in unpinned CPU memory), the wait then adds 1, the microseconds from its
+  // queueing to its start, and the microseconds from its start to its end to
+  // it.
+  m.def(
+      "kv_hbm_cache_wait_host_flag(Tensor(a!) ready, Tensor device_anchor, int timeout_ms, Tensor(b!)? timeouts=None, Tensor(c!)? timing=None) -> ()");
+  // [stream id, device index, device type] of a stream of device_anchor's
+  // device that no other code gets: created at the first call for the device
+  // and never destroyed.
+  m.def("kv_hbm_cache_private_stream(Tensor device_anchor) -> int[]");
+  // [rows, row_bytes] uint8 views of one pinned host allocation mapped for
+  // device_anchor's device: on the CPU, and on that device.
+  m.def(
+      "kv_hbm_cache_mapped_rows(int rows, int row_bytes, Tensor device_anchor) -> (Tensor, Tensor)");
+  // One int32 flag in host memory that streams on device_anchor's device can
+  // wait on with kv_hbm_cache_wait_value: an HSA signal value on ROCm, mapped
+  // pinned memory on CUDA. Returns its CPU view, set to 0, and its device view.
+  m.def(
+      "kv_hbm_cache_wait_value_flag(Tensor device_anchor) -> (Tensor, Tensor)");
+  // Holds later work on the current stream of `flag`'s device, without a host
+  // function, until the flag (the device view of one from
+  // kv_hbm_cache_wait_value_flag) is at least 1.
+  m.def("kv_hbm_cache_wait_value(Tensor flag) -> ()");
   m.def(
       "reset_weight_momentum(Tensor dev_weights, Tensor uvm_weights, Tensor lxu_cache_weights, Tensor weights_placements, Tensor weights_offsets, Tensor momentum1_dev, Tensor momentum1_uvm, Tensor momentum1_placements, Tensor momentum1_offsets, Tensor D_offsets, Tensor pruned_indices, Tensor pruned_indices_offsets, Tensor logical_table_ids, Tensor buffer_ids, Tensor cache_hash_size_cumsum, Tensor lxu_cache_state, int total_cache_hash_size) -> ()");
   m.def(

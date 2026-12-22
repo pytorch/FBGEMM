@@ -27,10 +27,21 @@ TORCH_LIBRARY_FRAGMENT(fbgemm, m) {
   DISPATCH_TO_CUDA("kv_hbm_cache_admit", kv_hbm_cache_admit_cuda);
   DISPATCH_TO_CUDA(
       "kv_hbm_cache_lookup_direct", kv_hbm_cache_lookup_direct_cuda);
+  DISPATCH_TO_CUDA(
+      "kv_hbm_cache_lookup_direct_mapped",
+      kv_hbm_cache_lookup_direct_mapped_cuda);
   DISPATCH_TO_CUDA("kv_hbm_cache_admit_direct", kv_hbm_cache_admit_direct_cuda);
   DISPATCH_TO_CUDA(
       "kv_hbm_cache_merge_direct_hits", kv_hbm_cache_merge_direct_hits_cuda);
   DISPATCH_TO_CUDA("kv_hbm_cache_pad_output", kv_hbm_cache_pad_output_cuda);
+  DISPATCH_TO_CUDA(
+      "kv_hbm_cache_wait_host_flag", kv_hbm_cache_wait_host_flag_cuda);
+  DISPATCH_TO_CUDA(
+      "kv_hbm_cache_private_stream", kv_hbm_cache_private_stream_cuda);
+  DISPATCH_TO_CUDA("kv_hbm_cache_mapped_rows", kv_hbm_cache_mapped_rows_cuda);
+  DISPATCH_TO_CUDA(
+      "kv_hbm_cache_wait_value_flag", kv_hbm_cache_wait_value_flag_cuda);
+  DISPATCH_TO_CUDA("kv_hbm_cache_wait_value", kv_hbm_cache_wait_value_cuda);
   DISPATCH_TO_CUDA(
       "direct_mapped_lxu_cache_lookup", direct_mapped_lxu_cache_lookup_cuda);
   DISPATCH_TO_CUDA("lxu_cache_flush", lxu_cache_flush_cuda);

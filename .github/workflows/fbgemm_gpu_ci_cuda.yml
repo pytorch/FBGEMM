@@ -93,3 +93,5 @@ jobs:
         {
           "ENFORCE_CUDA_DEVICE": 1
         }
+    # Without this, the pypi environment's PYPI_TOKEN is empty in the called job.
+    secrets: inherit

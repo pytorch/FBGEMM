@@ -16,7 +16,11 @@
 #include <c10/core/impl/VirtualGuardImpl.h>
 #include <fb303/ServiceData.h>
 #include <fmt/format.h>
+#include <folly/ExceptionString.h>
 #include <folly/container/F14Map.h>
+#include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/executors/thread_factory/NamedThreadFactory.h>
+#include <folly/synchronization/AtomicRef.h>
 #include <gflags/gflags.h>
 #include <torch/custom_class.h>
 #include <torch/library.h>
@@ -24,12 +28,18 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include "deeplearning/fbgemm/fbgemm_gpu/include/fbgemm_gpu/embedding_common.h" // @manual=//deeplearning/fbgemm/fbgemm_gpu:fbgemm_gpu
 #include "deeplearning/fbgemm/fbgemm_gpu/src/dram_kv_embedding_cache/dram_kv_inference_embedding.h"
 
@@ -47,6 +57,14 @@ DEFINE_int32(
     0,
     "Periodic per-backend KV lookup statistics in INFO logs. Zero disables logging.");
 DEFINE_bool(
+    kv_hbm_cache_lookup_phase_timing,
+    false,
+    "Time every KV HBM row-cached lookup by phase (cache probe, backend read "
+    "of the misses, admission, total) and the waits of lookups and admissions "
+    "for the cache lock, at a few clock reads and relaxed atomic adds per "
+    "lookup, and log the window averages with the periodic lookup statistics "
+    "(--kv_embedding_table_log_lookup_stats_interval_secs).");
+DEFINE_bool(
     kv_hbm_cache_invalidate_dropped_keys_only,
     false,
     "After a served snapshot publishes, invalidate only the keys the backend "
@@ -58,6 +76,33 @@ DEFINE_bool(
     "Initial value of the KV HBM row cache direct-output lookup, which writes "
     "lookup rows in request order with one fused kernel instead of sorting "
     "unique ids. set_hbm_cache_direct_output overrides it.");
+DEFINE_bool(
+    kv_hbm_cache_rocm_fast_paths,
+    false,
+    "On ROCm, let KV HBM row caches run the direct-output lookup and fused "
+    "admission kernels when they are enabled, as on CUDA. Without it ROCm "
+    "uses the sorted lookup and host admission. No effect on CUDA.");
+DEFINE_int32(
+    kv_hbm_cache_min_fused_admission_keys,
+    32,
+    "KV HBM row cache admissions of at most this many keys, or of more keys "
+    "of which the fused kernels find at most this many not cached yet, take "
+    "the host admission path instead of the fused kernels. 0 leaves every "
+    "admission the fused kernels can take to them; negative values are taken "
+    "as 0.");
+DEFINE_int64(
+    kv_hbm_cache_direct_max_keys,
+    512 * 1024,
+    "KV HBM row cache direct-output lookups of more keys than this take the "
+    "sorted lookup instead. Values above 1048576, the most the direct-output "
+    "kernels take, are taken as 1048576.");
+DEFINE_bool(
+    kv_hbm_cache_skip_redundant_syncs,
+    false,
+    "Skip three KV HBM row cache stream syncs that follow work which already "
+    "waited for the stream: in a direct-output lookup without misses, at the "
+    "end of a direct-output admission through the host path, and after the "
+    "padding of a direct-output admission rejected by generation.");
 DEFINE_bool(
     kv_hbm_cache_admit_zero_rows,
     false,
@@ -73,6 +118,138 @@ DEFINE_bool(
     "recheck absent keys by slot without holding the cache lock, then "
     "invalidate them in chunks of about 1 ms of lock hold each, instead of "
     "copying every tag and invalidating every absent key under one lock.");
+
+DEFINE_int32(
+    kv_hbm_cache_async_fetch_threads,
+    0,
+    "Threads of a process-wide pool that read the backend rows of the KV HBM "
+    "row cache misses of direct-output CUDA lookups without hit masks: such a "
+    "lookup returns right after its cache probe, its stream waits for the "
+    "rows before any later work, and as many more threads admit the rows "
+    "afterwards, on one stream per device that no other code gets (on ROCm "
+    "it can still share a hardware queue with other streams once there are "
+    "more streams than queues). A failed read then serves all-zero rows for "
+    "that lookup's misses instead of failing the lookup, and admits none of "
+    "them. Other lookups read their misses on their own thread as before, "
+    "with no timeout, and a failed read fails them: sorted lookups, lookups "
+    "with hit masks, lookups through a backend binding without owners, and "
+    "direct lookups past the 4 a cache runs at once, since a pending read "
+    "keeps its lookup's place until its admission. The fb303 sums "
+    "fbgemm.kv_hbm_cache.<device>.async_fetch_errors count the reads that "
+    "failed, .async_fetch_timeouts the streams that stopped waiting for a "
+    "read, counted when they stop, and .direct_capacity_fallbacks the direct "
+    "lookups past the 4, so reads that never return show up there. A probe "
+    "waits for its stream under the cache lock, so lookup streams should not "
+    "be shared between threads: on a shared stream a probe can wait there for "
+    "another lookup's read. 0 reads misses on the lookup's thread; the pool "
+    "sizes are fixed at first use.");
+DEFINE_int32(
+    kv_hbm_cache_async_fetch_timeout_ms,
+    500,
+    "How long after a lookup queued it its stream waits for an asynchronous "
+    "miss read (--kv_hbm_cache_async_fetch_threads) before it runs on with "
+    "zero rows for the misses, of which it admits none: a read publishes its "
+    "rows all at once, so the stream reads either all of them or none. A slow "
+    "read also holds up whatever waits for the whole device, such as device "
+    "syncs and device or pinned memory allocations and frees that reach the "
+    "driver, the host functions of other streams, which may run one at a "
+    "time, and on ROCm the streams that share its hardware queue. Values "
+    "below 1 are taken as 1.");
+DEFINE_bool(
+    kv_hbm_cache_hostfn_timing,
+    false,
+    "Time the host functions in which the streams of asynchronous KV HBM miss "
+    "reads (--kv_hbm_cache_async_fetch_threads) wait for them: how long each "
+    "started after its lookup queued it, e.g. behind the host functions of "
+    "other streams on the runtime thread that runs them, and how long it then "
+    "held its stream until the read was done or timed out. Exported as the "
+    "fb303 sums fbgemm.kv_hbm_cache.<device>.async_hostfn_waits, "
+    ".async_hostfn_queue_us and .async_hostfn_spin_us, and logged with the "
+    "KV HBM row cache call timing.");
+DEFINE_bool(
+    kv_hbm_cache_async_zero_copy_rows,
+    false,
+    "Have each asynchronous KV HBM miss read "
+    "(--kv_hbm_cache_async_fetch_threads) write its rows into a slot of a "
+    "ring of device-mapped pinned host buffers of its cache, which the kernel "
+    "that pads them into the lookup's rows reads in place, instead of copying "
+    "them to the device behind the stream's wait for the read, where the copy "
+    "holds a copy engine until the read is done. A slot is reused once that "
+    "kernel and the read are done. Reads of more rows than "
+    "--kv_hbm_cache_async_zero_copy_max_rows, or that find no slot free, copy "
+    "their rows as before.");
+DEFINE_int64(
+    kv_hbm_cache_async_zero_copy_max_rows,
+    16384,
+    "Rows in each slot of a KV HBM row cache's zero-copy ring "
+    "(--kv_hbm_cache_async_zero_copy_rows), which has one slot per direct "
+    "lookup the cache runs at once. The ring is pinned host memory of slots x "
+    "80 x this many bytes per cache, and a process has one cache per KV "
+    "backend and device. A cache created while "
+    "--kv_hbm_cache_async_zero_copy_rows and "
+    "--kv_hbm_cache_async_fetch_threads are set allocates its ring then, any "
+    "other cache at its first zero-copy read; either way it logs the ring's "
+    "size and keeps it. Values above 1048576, the most keys of a direct "
+    "lookup, are taken as 1048576; values below 1 copy every read's rows.");
+DEFINE_bool(
+    kv_hbm_cache_direct_mapped_status,
+    false,
+    "Have each direct-output KV HBM row cache lookup hand its hit and miss "
+    "counts and its miss keys to its thread through a device-mapped pinned "
+    "host buffer of its cache, which its last kernel fills and then marks "
+    "with a sequence number that the thread polls for, instead of copying "
+    "the counts to the host, synchronizing its stream, sorting the misses by "
+    "key on the device and copying them to the host. The misses then keep "
+    "the order in which the kernels found them, which can differ between "
+    "runs, and so can which keys an admission caches when more keys not "
+    "cached yet than a set has ways map to it, and which of several equally "
+    "recent ways it evicts; the served rows do not. Lookups of more misses "
+    "than --kv_hbm_cache_direct_mapped_status_max_misses copy their keys "
+    "from the device after the poll. A lookup that finds no valid status in "
+    "the buffer once its stream is idle copies its status and keys from the "
+    "device. A cache whose buffer cannot be allocated, or after such a "
+    "lookup or a failed lookup through the buffer, keeps the synchronized "
+    "copy, and logs why.");
+DEFINE_int64(
+    kv_hbm_cache_direct_mapped_status_max_misses,
+    65536,
+    "Miss keys that the mapped status buffer of each KV HBM row cache "
+    "(--kv_hbm_cache_direct_mapped_status) holds, fixed at the cache's first "
+    "such lookup: the buffer takes 8 x (3 + this many) bytes of pinned host "
+    "memory (512 KiB at the default) per cache, and a process has one cache "
+    "per KV backend and device. Values above 1048576, the most keys of a "
+    "direct lookup, are taken as 1048576; values below 0 as 0, which copies "
+    "every lookup's miss keys from the device.");
+DEFINE_bool(
+    kv_hbm_cache_async_fetch_wait_value,
+    false,
+    "Have the stream of a lookup wait for its asynchronous KV HBM miss read "
+    "(--kv_hbm_cache_async_fetch_threads) in a stream wait on the read's "
+    "flag, one of 4 per cache in host memory (hipStreamWaitValue32 on an HSA "
+    "signal on ROCm, cuStreamWaitValue32 on CUDA), which no host thread runs, "
+    "instead of in a host function that polls the flag on a runtime thread, "
+    "which on ROCm runs the host functions of every stream one at a time. A "
+    "process-wide thread sets the flags of reads that outlast "
+    "--kv_hbm_cache_async_fetch_timeout_ms, counted from when the lookup "
+    "queued the read, even if its stream has not reached its wait yet: a read "
+    "that ends after that but before its stream reaches the wait counts as a "
+    "timeout, serves zero rows for its misses and admits nothing, where a "
+    "host function, which checks the flag first, would serve and admit its "
+    "rows. That takes a stream that reaches its wait more than the timeout "
+    "after the lookup. On ROCm only MI200, MI300 and MI350 GPUs wait on flags "
+    "(caches on other GPUs keep host functions), and the command processor "
+    "evaluates the wait (an AQL barrier-value packet) only with "
+    "GPU_STREAMOPS_CP_WAIT=1 in the environment at startup. That setting "
+    "applies to the whole process: every other hipStreamWaitValue* on memory "
+    "that is not an HSA signal then fails with hipErrorInvalidValue (rcclx "
+    "RMA, for one), so set it only where nothing else in the process waits "
+    "that way. Without it each wait is a one-wave HIP kernel that polls the "
+    "flag and stays resident until it is set, which rocprofiler-sdk counts "
+    "against its 16 dispatch slots, so profiles need GPU_STREAMOPS_CP_WAIT=1. "
+    "Either way the stream's hardware queue waits, as it does behind a host "
+    "function. A cache whose device cannot wait on its flags, or that has no "
+    "flag free, waits in a host function. Each cache allocates 5 flags of 8 "
+    "bytes, each a page of pinned memory on CUDA.");
 
 namespace fbgemm_gpu {
 namespace {
@@ -268,9 +445,39 @@ constexpr int64_t kHbmCacheTagAndLruBytes = 2 * sizeof(int64_t);
 // scratch, about 320 bytes per key, stays bounded however many keys a write
 // or a snapshot names.
 constexpr int64_t kHbmCacheProbeChunkKeys = 1 << 16;
-// Batches of at most this many keys take the host admission path instead of
-// the fused kernels.
-constexpr int64_t kHbmCacheMinFusedAdmissionKeys = 32;
+// The most keys fbgemm::kv_hbm_cache_lookup_direct takes.
+constexpr int64_t kHbmCacheDirectMaxKeys = kKvHbmCacheDirectMaxKeys;
+
+// USE_ROCM is not defined for this CPU library, so ROCm is detected at run
+// time. There the direct-output lookup and fused admission kernels run only
+// with --kv_hbm_cache_rocm_fast_paths.
+bool hbm_cache_fast_paths_supported() {
+  static const bool rocm = at::detail::getCUDAHooks().hasROCM();
+  return !rocm || FLAGS_kv_hbm_cache_rocm_fast_paths;
+}
+
+// fbgemm::kv_hbm_cache_wait_value, which holds the current stream until a
+// wait-value flag is set (--kv_hbm_cache_async_fetch_wait_value).
+const c10::TypedOperatorHandle<void(const at::Tensor&)>&
+kv_hbm_cache_wait_value_op() {
+  static const auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("fbgemm::kv_hbm_cache_wait_value", "")
+          .typed<void(const at::Tensor&)>();
+  return op;
+}
+
+// Timing sums are kept in nanoseconds and converted only when logged.
+int64_t nanos_between(
+    std::chrono::steady_clock::time_point from,
+    std::chrono::steady_clock::time_point to) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(to - from)
+      .count();
+}
+
+int64_t nanos_since(std::chrono::steady_clock::time_point start) {
+  return nanos_between(start, std::chrono::steady_clock::now());
+}
 
 // How often lookups retry HBM caches disabled after a failed cache update;
 // zero keeps them disabled.
@@ -306,6 +513,63 @@ std::atomic<bool>& hbm_caches_admit_zero_rows() {
   return admit;
 }
 
+// Tests only: runs on a lookup's thread right after it queued the stream wait
+// for its asynchronous miss read.
+std::function<void()>& hbm_cache_async_fetch_hook() {
+  static std::function<void()> hook;
+  return hook;
+}
+
+// Tests only: how many of their next tasks the read and the admission pools
+// reject, as they do when allocating a task fails.
+std::atomic<int>& hbm_cache_async_read_rejections() {
+  static std::atomic<int> rejections{0};
+  return rejections;
+}
+
+std::atomic<int>& hbm_cache_async_admission_rejections() {
+  static std::atomic<int> rejections{0};
+  return rejections;
+}
+
+// Throws, as adding a task to a pool does when allocating it fails, if a test
+// asked the pool to reject its next task.
+void reject_async_task_for_testing(std::atomic<int>& rejections) {
+  auto left = rejections.load(std::memory_order_relaxed);
+  while (left > 0) {
+    if (rejections.compare_exchange_weak(left, left - 1)) {
+      TORCH_CHECK(false, "Test rejection of an asynchronous KV HBM task");
+    }
+  }
+}
+
+// A fixed pool of --kv_hbm_cache_async_fetch_threads threads, all started at
+// once so no task waits for a thread to start, with an unbounded queue, so
+// adding a task fails only if allocating it does. Never joined or destroyed:
+// exit does not wait for its tasks.
+folly::CPUThreadPoolExecutor* make_async_fetch_pool(const std::string& name) {
+  const auto threads =
+      static_cast<size_t>(std::max(FLAGS_kv_hbm_cache_async_fetch_threads, 1));
+  return new folly::CPUThreadPoolExecutor(
+      std::make_pair(threads, threads),
+      folly::CPUThreadPoolExecutor::makeLifoSemQueue(),
+      std::make_shared<folly::NamedThreadFactory>(name));
+}
+
+// A lookup's stream waits for its miss read in a host function, and host
+// functions of different streams may run one at a time. So reads never wait
+// for a device, and never queue behind admissions, which do: an admission
+// waiting for a stream held up by a read queued behind it would never finish.
+folly::CPUThreadPoolExecutor& async_read_pool() {
+  static auto* pool = make_async_fetch_pool("KVHbmMissRead");
+  return *pool;
+}
+
+folly::CPUThreadPoolExecutor& async_admission_pool() {
+  static auto* pool = make_async_fetch_pool("KVHbmMissAdmit");
+  return *pool;
+}
+
 int64_t round_up(int64_t value, int64_t alignment) {
   return (value + alignment - 1) / alignment * alignment;
 }
@@ -323,6 +587,24 @@ void export_disabled_hbm_backends(int64_t disabled_backends) {
 void export_hbm_cache_disable_event() {
   facebook::fb303::fbData->addStatValue(
       "fbgemm.kv_hbm_cache.disable_events", 1, facebook::fb303::SUM);
+}
+
+// Adds `value` to the fb303 sum fbgemm.kv_hbm_cache.<device>.<name>. Runs on
+// read and admission threads too, so it never throws.
+void export_kv_hbm_cache_sum(
+    const c10::Device& device,
+    std::string_view name,
+    int64_t value) noexcept {
+  try {
+    facebook::fb303::fbData->addStatValue(
+        fmt::format("fbgemm.kv_hbm_cache.{}.{}", device.str(), name),
+        value,
+        facebook::fb303::SUM);
+  } catch (const std::exception& e) {
+    LOG_EVERY_MS(ERROR, 10000)
+        << "Cannot add " << value << " to the fb303 sum fbgemm.kv_hbm_cache."
+        << device << "." << name << ": " << e.what();
+  }
 }
 
 std::atomic<int64_t>& disabled_hbm_backends() {
@@ -669,8 +951,12 @@ class KVBackendMutationState {
 // Set-associative LRU cache of KV rows in HBM, shared by every wrapper bound to
 // the same backend on the same device. Lookups copy hit rows into a per-call
 // buffer under the lock, so later evictions cannot change rows a caller has
-// already taken. Every locked section ends with a stream sync, which orders
-// cache mutations across the callers' streams.
+// already taken. Every locked section waits for its stream after the last
+// kernel it queued on the cache's tensors (a direct lookup with
+// --kv_hbm_cache_direct_mapped_status waits instead for a later kernel on its
+// stream to publish its status to the host), which orders cache mutations
+// across the callers' streams; kernels on a call's own tensors may still be
+// running when the lock is released.
 class KVHbmRowCache {
  public:
   // Tag of empty and invalidated ways. Key -1 is never cached, so it cannot
@@ -705,6 +991,15 @@ class KVHbmRowCache {
               << " sets x " << assoc_ << " ways x " << row_bytes_
               << " B = " << (rows_.nbytes() >> 20) << " MiB"
               << (admit_zero_rows_ ? ", admits zero rows of absent ids" : "");
+    // A cache that direct lookups can take pins its zero-copy ring here, so a
+    // planned cache pins it at model load rather than on a lookup. A failure
+    // is logged, and the cache's reads copy their rows.
+    if (FLAGS_kv_hbm_cache_async_zero_copy_rows &&
+        FLAGS_kv_hbm_cache_async_fetch_threads > 0 && assoc_ <= 32 &&
+        row_bytes_ == 80 && hbm_cache_fast_paths_supported()) {
+      std::scoped_lock lock(zero_copy_mutex_);
+      zero_copy_ring_locked();
+    }
   }
 
   // Lookups may have used the rows on any stream of the device, so freeing
@@ -757,24 +1052,19 @@ class KVHbmRowCache {
       const at::Tensor& keys,
       int64_t logical_row_bytes,
       bool fused_enabled) {
+    const auto max_keys = std::min<int64_t>(
+        FLAGS_kv_hbm_cache_direct_max_keys, kHbmCacheDirectMaxKeys);
     if (!fused_enabled || !keys.is_cuda() || keys.dim() != 1 ||
-        keys.numel() == 0 || keys.numel() > 512 * 1024 || assoc_ > 32 ||
+        keys.numel() == 0 || keys.numel() > max_keys || assoc_ > 32 ||
         row_bytes_ != 80 ||
         (logical_row_bytes != 72 && logical_row_bytes != 80)) {
       ++direct_fallback_unsupported_;
       return std::nullopt;
     }
-    // USE_ROCM is not defined for this CPU library; ask the runtime instead.
-    // The direct kernel assumes 32-lane warps.
-    static const bool direct_supported = [] {
-      const bool supported = !at::detail::getCUDAHooks().hasROCM();
-      if (!supported) {
-        LOG(WARNING) << "KV HBM direct output is not supported on this GPU; "
-                        "using the non-direct lookup";
-      }
-      return supported;
-    }();
-    if (!direct_supported) {
+    if (!hbm_cache_fast_paths_supported()) {
+      LOG_FIRST_N(WARNING, 1)
+          << "KV HBM direct output on ROCm needs "
+             "--kv_hbm_cache_rocm_fast_paths; using the non-direct lookup";
       ++direct_fallback_unsupported_;
       return std::nullopt;
     }
@@ -784,17 +1074,30 @@ class KVHbmRowCache {
       ++generation_bypasses_;
       return std::nullopt;
     }
-    std::scoped_lock lock(mutex_);
+    const auto lock_start = lock_wait_start();
+    std::unique_lock<std::mutex> lock(mutex_);
     const auto generation = mutation_->read_generation();
     if (!generation) {
       ++generation_bypasses_;
       return std::nullopt;
     }
-    if (direct_inflight_.load() >= 4) {
+    if (direct_inflight_.load() >= kDirectMaxInflight) {
       ++direct_fallback_capacity_;
+      if (FLAGS_kv_hbm_cache_async_fetch_threads > 0) {
+        lock.unlock();
+        export_kv_hbm_cache_sum(device_, "direct_capacity_fallbacks", 1);
+        collect_async_timeouts();
+      }
       return std::nullopt;
     }
+    record_lock_wait(kProbeLockNs, lock_start);
     auto lease = std::make_shared<DirectLease>(direct_inflight_);
+    if (FLAGS_kv_hbm_cache_direct_mapped_status) {
+      if (mapped_status_locked()) {
+        return lookup_direct_mapped_locked(keys, *generation, std::move(lease));
+      }
+      call_timing_[kMappedFallbacks].fetch_add(1, std::memory_order_relaxed);
+    }
     using Result =
         std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, int64_t>;
     using Signature = Result(
@@ -814,7 +1117,9 @@ class KVHbmRowCache {
     auto miss_keys_cpu = miss_keys.to(at::kCPU);
     // The miss key copy waits for the stream unless there is nothing to copy.
     if (miss_keys.numel() == 0) {
-      sync();
+      // The op waited for the stream after its probe, its only kernel on the
+      // cache's tensors.
+      redundant_sync();
     }
     hits_ += hits;
     misses_ += miss_keys.numel();
@@ -840,12 +1145,14 @@ class KVHbmRowCache {
     }
     auto unique = at::_unique2(keys, /*sorted=*/true, /*return_inverse=*/true);
     const auto& unique_keys = std::get<0>(unique);
+    const auto lock_start = lock_wait_start();
     std::scoped_lock lock(mutex_);
     const auto generation = mutation_->read_generation();
     if (!generation) {
       ++generation_bypasses_;
       return std::nullopt;
     }
+    record_lock_wait(kProbeLockNs, lock_start);
     ++tick_;
     at::Tensor rows;
     at::Tensor hit;
@@ -870,12 +1177,18 @@ class KVHbmRowCache {
   // Inserts rows for keys that are still absent, replacing the least recently
   // used ways of each set. Keys beyond the associativity of their set in one
   // call are not admitted.
+  // `asynchronous` admissions (admit_async_misses) count their wait for the
+  // lock apart from the lookups' admissions.
   void admit(
       const at::Tensor& keys,
       const at::Tensor& rows,
       bool fused_admission,
-      int64_t generation) {
+      int64_t generation,
+      bool asynchronous = false) {
+    const auto lock_start = lock_wait_start();
     std::scoped_lock lock(mutex_);
+    record_lock_wait(
+        asynchronous ? kAsyncAdmitLockNs : kAdmitLockNs, lock_start);
     if (!mutation_->can_admit(generation)) {
       generation_rejected_ += keys.numel();
       return;
@@ -901,11 +1214,15 @@ class KVHbmRowCache {
       const DirectLookup& lookup,
       const at::Tensor& packed_rows,
       bool fused_admission) {
+    const auto lock_start = lock_wait_start();
     std::scoped_lock lock(mutex_);
+    record_lock_wait(kAdmitLockNs, lock_start);
+    // The padding touches only the lookup's tensors; the fused op and
+    // admit_locked wait for the stream after their kernels on the cache's.
     if (!mutation_->can_admit(lookup.generation)) {
       generation_rejected_ += lookup.miss_keys.numel();
-      pad_direct_output_locked(lookup, packed_rows);
-      sync();
+      pad_direct_output(lookup, packed_rows);
+      redundant_sync();
       return;
     }
     const auto kept = nonzero_row_positions_locked(packed_rows);
@@ -913,7 +1230,7 @@ class KVHbmRowCache {
         try_fused_admission_locked(lookup.miss_keys, packed_rows, &lookup)) {
       return;
     }
-    auto padded_rows = pad_direct_output_locked(lookup, packed_rows);
+    auto padded_rows = pad_direct_output(lookup, packed_rows);
     if (!kept.has_value()) {
       admit_locked(lookup.miss_keys, padded_rows);
     } else if (kept->numel() > 0) {
@@ -921,7 +1238,26 @@ class KVHbmRowCache {
           lookup.miss_keys.index_select(0, *kept),
           padded_rows.index_select(0, *kept));
     }
-    sync();
+    redundant_sync();
+  }
+
+  // Writes the packed miss rows into the lookup's rows and returns them padded
+  // to the cache row width. Touches only the lookup's tensors, so it needs no
+  // lock.
+  static at::Tensor pad_direct_output(
+      const DirectLookup& lookup,
+      const at::Tensor& packed_rows) {
+    using Signature = at::Tensor(
+        const at::Tensor&,
+        const at::Tensor&,
+        const at::Tensor&,
+        const at::Tensor&);
+    static const auto op =
+        c10::Dispatcher::singleton()
+            .findSchemaOrThrow("fbgemm::kv_hbm_cache_pad_output", "")
+            .typed<Signature>();
+    return op.call(
+        packed_rows, lookup.miss_slots, lookup.miss_rank, lookup.rows);
   }
 
   std::vector<int64_t> direct_stats() const {
@@ -930,6 +1266,311 @@ class KVHbmRowCache {
         direct_sorted_miss_keys_.load(),
         direct_fallback_unsupported_.load(),
         direct_fallback_capacity_.load()};
+  }
+
+  // [direct lookups through the mapped status buffer, those of them that
+  // copied their miss keys from the device, direct lookups that copied their
+  // status because the cache had no buffer] with
+  // --kv_hbm_cache_direct_mapped_status.
+  std::vector<int64_t> direct_mapped_status_stats() const {
+    return {
+        call_timing_[kMappedLookups].load(),
+        call_timing_[kMappedKeyCopies].load(),
+        call_timing_[kMappedFallbacks].load()};
+  }
+
+  // Wall time of one cached lookup, split where the backend read of its misses
+  // starts and where it ends.
+  struct CallTiming {
+    std::chrono::steady_clock::time_point start;
+    std::chrono::steady_clock::time_point probed;
+    std::chrono::steady_clock::time_point read;
+    std::chrono::steady_clock::time_point admitted;
+    std::chrono::steady_clock::time_point end;
+    int64_t backend_keys;
+  };
+
+  void record_call_timing(const CallTiming& timing) {
+    constexpr auto relaxed = std::memory_order_relaxed;
+    call_timing_[0].fetch_add(1, relaxed);
+    call_timing_[1].fetch_add(
+        nanos_between(timing.start, timing.probed), relaxed);
+    call_timing_[2].fetch_add(
+        nanos_between(timing.probed, timing.read), relaxed);
+    call_timing_[3].fetch_add(
+        nanos_between(timing.read, timing.admitted), relaxed);
+    call_timing_[4].fetch_add(nanos_between(timing.start, timing.end), relaxed);
+    call_timing_[5].fetch_add(timing.backend_keys, relaxed);
+  }
+
+  static std::optional<std::chrono::steady_clock::time_point>
+  lock_wait_start() {
+    if (!FLAGS_kv_hbm_cache_lookup_phase_timing) {
+      return std::nullopt;
+    }
+    return std::chrono::steady_clock::now();
+  }
+
+  void record_lock_wait(
+      size_t field,
+      std::optional<std::chrono::steady_clock::time_point> start) {
+    if (!start.has_value()) {
+      return;
+    }
+    call_timing_[field].fetch_add(
+        nanos_since(*start), std::memory_order_relaxed);
+  }
+
+  // An asynchronous miss read (--kv_hbm_cache_async_fetch_threads) of `keys`
+  // keys in `ns` nanoseconds; a failed one is exported to fb303.
+  void record_async_fetch(int64_t ns, int64_t keys, bool failed) noexcept {
+    constexpr auto relaxed = std::memory_order_relaxed;
+    call_timing_[kAsyncFetches].fetch_add(1, relaxed);
+    call_timing_[kAsyncFetchNs].fetch_add(ns, relaxed);
+    call_timing_[kAsyncFetchKeys].fetch_add(keys, relaxed);
+    call_timing_[kAsyncFetchErrors].fetch_add(failed, relaxed);
+    if (failed) {
+      export_kv_hbm_cache_sum(device_, "async_fetch_errors", 1);
+    }
+  }
+
+  // The stream of this cache's asynchronous admissions, which admit() syncs
+  // under the cache lock: one per device that no other code gets
+  // (fbgemm::kv_hbm_cache_private_stream), so those syncs never wait for work
+  // that lookups or other code queued, such as a lookup's stream waiting for
+  // a read.
+  c10::Stream async_admission_stream() {
+    std::call_once(async_admission_stream_once_, [this] {
+      using Signature = std::vector<int64_t>(const at::Tensor&);
+      static const auto op =
+          c10::Dispatcher::singleton()
+              .findSchemaOrThrow("fbgemm::kv_hbm_cache_private_stream", "")
+              .typed<Signature>();
+      const auto packed = op.call(rows_);
+      async_admission_stream_.emplace(
+          c10::Stream::unpack3(
+              packed.at(0),
+              static_cast<c10::DeviceIndex>(packed.at(1)),
+              static_cast<c10::DeviceType>(packed.at(2))));
+    });
+    return *async_admission_stream_;
+  }
+
+  // The int64 that the host functions in which this cache's lookup streams
+  // wait for asynchronous reads add their timeouts to
+  // (fbgemm::kv_hbm_cache_wait_host_flag), created at the first call.
+  // Unpinned, since a host function may drop the last reference to it.
+  at::Tensor async_timeouts() {
+    std::scoped_lock lock(async_timeouts_mutex_);
+    if (!async_timeouts_.defined()) {
+      async_timeouts_ = at::zeros({1}, at::kLong);
+      async_timeouts_data_.store(
+          async_timeouts_.data_ptr<int64_t>(), std::memory_order_release);
+    }
+    return async_timeouts_;
+  }
+
+  // Moves the timeouts that those host functions counted since the last
+  // collection into the call timing and the fb303 sum
+  // fbgemm.kv_hbm_cache.<device>.async_fetch_timeouts, unless another thread
+  // holds the counter; a later collection picks up the rest. Cheap when there
+  // is nothing new. Never throws.
+  void collect_async_timeouts() noexcept {
+    auto* const counted = async_timeouts_data_.load(std::memory_order_acquire);
+    if (counted == nullptr ||
+        folly::atomic_ref<int64_t>(*counted).load(std::memory_order_relaxed) ==
+            async_timeouts_collected_.load(std::memory_order_relaxed)) {
+      return;
+    }
+    std::unique_lock<std::mutex> lock(async_timeouts_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      return;
+    }
+    const auto total =
+        folly::atomic_ref<int64_t>(*counted).load(std::memory_order_relaxed);
+    const auto added =
+        total - async_timeouts_collected_.load(std::memory_order_relaxed);
+    async_timeouts_collected_.store(total, std::memory_order_relaxed);
+    if (added > 0) {
+      call_timing_[kAsyncTimeouts].fetch_add(added, std::memory_order_relaxed);
+      export_kv_hbm_cache_sum(device_, "async_fetch_timeouts", added);
+    }
+  }
+
+  // The end of an asynchronous miss read, after its admission of `admit_ns`
+  // nanoseconds if it had one.
+  void record_async_fetch_done(
+      std::optional<int64_t> admit_ns,
+      bool admit_failed) {
+    constexpr auto relaxed = std::memory_order_relaxed;
+    if (admit_ns.has_value()) {
+      call_timing_[kAsyncAdmits].fetch_add(1, relaxed);
+      call_timing_[kAsyncAdmitNs].fetch_add(*admit_ns, relaxed);
+      call_timing_[kAsyncAdmitErrors].fetch_add(admit_failed, relaxed);
+    }
+    if (FLAGS_kv_hbm_cache_hostfn_timing) {
+      collect_host_wait_timing();
+    }
+    collect_async_timeouts();
+    call_timing_[kAsyncDone].fetch_add(1, std::memory_order_release);
+  }
+
+  // [waits, queue us, spin us] totals that the host functions in which the
+  // streams of this cache's asynchronous reads wait add to, with
+  // --kv_hbm_cache_hostfn_timing (fbgemm::kv_hbm_cache_wait_host_flag).
+  const at::Tensor& host_wait_totals() const {
+    return host_wait_totals_;
+  }
+
+  // [waits, queue us, spin us] of those host functions collected so far.
+  std::vector<int64_t> async_hostfn_stats() const {
+    return {
+        call_timing_[kHostWaits].load(),
+        call_timing_[kHostQueueUs].load(),
+        call_timing_[kHostSpinUs].load()};
+  }
+
+  // A slot of this cache's zero-copy ring holding the rows of one asynchronous
+  // read (--kv_hbm_cache_async_zero_copy_rows).
+  struct ZeroCopyRows {
+    int64_t slot;
+    at::Tensor host; // [misses, row bytes]
+    at::Tensor device; // The same memory, as kernels on device_ access it.
+  };
+
+  // A free slot for `misses` rows of `row_bytes` bytes, allocating the ring at
+  // the first call unless the cache did at its creation; nullopt, counted as a
+  // fallback, when there is no ring, the rows do not fit a slot (also counted
+  // as oversize), or every slot is in use.
+  std::optional<ZeroCopyRows> acquire_zero_copy_rows(
+      int64_t misses,
+      int64_t row_bytes) {
+    std::scoped_lock lock(zero_copy_mutex_);
+    const bool has_ring = zero_copy_ring_locked();
+    const bool oversize =
+        has_ring && (misses > zero_copy_slot_rows_ || row_bytes > row_bytes_);
+    if (!has_ring || oversize || zero_copy_free_.empty()) {
+      call_timing_[kZeroCopyFallbacks].fetch_add(1, std::memory_order_relaxed);
+      if (oversize) {
+        call_timing_[kZeroCopyOversize].fetch_add(1, std::memory_order_relaxed);
+      }
+      return std::nullopt;
+    }
+    const auto slot = zero_copy_free_.back();
+    const auto rows = [&](const at::Tensor& ring) {
+      return ring.select(0, slot)
+          .narrow(0, 0, misses * row_bytes)
+          .view({misses, row_bytes});
+    };
+    // Before the slot leaves the free list, so that a throw leaves it there.
+    auto host = rows(zero_copy_host_);
+    auto device = rows(zero_copy_device_);
+    zero_copy_free_.pop_back();
+    call_timing_[kZeroCopyReads].fetch_add(1, std::memory_order_relaxed);
+    return ZeroCopyRows{slot, std::move(host), std::move(device)};
+  }
+
+  // Returns a slot that nothing reads or writes any more to the ring. A slot
+  // that a kernel may still read (reusable false) is retired instead, and
+  // freed with the ring.
+  void release_zero_copy_rows(int64_t slot, bool reusable) noexcept {
+    if (!reusable) {
+      call_timing_[kZeroCopyRetired].fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    std::scoped_lock lock(zero_copy_mutex_);
+    // Within the capacity reserved for every slot, so it does not allocate.
+    zero_copy_free_.push_back(slot);
+  }
+
+  // [zero-copy reads, reads that fell back to the copy, retired slots, slots
+  // in use, fallbacks with more rows than a slot holds] of this cache's
+  // zero-copy ring.
+  std::vector<int64_t> async_zero_copy_stats() {
+    std::scoped_lock lock(zero_copy_mutex_);
+    const auto retired = call_timing_[kZeroCopyRetired].load();
+    const auto slots = zero_copy_host_.defined() ? kZeroCopySlots : 0;
+    return {
+        call_timing_[kZeroCopyReads].load(),
+        call_timing_[kZeroCopyFallbacks].load(),
+        retired,
+        slots - retired - static_cast<int64_t>(zero_copy_free_.size()),
+        call_timing_[kZeroCopyOversize].load()};
+  }
+
+  // A flag of this cache's wait-value pool, on which the stream of one
+  // asynchronous read waits (--kv_hbm_cache_async_fetch_wait_value).
+  struct WaitValueFlag {
+    int64_t slot;
+    at::Tensor host; // int32 [1]
+    at::Tensor device; // The same flag, as streams on device_ wait on it.
+  };
+
+  // A free flag of the pool, unset, creating the pool at the first call;
+  // nullopt when the device cannot wait on flags or every flag is in use.
+  std::optional<WaitValueFlag> acquire_wait_value_flag() {
+    std::scoped_lock lock(wait_value_mutex_);
+    if (!wait_value_pool_locked() || wait_value_free_.empty()) {
+      return std::nullopt;
+    }
+    const auto slot = wait_value_free_.back();
+    wait_value_free_.pop_back();
+    const auto& host = wait_value_host_[slot];
+    // Unset; no stream waits on it any more (release_wait_value_flag).
+    folly::atomic_ref<int32_t>(*host.data_ptr<int32_t>())
+        .store(0, std::memory_order_release);
+    return WaitValueFlag{slot, host, wait_value_device_[slot]};
+  }
+
+  // Returns a flag that no stream waits on, and that no read or deadline sets,
+  // any more to the pool. A flag that a stream may still wait on (reusable
+  // false) is retired instead, and freed with the pool.
+  void release_wait_value_flag(int64_t slot, bool reusable) noexcept {
+    if (!reusable) {
+      call_timing_[kWaitValueRetired].fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    std::scoped_lock lock(wait_value_mutex_);
+    // Within the capacity reserved for every flag, so it does not allocate.
+    wait_value_free_.push_back(slot);
+  }
+
+  // An asynchronous read whose stream waits on a flag of the pool (on_flag),
+  // or in a host function because there was no flag for it.
+  void record_wait_value(bool on_flag) noexcept {
+    call_timing_[on_flag ? kWaitValueWaits : kWaitValueFallbacks].fetch_add(
+        1, std::memory_order_relaxed);
+  }
+
+  // [reads whose stream waited on a flag, reads whose stream waited in a host
+  // function because there was no flag for it, retired flags, flags in use] of
+  // this cache's wait-value pool.
+  std::vector<int64_t> async_wait_value_stats() {
+    std::scoped_lock lock(wait_value_mutex_);
+    const auto retired = call_timing_[kWaitValueRetired].load();
+    const auto flags = static_cast<int64_t>(wait_value_host_.size());
+    return {
+        call_timing_[kWaitValueWaits].load(),
+        call_timing_[kWaitValueFallbacks].load(),
+        retired,
+        flags - retired - static_cast<int64_t>(wait_value_free_.size())};
+  }
+
+  // [reads, failed reads, timed-out reads, admissions, failed admissions,
+  // finished reads] of the asynchronous miss reads. The timed-out reads are
+  // the streams whose wait gave up on a read, as the host functions count
+  // them.
+  std::vector<int64_t> async_fetch_stats() const {
+    auto* const counted = async_timeouts_data_.load(std::memory_order_acquire);
+    return {
+        call_timing_[kAsyncFetches].load(),
+        call_timing_[kAsyncFetchErrors].load(),
+        counted == nullptr ? 0
+                           : folly::atomic_ref<int64_t>(*counted).load(
+                                 std::memory_order_relaxed),
+        call_timing_[kAsyncAdmits].load(),
+        call_timing_[kAsyncAdmitErrors].load(),
+        call_timing_[kAsyncDone].load()};
   }
 
   std::vector<int64_t> generation_stats() const {
@@ -1345,6 +1986,133 @@ class KVHbmRowCache {
   }
 
  private:
+  // A direct lookup through the mapped status buffer: the op's last kernel
+  // publishes the status and miss keys there after the probe kernel, the only
+  // kernel on the cache's tensors, and the op polls for them, so it returns
+  // only after that kernel. After a failure a kernel may still publish there
+  // later, so the buffer is retired, as it is after a lookup that found no
+  // valid status there and copied it from the device.
+  DirectLookup lookup_direct_mapped_locked(
+      const at::Tensor& keys,
+      int64_t generation,
+      std::shared_ptr<DirectLease> lease) {
+    using Result = std::tuple<
+        at::Tensor,
+        at::Tensor,
+        at::Tensor,
+        at::Tensor,
+        at::Tensor,
+        int64_t,
+        int64_t>;
+    using Signature = Result(
+        const at::Tensor&,
+        const at::Tensor&,
+        const at::Tensor&,
+        const at::Tensor&,
+        int64_t,
+        const at::Tensor&,
+        const at::Tensor&,
+        int64_t);
+    static const auto op =
+        c10::Dispatcher::singleton()
+            .findSchemaOrThrow("fbgemm::kv_hbm_cache_lookup_direct_mapped", "")
+            .typed<Signature>();
+    const auto next_tick = tick_ + 1;
+    Result result;
+    try {
+      result = op.call(
+          keys,
+          tags_,
+          rows_,
+          lru_,
+          next_tick,
+          mapped_status_host_,
+          mapped_status_device_,
+          ++mapped_status_sequence_);
+    } catch (...) {
+      mapped_status_retired_ = true;
+      LOG(ERROR) << "KV HBM row cache on " << device_
+                 << ": a direct lookup through the mapped status buffer "
+                 << "failed, so the buffer is retired, as a kernel of the "
+                 << "lookup may still write it: "
+                 << folly::exceptionStr(std::current_exception());
+      throw;
+    }
+    auto& [rows, miss_keys, miss_keys_cpu, miss_slots, miss_rank, hits, copied] =
+        result;
+    tick_ = next_tick;
+    hits_ += hits;
+    misses_ += miss_keys.numel();
+    lookups_ += keys.numel();
+    ++direct_lookup_calls_;
+    call_timing_[kMappedLookups].fetch_add(1, std::memory_order_relaxed);
+    if (copied != kKvHbmCacheMappedFromBuffer) {
+      call_timing_[kMappedKeyCopies].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (copied == kKvHbmCacheMappedStatusCopied) {
+      mapped_status_retired_ = true;
+      LOG(ERROR) << "KV HBM row cache on " << device_ << ": direct lookup "
+                 << mapped_status_sequence_
+                 << " found no valid status in its mapped status buffer once "
+                 << "its stream was idle, so it copied its status from the "
+                 << "device, and the buffer is retired";
+    }
+    maybe_log_stats_locked();
+    return DirectLookup{
+        generation,
+        std::move(lease),
+        std::move(rows),
+        std::move(miss_keys),
+        std::move(miss_keys_cpu),
+        std::move(miss_slots),
+        std::move(miss_rank)};
+  }
+
+  // Whether direct lookups can take the mapped status buffer, allocating it at
+  // the first call: the header words, then
+  // --kv_hbm_cache_direct_mapped_status_max_misses miss keys, in one
+  // device-mapped pinned host allocation.
+  bool mapped_status_locked() {
+    if (mapped_status_retired_) {
+      return false;
+    }
+    if (mapped_status_host_.defined()) {
+      return true;
+    }
+    const auto max_misses = std::clamp<int64_t>(
+        FLAGS_kv_hbm_cache_direct_mapped_status_max_misses,
+        0,
+        kHbmCacheDirectMaxKeys);
+    try {
+      using Signature = std::tuple<at::Tensor, at::Tensor>(
+          int64_t, int64_t, const at::Tensor&);
+      static const auto op =
+          c10::Dispatcher::singleton()
+              .findSchemaOrThrow("fbgemm::kv_hbm_cache_mapped_rows", "")
+              .typed<Signature>();
+      const auto [host, device] = op.call(
+          1,
+          (kMappedStatusHeaderWords + max_misses) *
+              static_cast<int64_t>(sizeof(int64_t)),
+          rows_);
+      // No sequence number is 0. No in-place op: the buffer may come from
+      // another inference mode.
+      std::memset(host.data_ptr(), 0, host.nbytes());
+      mapped_status_host_ = host.view(at::kLong).view({-1});
+      mapped_status_device_ = device.view(at::kLong).view({-1});
+    } catch (const std::exception& e) {
+      mapped_status_retired_ = true;
+      LOG(ERROR) << "KV HBM row cache on " << device_
+                 << ": cannot allocate its mapped status buffer, so direct "
+                 << "lookups copy their status to the host: " << e.what();
+      return false;
+    }
+    LOG(INFO) << "KV HBM row cache on " << device_
+              << ": mapped direct-lookup status of " << max_misses
+              << " miss keys";
+    return true;
+  }
+
   std::tuple<at::Tensor, at::Tensor> fused_probe_locked(
       const at::Tensor& unique_keys) {
     using Signature = std::tuple<at::Tensor, at::Tensor>(
@@ -1490,7 +2258,8 @@ class KVHbmRowCache {
   }
 
   // Counts the zero rows of one admission in coverage_sample_every() on the
-  // device; the locked section's closing sync orders the add across streams.
+  // device; a later stream wait in the same locked section (the fused op's
+  // sync, or admit_locked's nonzero) orders the add across streams.
   void sample_zero_row_admits_locked(const at::Tensor& rows) {
     const auto every = coverage_sample_every().load(std::memory_order_relaxed);
     if (++zero_row_admit_calls_ % every != 0) {
@@ -1501,22 +2270,6 @@ class KVHbmRowCache {
 
   int64_t zero_row_admits_locked() const {
     return admit_zero_rows_ ? zero_row_admits_.item<int64_t>() : 0;
-  }
-
-  at::Tensor pad_direct_output_locked(
-      const DirectLookup& lookup,
-      const at::Tensor& packed_rows) {
-    using Signature = at::Tensor(
-        const at::Tensor&,
-        const at::Tensor&,
-        const at::Tensor&,
-        const at::Tensor&);
-    static const auto op =
-        c10::Dispatcher::singleton()
-            .findSchemaOrThrow("fbgemm::kv_hbm_cache_pad_output", "")
-            .typed<Signature>();
-    return op.call(
-        packed_rows, lookup.miss_slots, lookup.miss_rank, lookup.rows);
   }
 
   void admit_locked(const at::Tensor& keys, const at::Tensor& rows) {
@@ -1600,8 +2353,15 @@ class KVHbmRowCache {
       ++fallback_unsupported_;
       return false;
     }
-    if (keys.numel() <= kHbmCacheMinFusedAdmissionKeys) {
+    // Read once: the op applies the same minimum to the keys it finds absent.
+    const int64_t min_fused_keys =
+        std::max(FLAGS_kv_hbm_cache_min_fused_admission_keys, 0);
+    if (keys.numel() <= min_fused_keys) {
       ++fallback_small_batch_;
+      return false;
+    }
+    if (!hbm_cache_fast_paths_supported()) {
+      ++fallback_unsupported_;
       return false;
     }
     if (!admission_epochs_.defined()) {
@@ -1630,6 +2390,7 @@ class KVHbmRowCache {
         const at::Tensor&,
         const at::Tensor&,
         int64_t,
+        int64_t,
         int64_t);
     Result result;
     // A kernel fault after the write began can leave tags paired with other
@@ -1651,6 +2412,7 @@ class KVHbmRowCache {
             const at::Tensor&,
             const at::Tensor&,
             int64_t,
+            int64_t,
             int64_t);
         static const auto op =
             c10::Dispatcher::singleton()
@@ -1671,7 +2433,8 @@ class KVHbmRowCache {
             direct->miss_rank,
             direct->rows,
             tick_,
-            admission_generation_);
+            admission_generation_,
+            min_fused_keys);
       } else {
         static const auto op =
             c10::Dispatcher::singleton()
@@ -1689,7 +2452,8 @@ class KVHbmRowCache {
             next,
             touched,
             tick_,
-            admission_generation_);
+            admission_generation_,
+            min_fused_keys);
       }
     } catch (...) {
       mutation_->disable();
@@ -1715,6 +2479,121 @@ class KVHbmRowCache {
 
   Probe probe_locked(const at::Tensor& keys) const {
     return probe_tags(tags_, keys);
+  }
+
+  // Moves what the host functions added to host_wait_totals_ since the last
+  // collection into the call timing and fb303, unless another thread is
+  // collecting it; a later collection picks up the rest.
+  void collect_host_wait_timing() noexcept {
+    std::unique_lock<std::mutex> lock(host_wait_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      return;
+    }
+    constexpr std::array<std::string_view, 3> kNames{
+        "async_hostfn_waits", "async_hostfn_queue_us", "async_hostfn_spin_us"};
+    auto* totals = host_wait_totals_.data_ptr<int64_t>();
+    for (size_t i = 0; i < kNames.size(); ++i) {
+      const auto total =
+          folly::atomic_ref<int64_t>(totals[i]).load(std::memory_order_relaxed);
+      const auto added = total - host_wait_collected_[i];
+      host_wait_collected_[i] = total;
+      call_timing_[kHostWaits + i].fetch_add(added, std::memory_order_relaxed);
+      if (added != 0) {
+        export_kv_hbm_cache_sum(device_, kNames[i], added);
+      }
+    }
+  }
+
+  // Whether the zero-copy ring exists, allocating it at the first call:
+  // kZeroCopySlots slots of --kv_hbm_cache_async_zero_copy_max_rows rows of the
+  // cache's row width, in one device-mapped pinned host allocation. Nothing is
+  // set until the allocation succeeded; a failure is logged once, and the
+  // cache's reads then copy their rows.
+  bool zero_copy_ring_locked() {
+    if (zero_copy_host_.defined()) {
+      return true;
+    }
+    const auto slot_rows = std::min<int64_t>(
+        FLAGS_kv_hbm_cache_async_zero_copy_max_rows, kHbmCacheDirectMaxKeys);
+    if (zero_copy_failed_ || slot_rows < 1) {
+      return false;
+    }
+    try {
+      using Signature = std::tuple<at::Tensor, at::Tensor>(
+          int64_t, int64_t, const at::Tensor&);
+      static const auto op =
+          c10::Dispatcher::singleton()
+              .findSchemaOrThrow("fbgemm::kv_hbm_cache_mapped_rows", "")
+              .typed<Signature>();
+      zero_copy_free_.reserve(kZeroCopySlots);
+      std::tie(zero_copy_host_, zero_copy_device_) =
+          op.call(kZeroCopySlots, slot_rows * row_bytes_, rows_);
+    } catch (const std::exception& e) {
+      zero_copy_failed_ = true;
+      LOG(ERROR) << "KV HBM row cache on " << device_
+                 << ": cannot allocate its zero-copy ring, so asynchronously "
+                 << "read rows are copied to the device: " << e.what();
+      return false;
+    }
+    zero_copy_slot_rows_ = slot_rows;
+    for (int64_t slot = kZeroCopySlots - 1; slot >= 0; --slot) {
+      zero_copy_free_.push_back(slot);
+    }
+    LOG(INFO) << "KV HBM row cache on " << device_ << ": zero-copy ring of "
+              << kZeroCopySlots << " slots x " << slot_rows << " rows x "
+              << row_bytes_ << " B";
+    return true;
+  }
+
+  // Whether the wait-value pool exists, creating it at the first call:
+  // kWaitValueFlags flags, and one more, set, that the caller's current stream
+  // waits on once, which shows that the device can wait on flags.
+  bool wait_value_pool_locked() {
+    if (!wait_value_host_.empty()) {
+      return true;
+    }
+    if (wait_value_failed_) {
+      return false;
+    }
+    std::vector<at::Tensor> host;
+    std::vector<at::Tensor> device;
+    try {
+      using FlagSignature =
+          std::tuple<at::Tensor, at::Tensor>(const at::Tensor&);
+      static const auto flag_op =
+          c10::Dispatcher::singleton()
+              .findSchemaOrThrow("fbgemm::kv_hbm_cache_wait_value_flag", "")
+              .typed<FlagSignature>();
+      const auto& wait_op = kv_hbm_cache_wait_value_op();
+      wait_value_free_.reserve(kWaitValueFlags);
+      for (int64_t flag = 0; flag <= kWaitValueFlags; ++flag) {
+        auto [flag_host, flag_device] = flag_op.call(rows_);
+        host.push_back(std::move(flag_host));
+        device.push_back(std::move(flag_device));
+      }
+      // Any value of at least 1 releases a wait.
+      folly::atomic_ref<int32_t>(*host.back().data_ptr<int32_t>())
+          .store(1, std::memory_order_release);
+      wait_op.call(device.back());
+    } catch (const std::exception& e) {
+      wait_value_failed_ = true;
+      LOG(ERROR) << "KV HBM row cache on " << device_
+                 << ": its streams cannot wait on flags, so they wait for "
+                 << "asynchronous reads in host functions: " << e.what();
+      return false;
+    }
+    // Kept until the device was synchronized, as the stream may still wait.
+    wait_value_probe_ = std::move(host.back());
+    host.pop_back();
+    device.pop_back();
+    wait_value_host_ = std::move(host);
+    wait_value_device_ = std::move(device);
+    for (int64_t slot = kWaitValueFlags - 1; slot >= 0; --slot) {
+      wait_value_free_.push_back(slot);
+    }
+    LOG(INFO) << "KV HBM row cache on " << device_ << ": " << kWaitValueFlags
+              << " wait-value flags";
+    return true;
   }
 
   void maybe_log_stats_locked() {
@@ -1761,6 +2640,14 @@ class KVHbmRowCache {
                 << " zero_row_sweeps=" << zero_row_sweeps_.load()
                 << " skipped=" << zero_row_sweeps_skipped_.load();
     }
+    if (FLAGS_kv_hbm_cache_lookup_phase_timing ||
+        FLAGS_kv_hbm_cache_async_fetch_threads > 0 ||
+        FLAGS_kv_hbm_cache_hostfn_timing ||
+        FLAGS_kv_hbm_cache_async_zero_copy_rows ||
+        FLAGS_kv_hbm_cache_direct_mapped_status ||
+        FLAGS_kv_hbm_cache_async_fetch_wait_value) {
+      log_call_timing_locked();
+    }
     last_log_time_ = now;
     last_logged_ = current;
     last_logged_fused_ = fused;
@@ -1768,9 +2655,95 @@ class KVHbmRowCache {
     last_logged_lookups_ = lookups_.load();
   }
 
+  void log_call_timing_locked() {
+    std::array<int64_t, kCallTimingFields> timing{};
+    for (size_t i = 0; i < timing.size(); ++i) {
+      timing[i] = call_timing_[i].load() - last_logged_timing_[i];
+      last_logged_timing_[i] += timing[i];
+    }
+    const auto average = [&](size_t field, size_t count) {
+      return timing[count] ? static_cast<double>(timing[field]) / timing[count]
+                           : 0.0;
+    };
+    // The time sums are nanoseconds; their averages are logged in
+    // microseconds.
+    const auto average_us = [&](size_t field, size_t count) {
+      return average(field, count) / 1000.0;
+    };
+    const auto phases = FLAGS_kv_hbm_cache_lookup_phase_timing
+        ? fmt::format(
+              " calls={} avg_us probe={:.6g} backend={:.6g} admit={:.6g} "
+              "total={:.6g} (lock waits in probe={:.6g} admit={:.6g}) "
+              "backend_keys={:.6g} backend_ns_per_key={:.6g}",
+              timing[0],
+              average_us(1, 0),
+              average_us(2, 0),
+              average_us(3, 0),
+              average_us(4, 0),
+              average_us(kProbeLockNs, 0),
+              average_us(kAdmitLockNs, 0),
+              average(5, 0),
+              average(2, 5))
+        : std::string();
+    const auto async_admit_lock_wait = FLAGS_kv_hbm_cache_lookup_phase_timing
+        ? fmt::format(
+              " (lock wait {:.6g})",
+              average_us(kAsyncAdmitLockNs, kAsyncAdmits))
+        : std::string();
+    const auto host_waits = FLAGS_kv_hbm_cache_hostfn_timing
+        ? fmt::format(
+              " hostfn_waits={} avg_us hostfn_queue={:.6g} hostfn_spin={:.6g}",
+              timing[kHostWaits],
+              average(kHostQueueUs, kHostWaits),
+              average(kHostSpinUs, kHostWaits))
+        : std::string();
+    const auto zero_copy = FLAGS_kv_hbm_cache_async_zero_copy_rows
+        ? fmt::format(
+              " zero_copy_reads={} zero_copy_fallbacks={} zero_copy_retired={} "
+              "zero_copy_oversize={}",
+              timing[kZeroCopyReads],
+              timing[kZeroCopyFallbacks],
+              timing[kZeroCopyRetired],
+              timing[kZeroCopyOversize])
+        : std::string();
+    const auto mapped_status = FLAGS_kv_hbm_cache_direct_mapped_status
+        ? fmt::format(
+              " mapped_status_lookups={} mapped_status_key_copies={} "
+              "mapped_status_fallbacks={}",
+              timing[kMappedLookups],
+              timing[kMappedKeyCopies],
+              timing[kMappedFallbacks])
+        : std::string();
+    const auto wait_value = FLAGS_kv_hbm_cache_async_fetch_wait_value
+        ? fmt::format(
+              " wait_value_waits={} wait_value_fallbacks={} "
+              "wait_value_retired={}",
+              timing[kWaitValueWaits],
+              timing[kWaitValueFallbacks],
+              timing[kWaitValueRetired])
+        : std::string();
+    LOG(INFO) << "KV HBM row cache on " << device_ << ": window call timing"
+              << phases << "; async fetches=" << timing[kAsyncFetches]
+              << " avg_us fetch=" << average_us(kAsyncFetchNs, kAsyncFetches)
+              << " admit=" << average_us(kAsyncAdmitNs, kAsyncAdmits)
+              << async_admit_lock_wait
+              << " keys=" << average(kAsyncFetchKeys, kAsyncFetches)
+              << " errors=" << timing[kAsyncFetchErrors]
+              << " admit_errors=" << timing[kAsyncAdmitErrors]
+              << " timeouts=" << timing[kAsyncTimeouts] << host_waits
+              << zero_copy << mapped_status << wait_value;
+  }
+
   // Copying a cache value to the host waits for all prior work on the stream.
   void sync() const {
     tags_.view(-1).narrow(0, 0, 1).to(at::kCPU);
+  }
+
+  // A sync after work that already waited for the stream.
+  void redundant_sync() const {
+    if (!FLAGS_kv_hbm_cache_skip_redundant_syncs) {
+      sync();
+    }
   }
 
   const int64_t assoc_;
@@ -1810,6 +2783,9 @@ class KVHbmRowCache {
   std::atomic<int64_t> fallback_set_overflow_{0};
   std::atomic<int64_t> fallback_generation_overflow_{0};
   std::atomic<int64_t> fallback_unsupported_{0};
+  // Direct lookups that may hold a lease at once; lookup_direct sends the
+  // lookups past it to the non-direct lookup.
+  static constexpr int64_t kDirectMaxInflight = 4;
   std::atomic<int64_t> direct_inflight_{0};
   std::atomic<int64_t> direct_lookup_calls_{0};
   std::atomic<int64_t> direct_sorted_miss_keys_{0};
@@ -1827,6 +2803,99 @@ class KVHbmRowCache {
   std::vector<int64_t> last_logged_fused_ = std::vector<int64_t>(7, 0);
   std::vector<int64_t> last_logged_direct_ = std::vector<int64_t>(4, 0);
   int64_t last_logged_lookups_ = 0;
+  // Calls, then probe, backend, admit and total nanoseconds, then backend
+  // keys, summed over record_call_timing; then the nanoseconds that the
+  // lookups and admissions of those calls waited for mutex_, which their probe
+  // and admit times include. A direct lookup that falls back past its
+  // capacity check counts its wait only in the lookup it falls back to. With
+  // --kv_hbm_cache_async_fetch_threads the probe time of a call includes
+  // draining its stream. A lookup that reads its misses asynchronously has no
+  // backend time or keys, and its admit time is the time to queue the read,
+  // the copy and the padding; the read and its admission are counted from
+  // kAsyncFetches on, the admission's wait for mutex_ in kAsyncAdmitLockNs.
+  // With --kv_hbm_cache_hostfn_timing the host functions in which the reads
+  // are waited for are counted from kHostWaits on, in microseconds, as
+  // collected, with
+  // --kv_hbm_cache_async_zero_copy_rows the zero-copy ring from
+  // kZeroCopyReads on, with --kv_hbm_cache_direct_mapped_status the mapped
+  // status of direct lookups from kMappedLookups on, and with
+  // --kv_hbm_cache_async_fetch_wait_value the wait-value pool from
+  // kWaitValueWaits on.
+  static constexpr size_t kProbeLockNs = 6;
+  static constexpr size_t kAdmitLockNs = 7;
+  static constexpr size_t kAsyncFetches = 8;
+  static constexpr size_t kAsyncFetchNs = 9;
+  static constexpr size_t kAsyncFetchKeys = 10;
+  static constexpr size_t kAsyncFetchErrors = 11;
+  static constexpr size_t kAsyncTimeouts = 12;
+  static constexpr size_t kAsyncAdmits = 13;
+  static constexpr size_t kAsyncAdmitNs = 14;
+  static constexpr size_t kAsyncAdmitErrors = 15;
+  static constexpr size_t kAsyncDone = 16;
+  static constexpr size_t kAsyncAdmitLockNs = 17;
+  static constexpr size_t kHostWaits = 18;
+  static constexpr size_t kHostQueueUs = 19;
+  static constexpr size_t kHostSpinUs = 20;
+  static constexpr size_t kZeroCopyReads = 21;
+  static constexpr size_t kZeroCopyFallbacks = 22;
+  static constexpr size_t kZeroCopyRetired = 23;
+  static constexpr size_t kZeroCopyOversize = 24;
+  static constexpr size_t kMappedLookups = 25;
+  static constexpr size_t kMappedKeyCopies = 26;
+  static constexpr size_t kMappedFallbacks = 27;
+  static constexpr size_t kWaitValueWaits = 28;
+  static constexpr size_t kWaitValueFallbacks = 29;
+  static constexpr size_t kWaitValueRetired = 30;
+  static constexpr size_t kCallTimingFields = 31;
+  std::array<std::atomic<int64_t>, kCallTimingFields> call_timing_{};
+  std::array<int64_t, kCallTimingFields> last_logged_timing_{};
+  // The timeout counter of async_timeouts(), its data once it exists, and the
+  // part of it that collect_async_timeouts() moved to call_timing_ and fb303.
+  std::mutex async_timeouts_mutex_;
+  at::Tensor async_timeouts_;
+  std::atomic<int64_t*> async_timeouts_data_{nullptr};
+  std::atomic<int64_t> async_timeouts_collected_{0};
+  // Unpinned, since a host function may drop the last reference to it.
+  const at::Tensor host_wait_totals_ = at::zeros({3}, at::kLong);
+  std::mutex host_wait_mutex_;
+  std::array<int64_t, 3> host_wait_collected_{};
+  // One slot per direct lookup that may hold a lease.
+  static constexpr int64_t kZeroCopySlots = kDirectMaxInflight;
+  std::mutex zero_copy_mutex_;
+  // [slots, slot bytes] CPU and device views of the zero-copy ring, freed with
+  // the cache after its destructor synchronized the device.
+  at::Tensor zero_copy_host_;
+  at::Tensor zero_copy_device_;
+  int64_t zero_copy_slot_rows_ = 0;
+  std::vector<int64_t> zero_copy_free_;
+  // [sequence, hits, misses] before the miss keys in the mapped status buffer,
+  // as fbgemm::kv_hbm_cache_lookup_direct_mapped lays it out.
+  static constexpr int64_t kMappedStatusHeaderWords =
+      kKvHbmCacheMappedStatusHeaderWords;
+  // int64 CPU and device views of the mapped status buffer, guarded by mutex_
+  // like the sequence of the last lookup through it, and freed with the cache
+  // after its destructor synchronized the device. A retired buffer is not used
+  // again, nor allocated if it never was.
+  at::Tensor mapped_status_host_;
+  at::Tensor mapped_status_device_;
+  int64_t mapped_status_sequence_ = 0;
+  // One flag per direct lookup that may hold a lease.
+  static constexpr int64_t kWaitValueFlags = kDirectMaxInflight;
+  std::mutex wait_value_mutex_;
+  // CPU and device views of the wait-value flags, and the CPU view of the set
+  // flag that the pool's first stream waited on, freed with the cache after
+  // its destructor synchronized the device.
+  std::vector<at::Tensor> wait_value_host_;
+  std::vector<at::Tensor> wait_value_device_;
+  at::Tensor wait_value_probe_;
+  std::vector<int64_t> wait_value_free_;
+  // Guarded by zero_copy_mutex_, mutex_ and wait_value_mutex_ respectively,
+  // and kept together to share one padded word.
+  bool zero_copy_failed_ = false;
+  bool mapped_status_retired_ = false;
+  bool wait_value_failed_ = false;
+  std::once_flag async_admission_stream_once_;
+  std::optional<c10::Stream> async_admission_stream_;
 };
 
 namespace {
@@ -2102,6 +3171,548 @@ void record_staged_writes_after_write(
                << "disabling the HBM caches";
     mutation.disable();
   }
+}
+
+// Times out the wait-value flags of asynchronous reads
+// (--kv_hbm_cache_async_fetch_wait_value): at its deadline, a flag still
+// unset is set to kKvHbmCacheHostFlagTimedOut, which releases the stream
+// waiting on it with zero rows for the misses, and counted in its cache's
+// timeouts, as the host function does at its timeout. Unlike the host
+// function, which runs only once its stream reaches it and checks the flag
+// first, the deadline counts from when the lookup queued its read and fires
+// even if the stream has not reached its wait yet: a read that ends after the
+// deadline but before its stream reaches the wait counts as a timeout, serves
+// zero rows for its misses and admits nothing, where the host function would
+// find the read done and serve and admit its rows. That takes a stream that
+// reaches its wait more than the timeout after the lookup.
+class WaitValueDeadlines {
+ public:
+  // The deadline of one flag, unique among the pending ones.
+  using Key = std::pair<std::chrono::steady_clock::time_point, uint64_t>;
+
+  WaitValueDeadlines()
+      : thread_{folly::NamedThreadFactory("KVHbmWaitValue").newThread([this] {
+          run();
+        })} {}
+
+  // Times out `flag` timeout_ms from now, and adds 1 to `timeouts` then,
+  // unless cancel() comes first.
+  Key add(int32_t* flag, int64_t timeout_ms, int64_t* timeouts) {
+    std::scoped_lock lock(mutex_);
+    const Key key{
+        std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(timeout_ms),
+        next_id_++};
+    const bool earliest = pending_.empty() || key < pending_.begin()->first;
+    pending_.emplace(key, Pending{flag, timeout_ms, timeouts});
+    if (earliest) {
+      wake_.notify_one();
+    }
+    return key;
+  }
+
+  // Once this returns, the thread no longer touches the key's flag.
+  void cancel(const Key& key) noexcept {
+    std::scoped_lock lock(mutex_);
+    pending_.erase(key);
+  }
+
+  // Deadlines neither cancelled nor past.
+  int64_t pending() {
+    std::scoped_lock lock(mutex_);
+    return static_cast<int64_t>(pending_.size());
+  }
+
+ private:
+  struct Pending {
+    int32_t* flag;
+    int64_t timeout_ms;
+    int64_t* timeouts;
+  };
+
+  [[noreturn]] void run() noexcept {
+    std::unique_lock lock(mutex_);
+    while (true) {
+      if (pending_.empty()) {
+        wake_.wait(lock);
+        continue;
+      }
+      const auto next = pending_.begin();
+      // A copy: cancel() may erase the entry while the thread waits.
+      const auto deadline = next->first.first;
+      if (std::chrono::steady_clock::now() < deadline) {
+        wake_.wait_until(lock, deadline);
+        continue;
+      }
+      const auto [flag, timeout_ms, timeouts] = next->second;
+      pending_.erase(next);
+      // Under the lock, so the flag cannot be cancelled and reused meanwhile.
+      auto unset = kKvHbmCacheHostFlagUnset;
+      if (folly::atomic_ref<int32_t>(*flag).compare_exchange_strong(
+              unset, kKvHbmCacheHostFlagTimedOut, std::memory_order_acq_rel)) {
+        folly::atomic_ref<int64_t>(*timeouts).fetch_add(
+            1, std::memory_order_relaxed);
+        lock.unlock();
+        LOG_EVERY_MS(ERROR, 10000)
+            << "KV HBM wait-value flag still unset " << timeout_ms
+            << " ms after its read was queued; its stream runs on";
+        lock.lock();
+      }
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  std::map<Key, Pending> pending_;
+  uint64_t next_id_ = 0;
+  // Last, so that it starts after the members it uses.
+  std::thread thread_;
+};
+
+// The process-wide deadline thread, started at the first call; nullptr, logged
+// once, when it cannot start. Never destroyed, so it outlives every cache.
+WaitValueDeadlines* wait_value_deadlines() noexcept {
+  static WaitValueDeadlines* const deadlines = []() -> WaitValueDeadlines* {
+    try {
+      return new WaitValueDeadlines();
+    } catch (const std::exception& e) {
+      LOG(ERROR) << "Cannot start the KV HBM wait-value deadline thread, so "
+                 << "streams wait for asynchronous reads in host functions: "
+                 << e.what();
+      return nullptr;
+    }
+  }();
+  return deadlines;
+}
+
+// The misses of a direct lookup. The read pool reads them into `staging`,
+// publishes them into `rows` (read_async_misses) and sets `ready`, which the
+// lookup's stream waits for before it copies `rows`, or reads them in place,
+// and pads them into the lookup's rows; the admission pool then admits the
+// padded rows.
+struct AsyncMissFetch {
+  std::shared_ptr<KVHbmRowCache> cache;
+  std::shared_ptr<kv_mem::KVInferenceEmbeddingInterface<uint8_t>> backend;
+  // Declared after the cache, which its lease refers to.
+  KVHbmRowCache::DirectLookup lookup;
+  bool fused_admission;
+  // Pageable [misses, lookup row bytes] that only the read writes.
+  at::Tensor staging;
+  // Pinned [misses, lookup row bytes] that the stream copies: zeros, or every
+  // row of the read once it published them.
+  at::Tensor rows;
+  at::Tensor ready;
+  at::Tensor padded_rows;
+  // With --kv_hbm_cache_async_zero_copy_rows, the slot of the cache's zero-copy
+  // ring that `rows` is in, and the same rows as the padding reads them.
+  std::optional<int64_t> zero_copy_slot;
+  at::Tensor device_rows;
+  // With --kv_hbm_cache_async_fetch_wait_value, the flag of the cache's
+  // wait-value pool that `ready` is, the same flag as the stream waits on it,
+  // and the deadline that times it out.
+  std::optional<int64_t> wait_value_slot;
+  at::Tensor wait_value_flag;
+  std::optional<WaitValueDeadlines::Key> deadline;
+  // Recorded on the lookup's stream after the padding.
+  c10::Event padded;
+  // Whether the read left rows to admit, and whether the lookup's thread
+  // queued their padding; each is set before its side finishes.
+  bool read_ok = false;
+  bool padded_ok = false;
+  // Whether the lookup's stream may read the zero-copy slot: set once the
+  // padding is queued, before its event is.
+  bool slot_queued = false;
+  // Whether the lookup's stream may wait on the wait-value flag: set before
+  // the wait is queued.
+  bool wait_queued = false;
+  // Whether the padding is done, once padding_done() waited for it.
+  std::optional<bool> padded_synced;
+  // Owns the fetch until the read and the lookup's thread have both finished
+  // with it (finish_async_fetch), and until its admission.
+  std::shared_ptr<AsyncMissFetch> self;
+  // The next fetch whose admission a read thread could not queue
+  // (orphaned_async_fetches).
+  AsyncMissFetch* next_orphan = nullptr;
+  alignas(folly::atomic_ref<int>::required_alignment) int unfinished = 2;
+};
+
+// Reads the misses as get_embeddings_cpu does into `staging`, then publishes
+// them into `rows`: only after moving the flag from unset to publishing, which
+// a wait that gave up on the read can no longer do, and only if the read
+// succeeded. So the stream copies either every row of the read or the zeros
+// that `rows` started as, and nothing writes them once it may copy them. Never
+// waits for a device and never throws.
+void read_async_misses(AsyncMissFetch& fetch) noexcept {
+  const auto start = std::chrono::steady_clock::now();
+  const auto misses = fetch.staging.size(0);
+  bool failed = false;
+  try {
+    const auto count = at::tensor({misses}, at::ScalarType::Long);
+    folly::coro::blockingWait(fetch.backend->get_kv_db_async(
+        fetch.lookup.miss_keys_cpu, fetch.staging, count));
+  } catch (...) {
+    failed = true;
+    LOG_EVERY_MS(ERROR, 10000)
+        << "KV HBM row cache on " << fetch.cache->device()
+        << ": asynchronous read of " << misses
+        << " misses failed, serving zero rows for them: "
+        << folly::exceptionStr(std::current_exception());
+  }
+  folly::atomic_ref<int32_t> ready(*fetch.ready.data_ptr<int32_t>());
+  bool published = false;
+  if (fetch.deadline.has_value()) {
+    // A stream waiting on a wait-value flag runs on at any value of at least
+    // 1, so the flag has no publishing state. Once its deadline is cancelled,
+    // only a failed lookup still sets it, so an unset flag means the stream
+    // still waits for the rows.
+    wait_value_deadlines()->cancel(*fetch.deadline);
+    published =
+        ready.load(std::memory_order_acquire) == kKvHbmCacheHostFlagUnset;
+  } else {
+    auto unset = kKvHbmCacheHostFlagUnset;
+    // Fails if the stream stopped waiting, or if the lookup failed and
+    // released it.
+    published = ready.compare_exchange_strong(
+        unset, kKvHbmCacheHostFlagPublishing, std::memory_order_acq_rel);
+  }
+  if (published) {
+    if (!failed) {
+      std::memcpy(
+          fetch.rows.data_ptr(),
+          fetch.staging.const_data_ptr(),
+          fetch.staging.nbytes());
+    }
+    ready.store(kKvHbmCacheHostFlagSet, std::memory_order_release);
+  }
+  fetch.cache->record_async_fetch(nanos_since(start), misses, failed);
+  fetch.read_ok = published && !failed;
+}
+
+// Zeroed rows that the read publishes into, and that a stream which gave up on
+// the read serves as they are. With --kv_hbm_cache_async_zero_copy_rows they
+// are a slot of the cache's zero-copy ring, which the padding reads in place;
+// otherwise, without a slot for them, or if taking one failed, pinned memory
+// that the stream copies to the device.
+void stage_async_miss_rows(AsyncMissFetch& fetch, int64_t row_bytes) {
+  const auto misses = fetch.lookup.miss_keys.numel();
+  std::optional<KVHbmRowCache::ZeroCopyRows> staged;
+  if (FLAGS_kv_hbm_cache_async_zero_copy_rows) {
+    try {
+      staged = fetch.cache->acquire_zero_copy_rows(misses, row_bytes);
+    } catch (const std::exception& e) {
+      LOG_EVERY_MS(ERROR, 10000)
+          << "KV HBM row cache on " << fetch.cache->device()
+          << ": cannot take a zero-copy slot for an asynchronous miss read, "
+          << "so its rows are copied to the device: " << e.what();
+    }
+  }
+  if (staged.has_value()) {
+    fetch.zero_copy_slot = staged->slot;
+    fetch.rows = std::move(staged->host);
+    fetch.device_rows = std::move(staged->device);
+    // No in-place op: the ring may come from another inference mode.
+    std::memset(fetch.rows.data_ptr(), 0, fetch.rows.nbytes());
+    return;
+  }
+  fetch.rows = at::zeros(
+      {misses, row_bytes},
+      at::TensorOptions().dtype(at::kByte).pinned_memory(true));
+}
+
+// Whether the padding of the fetch's rows is done: false if the lookup's
+// thread did not queue it; otherwise waits for its event, once per fetch, and
+// keeps the result, logging a failed wait. Never throws.
+bool padding_done(AsyncMissFetch& fetch) noexcept {
+  if (!fetch.padded_ok) {
+    return false;
+  }
+  if (!fetch.padded_synced.has_value()) {
+    try {
+      fetch.padded.synchronize();
+      fetch.padded_synced = true;
+    } catch (...) {
+      fetch.padded_synced = false;
+      LOG_EVERY_MS(ERROR, 10000)
+          << "KV HBM row cache on " << fetch.cache->device()
+          << ": cannot wait for the padding of an asynchronous miss read, so "
+          << "its rows are not admitted and its zero-copy slot and wait-value "
+          << "flag, if any, are retired: "
+          << folly::exceptionStr(std::current_exception());
+    }
+  }
+  return *fetch.padded_synced;
+}
+
+// Returns the fetch's zero-copy slot, which its read no longer writes, to the
+// ring once the padding that reads it is done; retires it if the padding was
+// queued but is not known to be done. Never throws.
+void release_zero_copy_slot(AsyncMissFetch& fetch) noexcept {
+  if (!fetch.zero_copy_slot.has_value()) {
+    return;
+  }
+  fetch.cache->release_zero_copy_rows(
+      *fetch.zero_copy_slot, padding_done(fetch) || !fetch.slot_queued);
+}
+
+// Returns the fetch's wait-value flag, which its read set and whose deadline
+// it cancelled, to the pool once the lookup's stream is past its wait on it,
+// as the padding queued after the wait is done; retires it if the wait may
+// have been queued but the padding is not known to be done. Never throws.
+void release_wait_value_slot(AsyncMissFetch& fetch) noexcept {
+  if (!fetch.wait_value_slot.has_value()) {
+    return;
+  }
+  fetch.cache->release_wait_value_flag(
+      *fetch.wait_value_slot, padding_done(fetch) || !fetch.wait_queued);
+}
+
+// Admits the read rows once the lookup's stream has padded them, through the
+// admission of the sorted lookup, on the cache's admission stream. Never
+// throws.
+void admit_async_misses(AsyncMissFetch& fetch) noexcept {
+  std::optional<int64_t> admit_ns;
+  bool failed = false;
+  if (fetch.read_ok && fetch.padded_ok) {
+    const auto start = std::chrono::steady_clock::now();
+    failed = !padding_done(fetch);
+    if (!failed) {
+      try {
+        const c10::StreamGuard stream_guard(
+            fetch.cache->async_admission_stream());
+        // The rows and keys came from the lookup's stream and go back to it
+        // when freed; admit() syncs the admission stream, so nothing there
+        // still reads them by then.
+        fetch.cache->admit(
+            fetch.lookup.miss_keys,
+            fetch.padded_rows,
+            fetch.fused_admission,
+            fetch.lookup.generation,
+            /*asynchronous=*/true);
+      } catch (...) {
+        failed = true;
+        LOG_EVERY_MS(ERROR, 10000)
+            << "KV HBM row cache on " << fetch.cache->device() << ": admitting "
+            << fetch.lookup.miss_keys.numel()
+            << " asynchronously read rows failed: "
+            << folly::exceptionStr(std::current_exception());
+      }
+    }
+    admit_ns = nanos_since(start);
+  }
+  release_zero_copy_slot(fetch);
+  release_wait_value_slot(fetch);
+  fetch.cache->record_async_fetch_done(admit_ns, failed);
+}
+
+// Fetches whose admission a read thread could not queue, linked through
+// next_orphan, each still owning itself, until a lookup's thread takes them
+// (adopt_orphaned_fetches). Pushing allocates nothing.
+std::atomic<AsyncMissFetch*>& orphaned_async_fetches() {
+  static std::atomic<AsyncMissFetch*> head{nullptr};
+  return head;
+}
+
+// Queues the fetch's admission on the admission pool, whose threads may wait
+// for a device and so free the fetch. False if the pool rejects it, which only
+// a failure to allocate the task makes it do. Never throws.
+bool queue_async_admission(AsyncMissFetch& fetch) noexcept {
+  try {
+    reject_async_task_for_testing(hbm_cache_async_admission_rejections());
+    async_admission_pool().add([&fetch] {
+      const auto owned = std::move(fetch.self);
+      admit_async_misses(*owned);
+    });
+    return true;
+  } catch (...) {
+    LOG_EVERY_MS(ERROR, 10000)
+        << "Cannot queue the admission of " << fetch.lookup.miss_keys.numel()
+        << " asynchronously read KV rows: "
+        << folly::exceptionStr(std::current_exception());
+    return false;
+  }
+}
+
+// The read and the lookup's thread each call this once they are done with the
+// fetch, and do not touch it afterwards. The last of them hands it to the
+// admission pool. If the pool rejects it, a lookup's thread admits it itself,
+// while a read thread, which must never wait for a device, as freeing the
+// fetch can, leaves it to the next lookup (adopt_orphaned_fetches).
+void finish_async_fetch(
+    AsyncMissFetch& fetch,
+    bool may_wait_for_device) noexcept {
+  if (folly::atomic_ref<int>(fetch.unfinished)
+          .fetch_sub(1, std::memory_order_acq_rel) != 1) {
+    return;
+  }
+  if (queue_async_admission(fetch)) {
+    return;
+  }
+  if (may_wait_for_device) {
+    const auto owned = std::move(fetch.self);
+    admit_async_misses(*owned);
+    return;
+  }
+  auto& orphans = orphaned_async_fetches();
+  fetch.next_orphan = orphans.load(std::memory_order_relaxed);
+  while (!orphans.compare_exchange_weak(
+      fetch.next_orphan,
+      &fetch,
+      std::memory_order_release,
+      std::memory_order_relaxed)) {
+  }
+}
+
+// Admits the fetches that read threads could not hand to the admission pool:
+// queues them there again, or else admits them on this lookup's thread, which
+// may wait for a device. Every CUDA lookup calls it, with the pools on or off,
+// so orphans, which keep their lookups' places among the direct lookups a cache
+// runs at once, cannot keep every direct lookup from reaching it. Without
+// orphans it is one relaxed load. Never throws.
+void adopt_orphaned_fetches() noexcept {
+  auto& orphans = orphaned_async_fetches();
+  if (orphans.load(std::memory_order_relaxed) == nullptr) {
+    return;
+  }
+  auto* fetch = orphans.exchange(nullptr, std::memory_order_acquire);
+  while (fetch != nullptr) {
+    // Read first: once queued, the fetch may be freed at any time.
+    auto* const next = fetch->next_orphan;
+    if (!queue_async_admission(*fetch)) {
+      const auto owned = std::move(fetch->self);
+      admit_async_misses(*owned);
+    }
+    fetch = next;
+  }
+}
+
+// Gives the fetch an unset flag of its cache's wait-value pool, as `ready`,
+// and a deadline that times the flag out, so that its stream waits on the flag
+// instead of in a host function. Returns false, leaving the fetch to the host
+// function, when the cache has no flag for it or there is no deadline thread,
+// which starts only once a cache has a flag to time out. Called before the
+// read is queued, so the read cancels the deadline after it was added. Never
+// throws.
+bool arm_wait_value(AsyncMissFetch& fetch) noexcept {
+  std::optional<KVHbmRowCache::WaitValueFlag> flag;
+  try {
+    flag = fetch.cache->acquire_wait_value_flag();
+    if (!flag.has_value()) {
+      return false;
+    }
+    auto* const deadlines = wait_value_deadlines();
+    if (deadlines == nullptr) {
+      fetch.cache->release_wait_value_flag(flag->slot, /*reusable=*/true);
+      return false;
+    }
+    fetch.deadline = deadlines->add(
+        flag->host.data_ptr<int32_t>(),
+        std::max<int64_t>(FLAGS_kv_hbm_cache_async_fetch_timeout_ms, 1),
+        fetch.cache->async_timeouts().data_ptr<int64_t>());
+  } catch (...) {
+    if (flag.has_value()) {
+      fetch.cache->release_wait_value_flag(flag->slot, /*reusable=*/true);
+    }
+    return false;
+  }
+  fetch.wait_value_slot = flag->slot;
+  fetch.ready = std::move(flag->host);
+  fetch.wait_value_flag = std::move(flag->device);
+  return true;
+}
+
+// Lets a direct lookup return before its misses are read: the read pool reads
+// them while the lookup's stream waits in a host function, or on a flag with
+// --kv_hbm_cache_async_fetch_wait_value, the stream then copies the rows,
+// or reads them in place, and pads them into the lookup's rows, and the
+// admission pool admits them afterwards.
+void queue_async_miss_fetch(
+    std::shared_ptr<KVHbmRowCache> cache,
+    std::shared_ptr<kv_mem::KVInferenceEmbeddingInterface<uint8_t>> backend,
+    const KVHbmRowCache::DirectLookup& lookup,
+    int64_t lookup_row_bytes,
+    bool fused_admission) {
+  const auto device = lookup.rows.device();
+  using Signature = void(
+      const at::Tensor&,
+      const at::Tensor&,
+      int64_t,
+      const std::optional<at::Tensor>&,
+      const std::optional<at::Tensor>&);
+  static const auto wait =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("fbgemm::kv_hbm_cache_wait_host_flag", "")
+          .typed<Signature>();
+  const auto timeouts = cache->async_timeouts();
+  const auto misses = lookup.miss_keys.numel();
+  auto fetch = std::make_shared<AsyncMissFetch>(AsyncMissFetch{
+      .cache = std::move(cache),
+      .backend = std::move(backend),
+      .lookup = lookup,
+      .fused_admission = fused_admission,
+      // Zeroed as in get_embeddings_cpu: the backend skips negative keys.
+      .staging = at::zeros({misses, lookup_row_bytes}, at::kByte),
+      .ready = at::zeros({1}, at::kInt),
+      .padded = c10::Event(device.type())});
+  stage_async_miss_rows(*fetch, lookup_row_bytes);
+  if (FLAGS_kv_hbm_cache_async_fetch_wait_value) {
+    fetch->cache->record_wait_value(arm_wait_value(*fetch));
+  }
+  fetch->self = fetch;
+  // The read is queued before the stream waits for it, so whatever below waits
+  // for the device (an allocation that frees cached memory, a blocking launch,
+  // a first kernel load) waits for the read rather than for this thread. The
+  // admission pool is created first, so the read can fail to hand the fetch
+  // over only if allocating the task fails.
+  try {
+    async_admission_pool();
+    reject_async_task_for_testing(hbm_cache_async_read_rejections());
+    async_read_pool().add([pending = fetch.get()] {
+      read_async_misses(*pending);
+      finish_async_fetch(*pending, /*may_wait_for_device=*/false);
+    });
+  } catch (...) {
+    read_async_misses(*fetch);
+    finish_async_fetch(*fetch, /*may_wait_for_device=*/true);
+  }
+  try {
+    if (fetch->wait_value_slot.has_value()) {
+      // Before wait_queued, so that failing to find the op leaves the flag
+      // reusable.
+      const auto& wait_value = kv_hbm_cache_wait_value_op();
+      fetch->wait_queued = true;
+      wait_value.call(fetch->wait_value_flag);
+    } else {
+      wait.call(
+          fetch->ready,
+          lookup.rows,
+          std::max<int64_t>(FLAGS_kv_hbm_cache_async_fetch_timeout_ms, 1),
+          timeouts,
+          FLAGS_kv_hbm_cache_hostfn_timing
+              ? std::make_optional(fetch->cache->host_wait_totals())
+              : std::nullopt);
+    }
+    if (const auto& hook = hbm_cache_async_fetch_hook()) {
+      hook();
+    }
+    const auto input_rows = fetch->zero_copy_slot.has_value()
+        ? fetch->device_rows
+        : fetch->rows.to(device, /*non_blocking=*/true);
+    fetch->padded_rows = KVHbmRowCache::pad_direct_output(lookup, input_rows);
+    fetch->slot_queued = fetch->zero_copy_slot.has_value();
+    fetch->padded.record(
+        c10::impl::VirtualGuardImpl(device.type()).getStream(device));
+    fetch->padded_ok = true;
+  } catch (...) {
+    // The lookup fails, so its stream need not wait for the read; a read
+    // publishing its rows sets the flag itself.
+    auto unset = kKvHbmCacheHostFlagUnset;
+    folly::atomic_ref<int32_t>(*fetch->ready.data_ptr<int32_t>())
+        .compare_exchange_strong(
+            unset, kKvHbmCacheHostFlagSet, std::memory_order_acq_rel);
+    finish_async_fetch(*fetch, /*may_wait_for_device=*/true);
+    throw;
+  }
+  finish_async_fetch(*fetch, /*may_wait_for_device=*/true);
 }
 
 } // namespace
@@ -2786,6 +4397,27 @@ void set_kv_hbm_cache_sweep_hook_for_testing(std::function<void()> hook) {
   hbm_cache_sweep_hook() = std::move(hook);
 }
 
+void set_kv_hbm_cache_async_fetch_hook_for_testing(std::function<void()> hook) {
+  hbm_cache_async_fetch_hook() = std::move(hook);
+}
+
+void set_kv_hbm_cache_async_pool_rejections_for_testing(
+    int read,
+    int admission) {
+  hbm_cache_async_read_rejections().store(read, std::memory_order_relaxed);
+  hbm_cache_async_admission_rejections().store(
+      admission, std::memory_order_relaxed);
+}
+
+bool kv_hbm_cache_async_orphans_pending_for_testing() {
+  return orphaned_async_fetches().load(std::memory_order_acquire) != nullptr;
+}
+
+int64_t kv_hbm_cache_wait_value_deadlines_for_testing() {
+  auto* const deadlines = wait_value_deadlines();
+  return deadlines != nullptr ? deadlines->pending() : 0;
+}
+
 void set_kv_hbm_cache_dropped_chunk_keys_for_testing(int64_t keys) {
   TORCH_CHECK(keys > 0, "dropped-key chunk size must be positive");
   hbm_cache_dropped_chunk_keys().store(keys, std::memory_order_relaxed);
@@ -2886,7 +4518,33 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
     const BackendBinding& binding,
     CudaLookupCoverage* coverage,
     at::Tensor* hits) {
+  using Clock = std::chrono::steady_clock;
+  const bool timed = FLAGS_kv_hbm_cache_lookup_phase_timing;
+  const auto now = [timed] {
+    return timed ? Clock::now() : Clock::time_point();
+  };
+  KVHbmRowCache::CallTiming timing{.start = now()};
   const auto keys = indices.to(at::kLong).contiguous();
+  const bool direct_output =
+      hbm_cache_direct_output_.load(std::memory_order_relaxed);
+  // Direct lookups that need no hit mask and own their backend read their
+  // misses on the async pools, and their streams wait for those reads. With
+  // the pools on, every direct lookup drains its stream first, outside every
+  // lock, since its probe waits for the stream under the cache lock, as do
+  // hbm_cache_for's cache recovery and new caches, under the cache and
+  // registry locks: none of them then waits there for a read queued earlier
+  // on the stream. A stream other threads also use can get one of their reads
+  // queued after the drain.
+  const bool async_mode =
+      direct_output && FLAGS_kv_hbm_cache_async_fetch_threads > 0;
+  if (async_mode) {
+    c10::impl::VirtualGuardImpl(keys.device().type())
+        .getStream(keys.device())
+        .synchronize();
+  }
+  // Not only in async_mode: an orphan keeps its lookup's direct lease until it
+  // is admitted, also once --kv_hbm_cache_async_fetch_threads is back at 0.
+  adopt_orphaned_fetches();
   const auto uncached = [&] {
     if (coverage != nullptr) {
       coverage->host.backend_keys = keys.numel();
@@ -2897,21 +4555,41 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
   if (cache == nullptr) {
     return uncached();
   }
+  if (async_mode) {
+    cache->collect_async_timeouts();
+  }
   const bool fused_lookup =
       hbm_cache_fused_lookup_.load(std::memory_order_relaxed);
-  if (hbm_cache_direct_output_.load(std::memory_order_relaxed)) {
+  if (direct_output) {
     const bool fused_admission =
         hbm_cache_fused_admission_.load(std::memory_order_relaxed);
+    const bool async_fetch =
+        async_mode && hits == nullptr && binding.backend_owner != nullptr;
     if (auto direct = cache->lookup_direct(
             keys, lookup_max_row_bytes_, fused_lookup && fused_admission)) {
-      if (direct->miss_keys.numel() > 0) {
+      timing.probed = timing.read = timing.admitted = now();
+      timing.backend_keys = direct->miss_keys.numel();
+      if (async_fetch && direct->miss_keys.numel() > 0) {
+        timing.backend_keys = 0;
+        queue_async_miss_fetch(
+            cache,
+            binding.backend_owner,
+            *direct,
+            lookup_max_row_bytes_,
+            fused_admission);
+        timing.admitted = now();
+      } else if (direct->miss_keys.numel() > 0) {
         at::Tensor dram_hits;
-        auto packed_rows = get_embeddings_cpu(
-                               direct->miss_keys_cpu,
-                               /*for_cuda=*/true,
-                               binding,
-                               hits != nullptr ? &dram_hits : nullptr)
-                               .to(keys.device(), /*non_blocking=*/true);
+        // The pinned rows are freed once their copy is queued.
+        auto packed_rows = [&] {
+          const auto miss_rows = get_embeddings_cpu(
+              direct->miss_keys_cpu,
+              /*for_cuda=*/true,
+              binding,
+              hits != nullptr ? &dram_hits : nullptr);
+          timing.read = now();
+          return miss_rows.to(keys.device(), /*non_blocking=*/true);
+        }();
         if (hits != nullptr) {
           using Signature = at::Tensor(
               const at::Tensor&, const at::Tensor&, const at::Tensor&);
@@ -2929,11 +4607,16 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
             *direct,
             packed_rows,
             hbm_cache_fused_admission_.load(std::memory_order_relaxed));
+        timing.admitted = now();
       } else if (hits != nullptr) {
         *hits = at::ones({keys.numel()}, keys.options().dtype(at::kBool));
       }
       if (coverage != nullptr) {
         coverage->host.backend_keys = direct->miss_keys.numel();
+      }
+      timing.end = now();
+      if (timed) {
+        cache->record_call_timing(timing);
       }
       return direct->rows;
     }
@@ -2942,6 +4625,8 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
   if (!lookup) {
     return uncached();
   }
+  timing.probed = timing.read = timing.admitted = now();
+  timing.backend_keys = lookup->miss_keys.numel();
   auto unique_hits = hits != nullptr
       ? at::ones({lookup->rows.size(0)}, keys.options().dtype(at::kBool))
       : at::Tensor();
@@ -2950,13 +4635,18 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
     auto miss_rows = at::zeros(
         {lookup->miss_keys.numel(), cache->row_bytes()},
         lookup->rows.options());
-    miss_rows.narrow(1, 0, lookup_max_row_bytes_)
-        .copy_(get_embeddings_cpu(
-                   lookup->miss_keys_cpu,
-                   /*for_cuda=*/true,
-                   binding,
-                   hits != nullptr ? &dram_hits : nullptr)
-                   .to(keys.device(), /*non_blocking=*/true));
+    timing.probed = now();
+    // As on the direct path, the pinned rows are freed once their copy is
+    // queued.
+    miss_rows.narrow(1, 0, lookup_max_row_bytes_).copy_([&] {
+      const auto backend_rows = get_embeddings_cpu(
+          lookup->miss_keys_cpu,
+          /*for_cuda=*/true,
+          binding,
+          hits != nullptr ? &dram_hits : nullptr);
+      timing.read = now();
+      return backend_rows.to(keys.device(), /*non_blocking=*/true);
+    }());
     if (hits != nullptr) {
       unique_hits.index_copy_(
           0,
@@ -2969,6 +4659,7 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
         miss_rows,
         hbm_cache_fused_admission_.load(std::memory_order_relaxed),
         lookup->generation);
+    timing.admitted = now();
   }
   auto rows = lookup->rows.index_select(0, lookup->inverse);
   if (hits != nullptr) {
@@ -2985,6 +4676,10 @@ at::Tensor DramKVEmbeddingInferenceWrapper::get_embeddings_cuda(
     }
     coverage->host.hbm_unique_keys = unique_keys;
     coverage->host.hbm_unique_hits = unique_keys - lookup->miss_keys.numel();
+  }
+  timing.end = now();
+  if (timed) {
+    cache->record_call_timing(timing);
   }
   return rows;
 }
@@ -3259,6 +4954,41 @@ std::vector<int64_t>
 DramKVEmbeddingInferenceWrapper::get_hbm_cache_direct_output_stats() {
   std::scoped_lock lock(hbm_cache_mutex_);
   return hbm_cache_ ? hbm_cache_->direct_stats() : std::vector<int64_t>(4, 0);
+}
+
+std::vector<int64_t>
+DramKVEmbeddingInferenceWrapper::get_hbm_cache_direct_mapped_status_stats() {
+  std::scoped_lock lock(hbm_cache_mutex_);
+  return hbm_cache_ ? hbm_cache_->direct_mapped_status_stats()
+                    : std::vector<int64_t>(3, 0);
+}
+
+std::vector<int64_t>
+DramKVEmbeddingInferenceWrapper::get_hbm_cache_async_fetch_stats() {
+  std::scoped_lock lock(hbm_cache_mutex_);
+  return hbm_cache_ ? hbm_cache_->async_fetch_stats()
+                    : std::vector<int64_t>(6, 0);
+}
+
+std::vector<int64_t>
+DramKVEmbeddingInferenceWrapper::get_hbm_cache_async_hostfn_stats() {
+  std::scoped_lock lock(hbm_cache_mutex_);
+  return hbm_cache_ ? hbm_cache_->async_hostfn_stats()
+                    : std::vector<int64_t>(3, 0);
+}
+
+std::vector<int64_t>
+DramKVEmbeddingInferenceWrapper::get_hbm_cache_async_zero_copy_stats() {
+  std::scoped_lock lock(hbm_cache_mutex_);
+  return hbm_cache_ ? hbm_cache_->async_zero_copy_stats()
+                    : std::vector<int64_t>(5, 0);
+}
+
+std::vector<int64_t>
+DramKVEmbeddingInferenceWrapper::get_hbm_cache_async_wait_value_stats() {
+  std::scoped_lock lock(hbm_cache_mutex_);
+  return hbm_cache_ ? hbm_cache_->async_wait_value_stats()
+                    : std::vector<int64_t>(4, 0);
 }
 
 std::string DramKVEmbeddingInferenceWrapper::get_hbm_cache_device() {

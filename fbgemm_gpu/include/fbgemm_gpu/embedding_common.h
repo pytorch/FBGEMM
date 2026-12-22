@@ -200,6 +200,35 @@ inline SparseType getSparseType(at::ScalarType dtype) {
   }
 };
 
+// Values of the int32 host flag that fbgemm::kv_hbm_cache_wait_host_flag holds
+// a stream on while an asynchronous KV HBM miss read runs: unset until the read
+// publishes its rows, publishing while it writes them into the rows the stream
+// reads after the wait, set once it is done, and timed out once the wait gave
+// up on a flag still unset. A publishing flag does not time out, so the stream
+// reads either every row of the read or none.
+[[maybe_unused]] constexpr int32_t kKvHbmCacheHostFlagUnset = 0;
+[[maybe_unused]] constexpr int32_t kKvHbmCacheHostFlagSet = 1;
+[[maybe_unused]] constexpr int32_t kKvHbmCacheHostFlagTimedOut = 2;
+[[maybe_unused]] constexpr int32_t kKvHbmCacheHostFlagPublishing = 3;
+
+// The most keys of a KV HBM row cache direct-output lookup: the limit of
+// fbgemm::kv_hbm_cache_lookup_direct, and the cap on the limit that
+// KVHbmRowCache::lookup_direct applies before it falls back.
+[[maybe_unused]] constexpr int64_t kKvHbmCacheDirectMaxKeys = 1 << 20;
+
+// Words of the [sequence, hits, misses] header that
+// fbgemm::kv_hbm_cache_lookup_direct_mapped writes before the miss keys in a
+// mapped status buffer.
+[[maybe_unused]] constexpr int64_t kKvHbmCacheMappedStatusHeaderWords = 3;
+// Where fbgemm::kv_hbm_cache_lookup_direct_mapped took a lookup's status and
+// miss keys from, as its last output: both from the mapped status buffer; the
+// status from the buffer and the miss keys, which did not fit there, from the
+// device; or both from the device, because the buffer held no valid status
+// once the stream was idle.
+[[maybe_unused]] constexpr int64_t kKvHbmCacheMappedFromBuffer = 0;
+[[maybe_unused]] constexpr int64_t kKvHbmCacheMappedKeysCopied = 1;
+[[maybe_unused]] constexpr int64_t kKvHbmCacheMappedStatusCopied = 2;
+
 } // namespace fbgemm_gpu
 
 namespace nbit {

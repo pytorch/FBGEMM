@@ -7,7 +7,16 @@
  */
 
 #include <ATen/native/cuda/SortingCommon.cuh>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
 #include "common.cuh"
 #include "fbgemm_gpu/utils/cuda_utilities.cuh"
 
@@ -20,9 +29,6 @@ namespace {
 constexpr int64_t kKvHbmEmptyTag = -1;
 // Ways of a set probed by one warp.
 constexpr int64_t kKvHbmMaxWays = 32;
-// Admissions of at most this many keys, or with at most this many absent
-// keys, are left to the caller's host path.
-constexpr int64_t kKvAdmitMinFusedKeys = 32;
 
 constexpr int64_t kKvDirectHit = -1;
 constexpr int64_t kKvDirectBadMapping = -2;
@@ -129,7 +135,11 @@ __global__ __launch_bounds__(kMaxThreads) void kv_hbm_cache_lookup_kernel(
 
 constexpr int kKvAdmitWarps = 8;
 constexpr int kKvDirectThreads = 256;
-constexpr int64_t kKvDirectMaxKeys = 512 * 1024;
+// The workspace of a direct lookup of this many keys stays well under its cap
+// in kv_hbm_cache_lookup_direct_cuda, and its key indices and miss-table slots
+// fit int32. KVHbmRowCache::lookup_direct takes at most
+// --kv_hbm_cache_direct_max_keys.
+constexpr int64_t kKvDirectMaxKeys = kKvHbmCacheDirectMaxKeys;
 constexpr int64_t kKvDirectRowBytes = 80;
 // Rowwise INT4 rows of 128 dims pad to 72 bytes; group-wise INT4 rows of 128
 // dims are 80 bytes.
@@ -156,9 +166,9 @@ __launch_bounds__(kKvDirectThreads) void kv_hbm_cache_direct_probe_kernel(
     int64_t assoc,
     int64_t table_mask,
     int64_t tick) {
-  const auto lane = threadIdx.x % 32;
-  const auto warp = threadIdx.x / 32;
-  constexpr int kWarps = kKvDirectThreads / 32;
+  const auto lane = threadIdx.x % kWarpSize;
+  const auto warp = threadIdx.x / kWarpSize;
+  constexpr int kWarps = kKvDirectThreads / kWarpSize;
   int hits = 0;
   for (int64_t index = static_cast<int64_t>(blockIdx.x) * kWarps + warp;
        index < num_keys;
@@ -183,7 +193,7 @@ __launch_bounds__(kKvDirectThreads) void kv_hbm_cache_direct_probe_kernel(
           reinterpret_cast<uint4*>(output_rows + index * kKvDirectRowBytes);
       for (int chunk = lane;
            chunk < static_cast<int>(kKvDirectRowBytes / sizeof(uint4));
-           chunk += 32) {
+           chunk += kWarpSize) {
         destination[chunk] = source[chunk];
       }
     } else if (lane == 0) {
@@ -269,6 +279,114 @@ __launch_bounds__(kKvDirectThreads) void kv_hbm_cache_direct_rank_kernel(
        index += static_cast<int64_t>(gridDim.x) * blockDim.x) {
     miss_rank[sorted_slots[index]] = static_cast<int32_t>(index);
   }
+}
+
+// kv_hbm_cache_direct_compact_kernel for kv_hbm_cache_lookup_direct_mapped,
+// which does not sort the misses: writes the miss keys in the order the blocks
+// reach them (compact order) and, for the miss at each compact position, that
+// position as the rank of its miss-table slot in miss_rank.
+__global__
+__launch_bounds__(kKvDirectThreads) void kv_hbm_cache_direct_compact_ranked_kernel(
+    const int64_t* __restrict__ keys,
+    const int32_t* __restrict__ miss_table,
+    const int32_t* __restrict__ block_hits,
+    int64_t* __restrict__ miss_keys,
+    int32_t* __restrict__ miss_rank,
+    int32_t* __restrict__ status,
+    int64_t table_capacity,
+    int64_t num_probe_blocks) {
+  using Reduce =
+      FBGEMM_GPU_CUB_NS_PREFIX cub::BlockReduce<int, kKvDirectThreads>;
+  using Scan = FBGEMM_GPU_CUB_NS_PREFIX cub::BlockScan<int, kKvDirectThreads>;
+  __shared__ union {
+    typename Reduce::TempStorage reduce;
+    typename Scan::TempStorage scan;
+  } temp;
+  __shared__ int base;
+  int hits = 0;
+  for (int64_t index =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       index < num_probe_blocks;
+       index += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    hits += block_hits[index];
+  }
+  const auto total_hits = Reduce(temp.reduce).Sum(hits);
+  if (threadIdx.x == 0 && total_hits != 0) {
+    atomicAdd(status, total_hits);
+  }
+  __syncthreads();
+  for (int64_t tile = static_cast<int64_t>(blockIdx.x) * blockDim.x;
+       tile < table_capacity;
+       tile += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const auto slot = tile + threadIdx.x;
+    const auto owner = slot < table_capacity ? miss_table[slot] : -1;
+    int offset;
+    int count;
+    Scan(temp.scan).ExclusiveSum(owner >= 0 ? 1 : 0, offset, count);
+    if (threadIdx.x == 0) {
+      base = count == 0 ? 0 : atomicAdd(status + 1, count);
+    }
+    __syncthreads();
+    if (owner >= 0) {
+      miss_keys[base + offset] = keys[owner];
+      miss_rank[slot] = base + offset;
+    }
+    __syncthreads();
+  }
+}
+
+// Words of the mapped status of kv_hbm_cache_lookup_direct_mapped: the
+// sequence number its publish kernel writes last, the hits, the misses, and
+// then the miss keys when they fit.
+constexpr int64_t kKvMappedSequence = 0;
+constexpr int64_t kKvMappedHits = 1;
+constexpr int64_t kKvMappedMisses = 2;
+constexpr int64_t kKvMappedHeader = kKvHbmCacheMappedStatusHeaderWords;
+
+// One block. Copies the [hits, misses] status and, when they fit in
+// `capacity`, the miss keys to the mapped status, then publishes `sequence`.
+// Every thread fences its writes at system scope before the barrier, and
+// thread 0 then writes the sequence with system-scope release semantics, so a
+// host thread that reads the sequence with acquire semantics reads everything
+// written before it.
+__global__
+__launch_bounds__(kKvDirectThreads) void kv_hbm_cache_direct_publish_kernel(
+    const int64_t* __restrict__ miss_keys,
+    const int32_t* __restrict__ status,
+    int64_t* mapped,
+    int64_t capacity,
+    int64_t sequence) {
+  const int64_t misses = status[1];
+  if (misses <= capacity) {
+    for (int64_t index = threadIdx.x; index < misses; index += blockDim.x) {
+      mapped[kKvMappedHeader + index] = miss_keys[index];
+    }
+  }
+  if (threadIdx.x == 0) {
+    mapped[kKvMappedHits] = status[0];
+    mapped[kKvMappedMisses] = misses;
+  }
+#ifdef USE_ROCM
+  // Release only: the kernel reads nothing after the fences, so it skips the
+  // L2 invalidate that the acquire half of __threadfence_system adds on gfx94x
+  // and gfx950.
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __hip_atomic_store(
+        mapped + kKvMappedSequence,
+        sequence,
+        __ATOMIC_RELEASE,
+        __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+#else
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    *reinterpret_cast<volatile int64_t*>(mapped + kKvMappedSequence) = sequence;
+  }
+#endif
 }
 
 __device__ __forceinline__ void kv_hbm_copy_packed_row(
@@ -450,7 +568,7 @@ __device__ bool kv_hbm_prepare_admission_set(
 }
 
 __global__
-__launch_bounds__(32 * kKvAdmitWarps) void kv_hbm_cache_admission_probe_kernel(
+__launch_bounds__(kWarpSize* kKvAdmitWarps) void kv_hbm_cache_admission_probe_kernel(
     const int64_t* __restrict__ keys,
     const int64_t* __restrict__ tags,
     int64_t* __restrict__ epochs,
@@ -717,7 +835,7 @@ kv_hbm_cache_lookup_direct_cuda(
   TORCH_CHECK(
       keys.dim() == 1 && keys.scalar_type() == at::kLong &&
           keys.is_contiguous() && keys.numel() <= kKvDirectMaxKeys,
-      "KV HBM direct keys must be contiguous int64 data with at most 512K keys");
+      "KV HBM direct keys must be contiguous int64 data with at most 1M keys");
   TORCH_CHECK(
       tags.dim() == 2 && tags.scalar_type() == at::kLong &&
           tags.is_contiguous() && tags.size(0) > 0 && tags.size(1) > 0 &&
@@ -735,9 +853,6 @@ kv_hbm_cache_lookup_direct_cuda(
                   sizeof(uint4) ==
               0,
       "KV HBM direct rows must be 16-byte-aligned contiguous uint8 80-byte rows");
-#ifdef USE_ROCM
-  TORCH_CHECK(false, "KV HBM direct lookup requires CUDA with 32-thread warps");
-#endif
   CUDA_DEVICE_GUARD(keys);
   const auto num_keys = keys.numel();
   auto output_rows =
@@ -756,7 +871,7 @@ kv_hbm_cache_lookup_direct_cuda(
     table_capacity *= 2;
   }
   const auto probe_blocks = std::min<int64_t>(
-      div_round_up(num_keys, kKvDirectThreads / 32),
+      div_round_up(num_keys, kKvDirectThreads / kWarpSizeHost()),
       get_max_thread_blocks_for_cache_kernels_());
   const auto stream = at::cuda::getCurrentCUDAStream();
   auto miss_keys_in = at::empty({num_keys}, keys.options());
@@ -776,11 +891,11 @@ kv_hbm_cache_lookup_direct_cuda(
           0,
           64,
           stream));
-  constexpr int64_t kMaxScratchBytes = 64 * 1024 * 1024;
+  constexpr int64_t kMaxScratchBytes = 128 * 1024 * 1024;
   TORCH_CHECK(
       sort_bytes + 8 * table_capacity + 28 * num_keys + 4 * probe_blocks + 8 <=
           kMaxScratchBytes,
-      "KV HBM direct workspace exceeds 64 MiB");
+      "KV HBM direct workspace exceeds 128 MiB");
   auto sort_temp = at::empty(
       {static_cast<int64_t>(sort_bytes)}, keys.options().dtype(at::kByte));
   auto miss_table =
@@ -868,6 +983,242 @@ kv_hbm_cache_lookup_direct_cuda(
       miss_slots,
       miss_rank,
       observed[0]};
+}
+
+namespace {
+
+// Polls the sequence word of a mapped status until it holds `sequence`,
+// spinning for 50 us and then yielding between polls, without any CUDA call
+// and without sleeping, so it sees the sequence as soon as a spinning stream
+// sync would. Every 100 ms it queries the stream instead: a failed stream
+// throws, and once the stream is idle its kernels have run, so a sequence
+// still missing then was not published there. Returns whether it was.
+bool kv_hbm_wait_for_mapped_sequence(
+    const int64_t* sequence_word,
+    int64_t sequence,
+    const at::cuda::CUDAStream& stream) {
+  using Clock = std::chrono::steady_clock;
+  constexpr auto kSpin = std::chrono::microseconds(50);
+  constexpr auto kQueryInterval = std::chrono::milliseconds(100);
+  const auto published = [&] {
+    return __atomic_load_n(sequence_word, __ATOMIC_ACQUIRE) == sequence;
+  };
+  const auto start = Clock::now();
+  auto next_query = start + kQueryInterval;
+  while (!published()) {
+    const auto now = Clock::now();
+    if (now >= next_query) {
+      if (stream.query()) {
+        return published();
+      }
+      next_query = now + kQueryInterval;
+    }
+    if (now - start >= kSpin) {
+      std::this_thread::yield();
+    }
+  }
+  return true;
+}
+
+} // namespace
+
+// The lookup of kv_hbm_cache_lookup_direct_cuda, except that the status and
+// miss keys reach the host through the mapped status, which the last kernel
+// publishes under `sequence` and the host polls for, instead of a copy and a
+// stream sync, and that the misses stay in compact order instead of being
+// sorted. A status that is not there once the stream is idle, or that is out of
+// range, is copied from the device instead, with the miss keys.
+DLL_PUBLIC std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, int64_t, int64_t>
+kv_hbm_cache_lookup_direct_mapped_cuda(
+    const Tensor& keys,
+    const Tensor& tags,
+    const Tensor& cache_rows,
+    const Tensor& lru,
+    int64_t tick,
+    const Tensor& status_host,
+    const Tensor& status_device,
+    int64_t sequence) {
+  TENSORS_ON_SAME_CUDA_GPU_IF_NOT_OPTIONAL(keys, tags, cache_rows, lru);
+  TORCH_CHECK(
+      keys.dim() == 1 && keys.scalar_type() == at::kLong &&
+          keys.is_contiguous() && keys.numel() <= kKvDirectMaxKeys,
+      "KV HBM direct keys must be contiguous int64 data with at most 1M keys");
+  TORCH_CHECK(
+      tags.dim() == 2 && tags.scalar_type() == at::kLong &&
+          tags.is_contiguous() && tags.size(0) > 0 && tags.size(1) > 0 &&
+          tags.size(1) <= kKvHbmMaxWays,
+      "KV HBM direct tags must be contiguous int64 data with 1 to 32 ways");
+  TORCH_CHECK(
+      lru.sizes() == tags.sizes() && lru.scalar_type() == at::kLong &&
+          lru.is_contiguous(),
+      "KV HBM direct LRU data must match the tags");
+  TORCH_CHECK(
+      cache_rows.dim() == 2 && cache_rows.scalar_type() == at::kByte &&
+          cache_rows.is_contiguous() && cache_rows.size(0) == tags.numel() &&
+          cache_rows.size(1) == kKvDirectRowBytes &&
+          reinterpret_cast<uintptr_t>(cache_rows.const_data_ptr<uint8_t>()) %
+                  sizeof(uint4) ==
+              0,
+      "KV HBM direct rows must be 16-byte-aligned contiguous uint8 80-byte rows");
+  TORCH_CHECK(
+      status_host.is_cpu() && status_host.dim() == 1 &&
+          status_host.scalar_type() == at::kLong &&
+          status_host.is_contiguous() &&
+          status_host.numel() >= kKvMappedHeader &&
+          status_device.device() == keys.device() && status_device.dim() == 1 &&
+          status_device.scalar_type() == at::kLong &&
+          status_device.is_contiguous() &&
+          status_device.numel() == status_host.numel(),
+      "KV HBM mapped status must be contiguous CPU and device int64 views of "
+      "one mapped buffer of at least 3 words, on the keys' device");
+  auto* mapped = status_host.data_ptr<int64_t>();
+  TORCH_CHECK(
+      sequence > 0 &&
+          __atomic_load_n(mapped + kKvMappedSequence, __ATOMIC_ACQUIRE) !=
+              sequence,
+      "KV HBM mapped status sequence ",
+      sequence,
+      " must be positive and not yet published there");
+  CUDA_DEVICE_GUARD(keys);
+  const auto num_keys = keys.numel();
+  auto output_rows =
+      at::empty({num_keys, kKvDirectRowBytes}, cache_rows.options());
+  auto miss_slots = at::empty({num_keys}, keys.options().dtype(at::kInt));
+  if (num_keys == 0) {
+    return {
+        output_rows,
+        at::empty({0}, keys.options()),
+        at::empty({0}, at::kLong),
+        miss_slots,
+        at::empty({0}, keys.options().dtype(at::kInt)),
+        0,
+        kKvHbmCacheMappedFromBuffer};
+  }
+  int64_t table_capacity = 1;
+  while (table_capacity < 2 * num_keys) {
+    table_capacity *= 2;
+  }
+  const auto probe_blocks = std::min<int64_t>(
+      div_round_up(num_keys, kKvDirectThreads / kWarpSizeHost()),
+      get_max_thread_blocks_for_cache_kernels_());
+  constexpr int64_t kMaxScratchBytes = 128 * 1024 * 1024;
+  TORCH_CHECK(
+      8 * table_capacity + 12 * num_keys + 4 * probe_blocks + 8 <=
+          kMaxScratchBytes,
+      "KV HBM direct workspace exceeds 128 MiB");
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  auto miss_keys = at::empty({num_keys}, keys.options());
+  auto miss_table =
+      at::full({table_capacity}, -1, keys.options().dtype(at::kInt));
+  auto miss_rank = at::empty({table_capacity}, keys.options().dtype(at::kInt));
+  auto block_hits = at::empty({probe_blocks}, keys.options().dtype(at::kInt));
+  auto status = at::zeros({2}, keys.options().dtype(at::kInt));
+  FBGEMM_LAUNCH_KERNEL(
+      kv_hbm_cache_direct_probe_kernel,
+      dim3(probe_blocks),
+      dim3(kKvDirectThreads),
+      0,
+      stream,
+      keys.const_data_ptr<int64_t>(),
+      tags.const_data_ptr<int64_t>(),
+      cache_rows.const_data_ptr<uint8_t>(),
+      lru.data_ptr<int64_t>(),
+      output_rows.data_ptr<uint8_t>(),
+      miss_table.data_ptr<int32_t>(),
+      miss_slots.data_ptr<int32_t>(),
+      block_hits.data_ptr<int32_t>(),
+      num_keys,
+      tags.size(0),
+      tags.size(1),
+      table_capacity - 1,
+      tick);
+  const auto compact_blocks = std::min<int64_t>(
+      div_round_up(table_capacity, kKvDirectThreads),
+      get_max_thread_blocks_for_cache_kernels_());
+  FBGEMM_LAUNCH_KERNEL(
+      kv_hbm_cache_direct_compact_ranked_kernel,
+      dim3(compact_blocks),
+      dim3(kKvDirectThreads),
+      0,
+      stream,
+      keys.const_data_ptr<int64_t>(),
+      miss_table.const_data_ptr<int32_t>(),
+      block_hits.const_data_ptr<int32_t>(),
+      miss_keys.data_ptr<int64_t>(),
+      miss_rank.data_ptr<int32_t>(),
+      status.data_ptr<int32_t>(),
+      table_capacity,
+      probe_blocks);
+  const auto capacity = status_host.numel() - kKvMappedHeader;
+  FBGEMM_LAUNCH_KERNEL(
+      kv_hbm_cache_direct_publish_kernel,
+      dim3(1),
+      dim3(kKvDirectThreads),
+      0,
+      stream,
+      miss_keys.const_data_ptr<int64_t>(),
+      status.const_data_ptr<int32_t>(),
+      status_device.data_ptr<int64_t>(),
+      capacity,
+      sequence);
+  // The publish kernel runs after the probe kernel, the only one on the cache
+  // tensors, so the poll returns only after that kernel, as a stream sync
+  // would.
+  const bool published = kv_hbm_wait_for_mapped_sequence(
+      mapped + kKvMappedSequence, sequence, stream);
+  int64_t hits = published ? mapped[kKvMappedHits] : 0;
+  int64_t misses = published ? mapped[kKvMappedMisses] : -1;
+  if (misses < 0 || misses > num_keys) {
+    // Not published as the publish kernel writes it, e.g. through views of
+    // different buffers: the status and miss keys are copied from the device,
+    // as kv_hbm_cache_lookup_direct_cuda copies its status. The copies wait for
+    // the stream.
+    const auto observed = status.to(at::kCPU);
+    hits = observed.const_data_ptr<int32_t>()[0];
+    misses = observed.const_data_ptr<int32_t>()[1];
+    TORCH_CHECK(
+        misses >= 0 && misses <= num_keys,
+        "KV HBM direct lookup found ",
+        misses,
+        " misses of ",
+        num_keys,
+        " keys");
+    miss_keys = miss_keys.narrow(0, 0, misses);
+    return {
+        output_rows,
+        miss_keys,
+        miss_keys.to(at::kCPU),
+        miss_slots,
+        miss_rank,
+        hits,
+        kKvHbmCacheMappedStatusCopied};
+  }
+  miss_keys = miss_keys.narrow(0, 0, misses);
+  if (misses > capacity) {
+    return {
+        output_rows,
+        miss_keys,
+        miss_keys.to(at::kCPU),
+        miss_slots,
+        miss_rank,
+        hits,
+        kKvHbmCacheMappedKeysCopied};
+  }
+  auto miss_keys_cpu = at::empty({misses}, at::kLong);
+  if (misses > 0) {
+    std::memcpy(
+        miss_keys_cpu.data_ptr<int64_t>(),
+        mapped + kKvMappedHeader,
+        misses * sizeof(int64_t));
+  }
+  return {
+      output_rows,
+      miss_keys,
+      miss_keys_cpu,
+      miss_slots,
+      miss_rank,
+      hits,
+      kKvHbmCacheMappedFromBuffer};
 }
 
 namespace {
@@ -975,6 +1326,376 @@ DLL_PUBLIC Tensor kv_hbm_cache_pad_output_cuda(
 
 namespace {
 
+struct KvHostFlagWait {
+  Tensor ready;
+  int64_t timeout_ms;
+  std::chrono::steady_clock::time_point queued;
+  // timeout_ms after the wait was queued, so a host function that starts late,
+  // e.g. behind another stream's, does not wait the whole timeout again.
+  std::chrono::steady_clock::time_point deadline;
+  // One int64 that a timeout adds 1 to; undefined when the caller passed none.
+  Tensor timeouts;
+  // [waits, queue us, spin us] totals the host function adds to; undefined
+  // when the caller passed none.
+  Tensor timing;
+};
+
+// Whether the stream still waits on a flag of this value: an unset flag may yet
+// be set or time out, and a publishing one is set once its rows are written.
+bool kv_host_flag_pending(int32_t value) {
+  return value == kKvHbmCacheHostFlagUnset ||
+      value == kKvHbmCacheHostFlagPublishing;
+}
+
+// Adds one wait, the microseconds from queueing it to `started`, and the
+// microseconds from `started` until now, to `wait.timing`.
+void kv_host_flag_add_timing(
+    const KvHostFlagWait& wait,
+    std::chrono::steady_clock::time_point started) {
+  const auto micros = [](std::chrono::steady_clock::duration elapsed) {
+    return static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+  };
+  auto* totals = wait.timing.data_ptr<int64_t>();
+  __atomic_fetch_add(totals, int64_t{1}, __ATOMIC_RELAXED);
+  __atomic_fetch_add(
+      totals + 1, micros(started - wait.queued), __ATOMIC_RELAXED);
+  __atomic_fetch_add(
+      totals + 2,
+      micros(std::chrono::steady_clock::now() - started),
+      __ATOMIC_RELAXED);
+}
+
+// Whether a timed-out or failed wait may log: at most once every 10 s per
+// process.
+bool kv_host_flag_timeout_log_due() {
+  static std::atomic<int64_t> next_log_ms{0};
+  const int64_t now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  auto next = next_log_ms.load(std::memory_order_relaxed);
+  return now_ms >= next &&
+      next_log_ms.compare_exchange_strong(next, now_ms + 10000);
+}
+
+// A host function runs on a CUDA runtime thread, so this one makes no CUDA call
+// and throws nothing. The flag, the timeout counter and the timing totals are
+// not pinned, so dropping what may be the last references to them frees
+// ordinary host memory. Past the deadline only an unset flag times out: a
+// publishing one is waited for until it is set.
+void kv_hbm_cache_wait_host_flag_fn(void* user_data) noexcept {
+  const std::unique_ptr<KvHostFlagWait> wait(
+      static_cast<KvHostFlagWait*>(user_data));
+  try {
+    const bool timed = wait->timing.defined();
+    const auto started =
+        timed ? std::chrono::steady_clock::now() : wait->queued;
+    auto* flag = wait->ready.data_ptr<int32_t>();
+    for (int64_t polls = 0;
+         kv_host_flag_pending(__atomic_load_n(flag, __ATOMIC_ACQUIRE));
+         ++polls) {
+      auto unset = kKvHbmCacheHostFlagUnset;
+      if (std::chrono::steady_clock::now() >= wait->deadline &&
+          __atomic_compare_exchange_n(
+              flag,
+              &unset,
+              kKvHbmCacheHostFlagTimedOut,
+              /*weak=*/false,
+              __ATOMIC_ACQ_REL,
+              __ATOMIC_ACQUIRE)) {
+        if (wait->timeouts.defined()) {
+          __atomic_fetch_add(
+              wait->timeouts.data_ptr<int64_t>(), int64_t{1}, __ATOMIC_RELAXED);
+        }
+        if (kv_host_flag_timeout_log_due()) {
+          LOG(ERROR) << "KV HBM host flag still unset " << wait->timeout_ms
+                     << " ms after its wait was queued; its stream runs on";
+        }
+        break;
+      }
+      if (polls < 64) {
+        std::this_thread::yield();
+      } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(10));
+      }
+    }
+    if (timed) {
+      kv_host_flag_add_timing(*wait, started);
+    }
+  } catch (...) {
+    if (kv_host_flag_timeout_log_due()) {
+      LOG(ERROR) << "KV HBM host flag wait failed; its stream runs on";
+    }
+  }
+}
+
+} // namespace
+
+DLL_PUBLIC void kv_hbm_cache_wait_host_flag_cuda(
+    const Tensor& ready,
+    const Tensor& device_anchor,
+    int64_t timeout_ms,
+    const std::optional<Tensor>& timeouts,
+    const std::optional<Tensor>& timing) {
+  TORCH_CHECK(
+      device_anchor.is_cuda(), "KV HBM host flag waits need a CUDA anchor");
+  TORCH_CHECK(
+      ready.is_cpu() && ready.scalar_type() == at::kInt && ready.numel() == 1 &&
+          !ready.is_pinned(),
+      "KV HBM host flag must be one int32 in unpinned CPU memory: its host "
+      "function may free it, and freeing pinned memory calls CUDA");
+  TORCH_CHECK(
+      !timeouts.has_value() ||
+          (timeouts->is_cpu() && timeouts->scalar_type() == at::kLong &&
+           timeouts->numel() == 1 && !timeouts->is_pinned()),
+      "KV HBM host flag timeout counter must be one int64 in unpinned CPU "
+      "memory: its host function may free it");
+  TORCH_CHECK(
+      !timing.has_value() ||
+          (timing->is_cpu() && timing->scalar_type() == at::kLong &&
+           timing->numel() == 3 && timing->is_contiguous() &&
+           !timing->is_pinned()),
+      "KV HBM host flag timing must be three contiguous int64 in unpinned CPU "
+      "memory: its host function may free it");
+  TORCH_CHECK(timeout_ms > 0, "KV HBM host flag timeout must be positive");
+  CUDA_DEVICE_GUARD(device_anchor);
+  const auto queued = std::chrono::steady_clock::now();
+  auto wait = std::make_unique<KvHostFlagWait>(KvHostFlagWait{
+      ready,
+      timeout_ms,
+      queued,
+      queued + std::chrono::milliseconds(timeout_ms),
+      timeouts.value_or(Tensor()),
+      timing.value_or(Tensor())});
+  AT_CUDA_CHECK(cudaLaunchHostFunc(
+      at::cuda::getCurrentCUDAStream(),
+      kv_hbm_cache_wait_host_flag_fn,
+      wait.get()));
+  // The host function frees it.
+  static_cast<void>(wait.release());
+}
+
+DLL_PUBLIC std::vector<int64_t> kv_hbm_cache_private_stream_cuda(
+    const Tensor& device_anchor) {
+  TORCH_CHECK(
+      device_anchor.is_cuda(), "KV HBM private streams need a CUDA anchor");
+  const auto index = device_anchor.get_device();
+  TORCH_CHECK(index >= 0 && index < C10_COMPILE_TIME_MAX_GPUS);
+  static std::mutex mutex;
+  // Never destroyed: their users may queue work on them until exit.
+  static std::array<cudaStream_t, C10_COMPILE_TIME_MAX_GPUS> streams{};
+  cudaStream_t stream = nullptr;
+  {
+    std::scoped_lock lock(mutex);
+    if (streams[index] == nullptr) {
+      CUDA_DEVICE_GUARD(device_anchor);
+      cudaStream_t created = nullptr;
+      AT_CUDA_CHECK(cudaStreamCreateWithFlags(&created, cudaStreamNonBlocking));
+      streams[index] = created;
+    }
+    stream = streams[index];
+  }
+  const auto packed = c10::cuda::getStreamFromExternal(stream, index).pack3();
+  return {
+      packed.stream_id,
+      packed.device_index,
+      static_cast<int64_t>(packed.device_type)};
+}
+
+DLL_PUBLIC std::tuple<Tensor, Tensor> kv_hbm_cache_mapped_rows_cuda(
+    int64_t rows,
+    int64_t row_bytes,
+    const Tensor& device_anchor) {
+  TORCH_CHECK(device_anchor.is_cuda(), "KV HBM mapped rows need a CUDA anchor");
+  TORCH_CHECK(
+      rows > 0 && row_bytes > 0 &&
+          rows <= std::numeric_limits<int64_t>::max() / row_bytes,
+      "KV HBM mapped rows need a positive row count and row width");
+  CUDA_DEVICE_GUARD(device_anchor);
+  void* host = nullptr;
+  AT_CUDA_CHECK(cudaHostAlloc(
+      &host, static_cast<size_t>(rows * row_bytes), cudaHostAllocMapped));
+  // Freed with the last view of it.
+  const std::shared_ptr<void> memory(
+      host, [](void* pointer) { C10_CUDA_CHECK_WARN(cudaFreeHost(pointer)); });
+  void* device = nullptr;
+  AT_CUDA_CHECK(cudaHostGetDevicePointer(&device, host, 0));
+  const auto view = [&](void* data, const at::TensorOptions& options) {
+    return at::from_blob(
+        data,
+        {rows, row_bytes},
+        [memory](void*) {},
+        options.dtype(at::kByte),
+        options.device());
+  };
+  return {
+      view(host, at::TensorOptions(at::kCPU)),
+      view(device, device_anchor.options())};
+}
+
+namespace {
+
+// Bytes of a kv_hbm_cache_wait_value flag allocation: an HSA signal value on
+// ROCm, whose low 4 bytes are the flag.
+constexpr size_t kKvWaitValueFlagBytes = 8;
+// kv_hbm_cache_wait_value releases its stream once the flag is at least this.
+constexpr uint32_t kKvWaitValueReleased = 1;
+
+#ifdef USE_ROCM
+// Whether HIP evaluates stream waits on memory values in the command processor
+// (an AQL barrier-value packet) rather than in a one-wave blit kernel that
+// polls the value: GPU_STREAMOPS_CP_WAIT, which HIP reads at startup and parses
+// this way (rocclr/utils/flags.cpp). The environment may have changed since
+// HIP read it, so only the log line of kv_hbm_cache_wait_value_flag_cuda reads
+// it.
+bool kv_hip_stream_waits_in_cp() {
+  const char* value = std::getenv("GPU_STREAMOPS_CP_WAIT");
+  return value != nullptr &&
+      (std::strcmp(value, "true") == 0 || std::atoi(value) != 0);
+}
+#else
+using KvStreamWaitValue32 =
+    CUresult (*)(CUstream, CUdeviceptr, cuuint32_t, unsigned int);
+
+// The driver's cuStreamWaitValue32 of CUDA 12.0, or nullptr when the driver
+// has none. Looked up through the runtime, as c10/cuda/driver_api.cpp does, so
+// fbgemm does not link the driver library.
+KvStreamWaitValue32 kv_stream_wait_value32() {
+  static const auto function = []() -> KvStreamWaitValue32 {
+    void* symbol = nullptr;
+    cudaDriverEntryPointQueryResult found{};
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12050
+    const auto status = cudaGetDriverEntryPointByVersion(
+        "cuStreamWaitValue32", &symbol, 12000, cudaEnableDefault, &found);
+#else
+    const auto status = cudaGetDriverEntryPoint(
+        "cuStreamWaitValue32", &symbol, cudaEnableDefault, &found);
+#endif
+    if (status == cudaSuccess && found == cudaDriverEntryPointSuccess &&
+        symbol != nullptr) {
+      return reinterpret_cast<KvStreamWaitValue32>(symbol);
+    }
+    // Leaves no error of the failed lookup for the next CUDA check.
+    static_cast<void>(cudaGetLastError());
+    return nullptr;
+  }();
+  return function;
+}
+#endif
+
+} // namespace
+
+DLL_PUBLIC std::tuple<Tensor, Tensor> kv_hbm_cache_wait_value_flag_cuda(
+    const Tensor& device_anchor) {
+  TORCH_CHECK(
+      device_anchor.is_cuda(), "KV HBM wait-value flags need a CUDA anchor");
+  CUDA_DEVICE_GUARD(device_anchor);
+  void* host = nullptr;
+  void* device = nullptr;
+  std::shared_ptr<void> memory;
+#ifdef USE_ROCM
+  // With GPU_STREAMOPS_CP_WAIT=1, HIP sends barrier-value packets for these
+  // waits without checking the GPU, and only these GPUs take them
+  // (rocclr/device/rocm/rocsettings.cpp). The check does not depend on the
+  // environment, which may differ from what HIP read at startup.
+  const std::string arch =
+      at::cuda::getDeviceProperties(device_anchor.get_device())->gcnArchName;
+  TORCH_CHECK(
+      arch.rfind("gfx90a", 0) == 0 || arch.rfind("gfx940", 0) == 0 ||
+          arch.rfind("gfx941", 0) == 0 || arch.rfind("gfx942", 0) == 0 ||
+          arch.rfind("gfx950", 0) == 0,
+      "KV HBM wait-value flags need a GPU that takes AQL barrier-value "
+      "packets (gfx90a, gfx940, gfx941, gfx942, gfx950), which ",
+      arch,
+      " is not");
+  // The value of an HSA signal that ROCr created for HIP as a GPU-only default
+  // signal, in fine-grained host memory, which the host may access with
+  // atomics. With GPU_STREAMOPS_CP_WAIT=1, hipStreamWaitValue32 takes no other
+  // memory.
+  AT_CUDA_CHECK(hipExtMallocWithFlags(
+      &host, kKvWaitValueFlagBytes, hipMallocSignalMemory));
+  memory.reset(
+      host, [](void* pointer) { C10_CUDA_CHECK_WARN(hipFree(pointer)); });
+  // Signals start at 1.
+  __atomic_store_n(static_cast<int64_t*>(host), int64_t{0}, __ATOMIC_RELEASE);
+  device = host;
+  static std::once_flag logged;
+  std::call_once(logged, [] {
+    if (kv_hip_stream_waits_in_cp()) {
+      LOG(INFO) << "KV HBM wait-value flags: GPU_STREAMOPS_CP_WAIT is set, so "
+                << "streams wait on them in AQL barrier-value packets";
+    } else {
+      LOG(WARNING)
+          << "KV HBM wait-value flags: GPU_STREAMOPS_CP_WAIT is not "
+          << "set, so each wait on one is a dispatch of a one-wave HIP "
+          << "kernel that polls it and stays resident until it is set, "
+          << "which rocprofiler-sdk counts against its 16 dispatch "
+          << "slots; set GPU_STREAMOPS_CP_WAIT=1 for barrier-value "
+          << "packets, which it does not count";
+    }
+  });
+#else
+  TORCH_CHECK(
+      kv_stream_wait_value32() != nullptr,
+      "KV HBM wait-value flags need cuStreamWaitValue32, which the CUDA driver "
+      "does not have");
+  AT_CUDA_CHECK(
+      cudaHostAlloc(&host, kKvWaitValueFlagBytes, cudaHostAllocMapped));
+  memory.reset(
+      host, [](void* pointer) { C10_CUDA_CHECK_WARN(cudaFreeHost(pointer)); });
+  std::memset(host, 0, kKvWaitValueFlagBytes);
+  AT_CUDA_CHECK(cudaHostGetDevicePointer(&device, host, 0));
+#endif
+  // Freed with the last view of it.
+  const auto view = [&](void* data, const at::TensorOptions& options) {
+    return at::from_blob(
+        data,
+        {1},
+        [memory](void*) {},
+        options.dtype(at::kInt),
+        options.device());
+  };
+  return {
+      view(host, at::TensorOptions(at::kCPU)),
+      view(device, device_anchor.options())};
+}
+
+DLL_PUBLIC void kv_hbm_cache_wait_value_cuda(const Tensor& flag) {
+  TORCH_CHECK(
+      flag.is_cuda() && flag.scalar_type() == at::kInt && flag.numel() == 1,
+      "KV HBM wait-value flag must be the device view of a flag from "
+      "kv_hbm_cache_wait_value_flag");
+  CUDA_DEVICE_GUARD(flag);
+  const auto stream = at::cuda::getCurrentCUDAStream();
+#ifdef USE_ROCM
+  AT_CUDA_CHECK(hipStreamWaitValue32(
+      stream,
+      flag.data_ptr(),
+      kKvWaitValueReleased,
+      hipStreamWaitValueGte,
+      0xFFFFFFFFu));
+#else
+  const auto wait_value = kv_stream_wait_value32();
+  TORCH_CHECK(
+      wait_value != nullptr,
+      "KV HBM wait-value waits need cuStreamWaitValue32, which the CUDA "
+      "driver does not have");
+  // A cyclic greater-or-equal: (int32_t)(flag - 1) >= 0.
+  const auto result = wait_value(
+      stream.stream(),
+      reinterpret_cast<CUdeviceptr>(flag.data_ptr()),
+      kKvWaitValueReleased,
+      CU_STREAM_WAIT_VALUE_GEQ);
+  TORCH_CHECK(
+      result == CUDA_SUCCESS,
+      "cuStreamWaitValue32 failed with CUresult ",
+      static_cast<int>(result));
+#endif
+}
+
+namespace {
+
 std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(
     const Tensor& keys,
     const Tensor& input_rows,
@@ -990,7 +1711,8 @@ std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(
     const Tensor* miss_rank,
     const Tensor* output_rows,
     int64_t tick,
-    int64_t generation) {
+    int64_t generation,
+    int64_t min_fused_keys) {
   TENSORS_ON_SAME_CUDA_GPU_IF_NOT_OPTIONAL(
       keys,
       input_rows,
@@ -1037,14 +1759,13 @@ std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(
   if (generation <= 0 || generation > std::numeric_limits<int64_t>::max() / 2) {
     return {0, 0, false, false, true, false};
   }
-#ifdef USE_ROCM
-  return {0, 0, false, false, false, true};
-#endif
   if (assoc > kKvHbmMaxWays || num_keys > std::numeric_limits<int32_t>::max() ||
       num_sets > std::numeric_limits<int32_t>::max()) {
     return {0, 0, false, false, false, true};
   }
-  if (num_keys <= kKvAdmitMinFusedKeys) {
+  // Admissions of at most min_fused_keys keys, or with at most that many
+  // absent keys, are left to the caller's host path.
+  if (num_keys <= min_fused_keys) {
     return {0, 0, true, false, false, false};
   }
   TORCH_CHECK(
@@ -1071,7 +1792,7 @@ std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(
   FBGEMM_LAUNCH_KERNEL(
       kv_hbm_cache_admission_probe_kernel,
       probe_blocks,
-      dim3(32, kKvAdmitWarps),
+      dim3(kWarpSizeHost(), kKvAdmitWarps),
       0,
       stream,
       keys.const_data_ptr<int64_t>(),
@@ -1098,7 +1819,7 @@ std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(
   if (absent == 0 && !direct) {
     return {0, 0, false, false, false, false};
   }
-  if (absent > 0 && absent <= kKvAdmitMinFusedKeys) {
+  if (absent > 0 && absent <= min_fused_keys) {
     return {0, 0, true, false, false, false};
   }
   if (result[kKvAdmitOverflow]) {
@@ -1186,7 +1907,8 @@ kv_hbm_cache_admit_cuda(
     const Tensor& next,
     const Tensor& touched,
     int64_t tick,
-    int64_t generation) {
+    int64_t generation,
+    int64_t min_fused_keys) {
   return kv_hbm_cache_admit_impl(
       keys,
       input_rows,
@@ -1202,7 +1924,8 @@ kv_hbm_cache_admit_cuda(
       nullptr,
       nullptr,
       tick,
-      generation);
+      generation,
+      min_fused_keys);
 }
 
 DLL_PUBLIC std::tuple<int64_t, int64_t, bool, bool, bool, bool>
@@ -1221,7 +1944,8 @@ kv_hbm_cache_admit_direct_cuda(
     const Tensor& miss_rank,
     const Tensor& output_rows,
     int64_t tick,
-    int64_t generation) {
+    int64_t generation,
+    int64_t min_fused_keys) {
   return kv_hbm_cache_admit_impl(
       keys,
       input_rows,
@@ -1237,7 +1961,8 @@ kv_hbm_cache_admit_direct_cuda(
       &miss_rank,
       &output_rows,
       tick,
-      generation);
+      generation,
+      min_fused_keys);
 }
 
 DLL_PUBLIC int64_t host_lxu_cache_slot(int64_t h_in, int64_t C) {

@@ -8,9 +8,19 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <functional>
+#include <mutex>
+#include <new>
 #include <optional>
+#include <set>
+#include <stdexcept>
+#include <thread>
+#include <vector>
 
+#include "fbgemm_gpu/utils/embedding_cpu_thread_pool.h"
 #include "fbgemm_gpu/utils/embedding_cpu_threading.h"
 
 using fbgemm_gpu::calculate_num_threads;
@@ -267,4 +277,181 @@ TEST(EmbeddingEnvBoolTest, UnrecognisedBagParallelismValueIsTakenOnce) {
   EXPECT_STREQ(take_unrecognized_bag_parallelism_value(), "enable");
   EXPECT_EQ(take_unrecognized_bag_parallelism_value(), nullptr);
   unsetenv("FBGEMM_TBE_BAG_PARALLELISM");
+}
+
+// ---------------------------------------------------------------------------
+// Shared thread pool (parallel_for_items)
+// ---------------------------------------------------------------------------
+
+using fbgemm_gpu::parallel_for_items;
+using TbeThreadPool = c10::ThreadPool;
+
+TEST(EmbeddingThreadPoolTest, RunsEveryItemExactlyOnce) {
+  TbeThreadPool pool(3);
+  for (int threads : {1, 2, 4, 16}) {
+    for (int64_t n : {0, 1, 2, 7, 1000}) {
+      std::vector<std::atomic<int>> runs(n);
+      parallel_for_items(pool, n, threads, [&](int64_t i) { ++runs[i]; });
+      for (int64_t i = 0; i < n; ++i) {
+        EXPECT_EQ(runs[i].load(), 1)
+            << "item " << i << " n=" << n << " threads=" << threads;
+      }
+    }
+  }
+}
+
+TEST(EmbeddingThreadPoolTest, PoolWorkersShareTheItems) {
+  TbeThreadPool pool(3);
+  std::mutex mu;
+  std::set<std::thread::id> ids;
+  std::atomic<bool> second_thread_seen{false};
+  parallel_for_items(pool, 64, 4, [&](int64_t i) {
+    {
+      std::scoped_lock lock(mu);
+      ids.insert(std::this_thread::get_id());
+      if (ids.size() > 1) {
+        second_thread_seen = true;
+      }
+    }
+    // Hold the first item until a helper starts, bounded so a broken pool
+    // fails the assertion below instead of hanging.
+    if (i == 0) {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (!second_thread_seen &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+    }
+  });
+  EXPECT_GT(ids.size(), 1u);
+}
+
+TEST(EmbeddingThreadPoolTest, NoWorkersRunsSeriallyOnCaller) {
+  TbeThreadPool pool(0);
+  const auto caller = std::this_thread::get_id();
+  int64_t expected = 0;
+  parallel_for_items(pool, 100, 8, [&](int64_t i) {
+    EXPECT_EQ(std::this_thread::get_id(), caller);
+    EXPECT_EQ(i, expected++);
+  });
+  EXPECT_EQ(expected, 100);
+}
+
+TEST(EmbeddingThreadPoolTest, RethrowsAfterEveryItemRan) {
+  TbeThreadPool pool(3);
+  std::atomic<int> ran{0};
+  EXPECT_THROW(
+      parallel_for_items(
+          pool,
+          200,
+          4,
+          [&](int64_t i) {
+            ++ran;
+            if (i % 50 == 3) {
+              throw std::runtime_error("boom");
+            }
+          }),
+      std::runtime_error);
+  EXPECT_EQ(ran.load(), 200);
+}
+
+TEST(EmbeddingThreadPoolTest, WrapWorkerRunsOnlyOnPoolWorkers) {
+  TbeThreadPool pool(3);
+  const auto caller = std::this_thread::get_id();
+  thread_local bool wrapped = false;
+  std::atomic<int> wraps{0};
+  parallel_for_items(
+      pool,
+      500,
+      4,
+      [&](int64_t) {
+        EXPECT_EQ(wrapped, std::this_thread::get_id() != caller);
+        std::this_thread::sleep_for(std::chrono::microseconds(10));
+      },
+      [&](const auto& body) {
+        ++wraps;
+        wrapped = true;
+        body();
+        wrapped = false;
+      });
+  EXPECT_LE(wraps.load(), 3);
+}
+
+TEST(EmbeddingThreadPoolTest, ThrowingWrapFailsTheCallWithoutHanging) {
+  TbeThreadPool pool(3);
+  for (int rep = 0; rep < 20; ++rep) {
+    EXPECT_THROW(
+        parallel_for_items(
+            pool,
+            1000,
+            4,
+            [](int64_t) {
+              std::this_thread::sleep_for(std::chrono::microseconds(5));
+            },
+            [](const auto&) { throw std::runtime_error("wrap"); }),
+        std::runtime_error);
+  }
+}
+
+// Enqueues the first helper, then fails the way a std::function allocation can.
+class FailsAfterFirstRunPool : public TbeThreadPool {
+ public:
+  using TbeThreadPool::TbeThreadPool;
+
+  void run(std::function<void()> func) override {
+    if (runs_++ > 0) {
+      throw std::bad_alloc();
+    }
+    TbeThreadPool::run(std::move(func));
+  }
+
+ private:
+  std::atomic<int> runs_{0};
+};
+
+TEST(EmbeddingThreadPoolTest, FailedEnqueueRunsEveryItemBeforeThrowing) {
+  FailsAfterFirstRunPool pool(3);
+  std::vector<std::atomic<int>> runs(1000);
+  EXPECT_THROW(
+      parallel_for_items(pool, 1000, 4, [&](int64_t i) { ++runs[i]; }),
+      std::bad_alloc);
+  for (size_t i = 0; i < runs.size(); ++i) {
+    EXPECT_EQ(runs[i].load(), 1) << "item " << i;
+  }
+}
+
+// The production shape: many request threads calling at once into a pool much
+// smaller than their combined fan-out. Every call must complete with every
+// item run once, including when helpers dequeue after their call returned.
+TEST(EmbeddingThreadPoolTest, ManyConcurrentCallersShareASmallPool) {
+  TbeThreadPool pool(2);
+  constexpr int kCallers = 32;
+  constexpr int kCallsPerCaller = 200;
+  std::atomic<int64_t> total{0};
+  std::vector<std::thread> callers;
+  callers.reserve(kCallers);
+  for (int c = 0; c < kCallers; ++c) {
+    callers.emplace_back([&, c] {
+      for (int call = 0; call < kCallsPerCaller; ++call) {
+        const int64_t n = 1 + (c + call) % 17;
+        std::vector<int> runs(n, 0);
+        parallel_for_items(pool, n, 8, [&](int64_t i) { ++runs[i]; });
+        for (int64_t i = 0; i < n; ++i) {
+          ASSERT_EQ(runs[i], 1);
+        }
+        total += n;
+      }
+    });
+  }
+  for (auto& t : callers) {
+    t.join();
+  }
+  int64_t expected = 0;
+  for (int c = 0; c < kCallers; ++c) {
+    for (int call = 0; call < kCallsPerCaller; ++call) {
+      expected += 1 + (c + call) % 17;
+    }
+  }
+  EXPECT_EQ(total.load(), expected);
 }

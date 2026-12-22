@@ -20,10 +20,23 @@
 
 DECLARE_int64(dram_kv_embedding_num_shards);
 DECLARE_bool(kv_embedding_async_get_set);
+DECLARE_bool(kv_hbm_cache_lookup_phase_timing);
 DECLARE_bool(kv_hbm_cache_invalidate_dropped_keys_only);
 DECLARE_bool(kv_hbm_cache_direct_output);
+DECLARE_bool(kv_hbm_cache_rocm_fast_paths);
+DECLARE_int32(kv_hbm_cache_min_fused_admission_keys);
+DECLARE_int64(kv_hbm_cache_direct_max_keys);
+DECLARE_bool(kv_hbm_cache_skip_redundant_syncs);
 DECLARE_bool(kv_hbm_cache_admit_zero_rows);
 DECLARE_bool(kv_hbm_cache_sweep_absent_off_lock);
+DECLARE_int32(kv_hbm_cache_async_fetch_threads);
+DECLARE_int32(kv_hbm_cache_async_fetch_timeout_ms);
+DECLARE_bool(kv_hbm_cache_hostfn_timing);
+DECLARE_bool(kv_hbm_cache_async_zero_copy_rows);
+DECLARE_int64(kv_hbm_cache_async_zero_copy_max_rows);
+DECLARE_bool(kv_hbm_cache_direct_mapped_status);
+DECLARE_int64(kv_hbm_cache_direct_mapped_status_max_misses);
+DECLARE_bool(kv_hbm_cache_async_fetch_wait_value);
 
 namespace fbgemm_gpu {
 
@@ -46,7 +59,17 @@ struct KVLookupCoverage {
 // lands, at most about once a second per device. CUDA lookups compute the
 // device counts on a sample of calls, scaled to estimate the totals. The fb303
 // counter fbgemm.kv_hbm_cache.disabled_backends counts KV backends with HBM
-// caches whose caches are disabled.
+// caches whose caches are disabled. With --kv_hbm_cache_async_fetch_threads
+// the fb303 sums fbgemm.kv_hbm_cache.<device>.async_fetch_errors and
+// .async_fetch_timeouts count the asynchronous miss reads that failed and the
+// streams that stopped waiting for one, both of which served zero rows for
+// the misses, and .direct_capacity_fallbacks the direct lookups that read
+// their misses synchronously because their cache already ran 4. With
+// --kv_hbm_cache_hostfn_timing the fb303 sums
+// fbgemm.kv_hbm_cache.<device>.async_hostfn_waits, .async_hostfn_queue_us and
+// .async_hostfn_spin_us count the host functions in which the streams wait for
+// those reads, the microseconds each started after it was queued, and the
+// microseconds each then held its stream, as each read finishes.
 // Blocks until every device count so far has been exported.
 void flush_kv_lookup_coverage();
 
@@ -62,6 +85,26 @@ void set_kv_hbm_cache_serve_during_publish(bool enabled);
 // copied the cache tags and released the cache lock, and between the chunks of
 // a dropped-key invalidation; empty clears it.
 void set_kv_hbm_cache_sweep_hook_for_testing(std::function<void()> hook);
+
+// Tests only: runs on a lookup's thread right after it queued the stream wait
+// for an asynchronous miss read (--kv_hbm_cache_async_fetch_threads); empty
+// clears it.
+void set_kv_hbm_cache_async_fetch_hook_for_testing(std::function<void()> hook);
+
+// Tests only: the read and the admission pools of asynchronous miss reads
+// reject that many of their next tasks, as when allocating a task fails.
+void set_kv_hbm_cache_async_pool_rejections_for_testing(
+    int read,
+    int admission);
+
+// Tests only: whether asynchronous miss reads whose admission the admission
+// pool rejected on a read thread wait for a lookup to admit them.
+bool kv_hbm_cache_async_orphans_pending_for_testing();
+
+// Tests only: deadlines of wait-value flags
+// (--kv_hbm_cache_async_fetch_wait_value) that are neither cancelled nor
+// past; 0 if the deadline thread cannot start.
+int64_t kv_hbm_cache_wait_value_deadlines_for_testing();
 
 // Tests only: keys a dropped-key invalidation probes per cache lock (64Ki by
 // default).
@@ -232,6 +275,37 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   // [direct calls, sorted miss keys, unsupported fallbacks, capacity
   // fallbacks].
   std::vector<int64_t> get_hbm_cache_direct_output_stats();
+
+  // [direct lookups that handed their status to the host through the mapped
+  // status buffer of this wrapper's HBM cache, those of them that copied their
+  // miss keys from the device because they did not fit or the buffer held no
+  // valid status, direct lookups that copied their status because the cache
+  // had no buffer] with --kv_hbm_cache_direct_mapped_status.
+  std::vector<int64_t> get_hbm_cache_direct_mapped_status_stats();
+
+  // [miss reads, failed reads, timed-out reads, admissions, failed
+  // admissions, finished reads] of the asynchronous miss reads
+  // (--kv_hbm_cache_async_fetch_threads) of this wrapper's HBM cache. A read
+  // times out when its stream stops waiting for it, and finishes after its
+  // admission, if any.
+  std::vector<int64_t> get_hbm_cache_async_fetch_stats();
+
+  // [waits, queue us, spin us] of the host functions in which the streams of
+  // this wrapper's HBM cache waited for its asynchronous miss reads with
+  // --kv_hbm_cache_hostfn_timing, as collected when the reads finished.
+  std::vector<int64_t> get_hbm_cache_async_hostfn_stats();
+
+  // [reads into a zero-copy slot, reads that copied their rows instead,
+  // retired slots, slots in use, reads among those that copied because they
+  // had more rows than a slot holds] of this wrapper's HBM cache's ring of
+  // device-mapped pinned host buffers (--kv_hbm_cache_async_zero_copy_rows).
+  std::vector<int64_t> get_hbm_cache_async_zero_copy_stats();
+
+  // [asynchronous miss reads whose stream waited on a flag of this wrapper's
+  // HBM cache, reads whose stream waited in a host function because there was
+  // no flag for it, retired flags, flags in use] with
+  // --kv_hbm_cache_async_fetch_wait_value.
+  std::vector<int64_t> get_hbm_cache_async_wait_value_stats();
 
   // [attempts, fused calls, fused rows, small-batch fallbacks, set-overflow
   // fallbacks, generation-overflow fallbacks, unsupported fallbacks].

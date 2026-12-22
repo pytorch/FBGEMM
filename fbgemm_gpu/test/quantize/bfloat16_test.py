@@ -57,6 +57,12 @@ def bfloat_dequantize(x_bfloat: np.uint16) -> float:
 
 
 class TestBfloat16QuantizationConversion(unittest.TestCase):
+    @unittest.skipIf(not torch.cuda.is_available(), "Skip when CUDA is not available")
+    def test_quantize_nan_cuda(self) -> None:
+        bits = torch.tensor([0x7FFFFFFF, 0xFFFFFFFF, 0x7F800001], dtype=torch.uint32)
+        out = torch.ops.fbgemm.FloatToBfloat16Quantized(bits.view(torch.float32).cuda())
+        self.assertEqual(out.view(torch.uint16).tolist(), [0x7FFF, 0xFFFF, 0x7FC0])
+
     # pyre-fixme[56]: Pyre was not able to infer the type of argument
     #  `hypothesis.strategies.integers($parameter$min_value = 0, $parameter$max_value =
     #  100)` to decorator factory `hypothesis.given`.
