@@ -45,6 +45,21 @@ TORCH_LIBRARY_FRAGMENT(fbgemm, m) {
       "kv_hbm_cache_admit(Tensor keys, Tensor input_rows, Tensor(a!) tags, Tensor(b!) cache_rows, Tensor(c!) lru, Tensor(d!) epochs, Tensor(e!) heads, Tensor(f!) counts, Tensor(g!) next, Tensor(h!) touched, int tick, int generation, int min_fused_keys=32) -> (int, int, bool, bool, bool, bool)");
   m.def(
       "kv_hbm_cache_lookup_direct(Tensor keys, Tensor tags, Tensor cache_rows, Tensor(a!) lru, int tick) -> (Tensor, Tensor, Tensor, Tensor, int)");
+  // kv_hbm_cache_lookup_direct that hands its status and miss keys to the host
+  // through status_host and status_device, which must be the CPU and device
+  // int64 views of one mapped pinned buffer laid out as [sequence, hits,
+  // misses, miss keys...]: the schema gives them separate alias sets, and the
+  // op cannot check that they alias. Only one call at a time may use a buffer
+  // (KVHbmRowCache passes its own under its cache lock). Its last kernel
+  // publishes `sequence`, which must not be there yet, after the rest, and the
+  // op polls for it. Returns [rows, miss keys, host miss keys, miss slots, miss
+  // rank, hits, copied], the misses in compact order. copied is 0 when the
+  // status and miss keys came from the buffer, 1 when the miss keys did not
+  // fit there and were copied from the device, and 2 when the stream went
+  // idle without the sequence in the buffer (e.g. views of different buffers),
+  // or with misses out of range, so both were copied from the device.
+  m.def(
+      "kv_hbm_cache_lookup_direct_mapped(Tensor keys, Tensor tags, Tensor cache_rows, Tensor(a!) lru, int tick, Tensor(b!) status_host, Tensor(c!) status_device, int sequence) -> (Tensor, Tensor, Tensor, Tensor, Tensor, int, int)");
   m.def(
       "kv_hbm_cache_admit_direct(Tensor keys, Tensor input_rows, Tensor(a!) tags, Tensor(b!) cache_rows, Tensor(c!) lru, Tensor(d!) epochs, Tensor(e!) heads, Tensor(f!) counts, Tensor(g!) next, Tensor(h!) touched, Tensor miss_slots, Tensor miss_rank, Tensor(i!) output_rows, int tick, int generation, int min_fused_keys=32) -> (int, int, bool, bool, bool, bool)");
   m.def(

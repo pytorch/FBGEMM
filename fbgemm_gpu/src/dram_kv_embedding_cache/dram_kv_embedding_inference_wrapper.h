@@ -34,6 +34,8 @@ DECLARE_int32(kv_hbm_cache_async_fetch_timeout_ms);
 DECLARE_bool(kv_hbm_cache_hostfn_timing);
 DECLARE_bool(kv_hbm_cache_async_zero_copy_rows);
 DECLARE_int64(kv_hbm_cache_async_zero_copy_max_rows);
+DECLARE_bool(kv_hbm_cache_direct_mapped_status);
+DECLARE_int64(kv_hbm_cache_direct_mapped_status_max_misses);
 
 namespace fbgemm_gpu {
 
@@ -267,6 +269,13 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   // [direct calls, sorted miss keys, unsupported fallbacks, capacity
   // fallbacks].
   std::vector<int64_t> get_hbm_cache_direct_output_stats();
+
+  // [direct lookups that handed their status to the host through the mapped
+  // status buffer of this wrapper's HBM cache, those of them that copied their
+  // miss keys from the device because they did not fit or the buffer held no
+  // valid status, direct lookups that copied their status because the cache
+  // had no buffer] with --kv_hbm_cache_direct_mapped_status.
+  std::vector<int64_t> get_hbm_cache_direct_mapped_status_stats();
 
   // [miss reads, failed reads, timed-out reads, admissions, failed
   // admissions, finished reads] of the asynchronous miss reads

@@ -366,6 +366,103 @@ c10::TypedOperatorHandle<WaitHostFlagSignature> wait_host_flag_op() {
       .typed<WaitHostFlagSignature>();
 }
 
+using LookupDirectSignature =
+    std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, int64_t>(
+        const at::Tensor&,
+        const at::Tensor&,
+        const at::Tensor&,
+        const at::Tensor&,
+        int64_t);
+
+c10::TypedOperatorHandle<LookupDirectSignature> lookup_direct_op() {
+  return c10::Dispatcher::singleton()
+      .findSchemaOrThrow("fbgemm::kv_hbm_cache_lookup_direct", "")
+      .typed<LookupDirectSignature>();
+}
+
+using LookupDirectMappedSignature = std::tuple<
+    at::Tensor,
+    at::Tensor,
+    at::Tensor,
+    at::Tensor,
+    at::Tensor,
+    int64_t,
+    int64_t>(
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    int64_t,
+    const at::Tensor&,
+    const at::Tensor&,
+    int64_t);
+
+c10::TypedOperatorHandle<LookupDirectMappedSignature>
+lookup_direct_mapped_op() {
+  return c10::Dispatcher::singleton()
+      .findSchemaOrThrow("fbgemm::kv_hbm_cache_lookup_direct_mapped", "")
+      .typed<LookupDirectMappedSignature>();
+}
+
+// The last output of kv_hbm_cache_lookup_direct_mapped
+// (fbgemm_gpu::kKvHbmCacheMapped*): the status and miss keys came from the
+// buffer, the miss keys were copied from the device, or both were.
+constexpr int64_t kMappedFromBuffer = 0;
+constexpr int64_t kMappedKeysCopied = 1;
+constexpr int64_t kMappedStatusCopied = 2;
+
+// Tensors of a direct-lookup cache of one 32-way set on cuda:0 whose way w
+// holds key cached[w] and a row of bytes w + 1; the other ways are empty.
+struct OneSetCache {
+  explicit OneSetCache(const at::Tensor& cached) {
+    const c10::Device cuda(at::kCUDA, 0);
+    auto host_tags = at::full({1, 32}, -1, at::kLong);
+    host_tags.select(0, 0).narrow(0, 0, cached.numel()).copy_(cached);
+    tags = host_tags.to(cuda);
+    rows = (at::arange(32, at::kLong) + 1)
+               .to(at::kByte)
+               .unsqueeze(1)
+               .expand({32, 80})
+               .contiguous()
+               .to(cuda);
+    lru = at::zeros({1, 32}, at::TensorOptions(cuda).dtype(at::kLong));
+  }
+
+  at::Tensor tags;
+  at::Tensor rows;
+  at::Tensor lru;
+};
+
+// CPU and cuda:0 int64 views of a zeroed mapped status buffer: 3 header words,
+// then room for `capacity` miss keys.
+std::pair<at::Tensor, at::Tensor> zeroed_mapped_status(int64_t capacity) {
+  using Signature =
+      std::tuple<at::Tensor, at::Tensor>(int64_t, int64_t, const at::Tensor&);
+  const auto mapped_rows =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("fbgemm::kv_hbm_cache_mapped_rows", "")
+          .typed<Signature>();
+  const auto [host, device] = mapped_rows.call(
+      1, (3 + capacity) * 8, at::zeros({1}, c10::Device(at::kCUDA, 0)));
+  host.zero_();
+  return {host.view(at::kLong).view({-1}), device.view(at::kLong).view({-1})};
+}
+
+// Every miss position of a direct lookup (miss slot >= 0) maps, through its
+// slot and that slot's rank, to a miss key equal to its own key.
+void expect_misses_map_to_their_keys(
+    const at::Tensor& keys,
+    const at::Tensor& miss_slots,
+    const at::Tensor& miss_rank,
+    const at::Tensor& miss_keys) {
+  const auto slots = miss_slots.cpu().to(at::kLong);
+  const auto positions = slots.ge(0).nonzero().squeeze(1);
+  const auto ranks = miss_rank.cpu().to(at::kLong).index_select(
+      0, slots.index_select(0, positions));
+  EXPECT_TRUE(miss_keys.cpu().index_select(0, ranks).equal(
+      keys.index_select(0, positions)));
+}
+
 // Sets --kv_hbm_cache_admit_zero_rows for the caches created in scope, samples
 // every admission, and restores both.
 struct AdmitZeroRows {
@@ -549,6 +646,23 @@ struct AsyncZeroCopyRows {
   }
   bool saved_;
   int64_t saved_max_rows_;
+};
+
+// Sets --kv_hbm_cache_direct_mapped_status and the miss keys of the buffers
+// allocated in scope, and restores both.
+struct DirectMappedStatus {
+  explicit DirectMappedStatus(int64_t max_misses = 65536)
+      : saved_{FLAGS_kv_hbm_cache_direct_mapped_status},
+        saved_max_misses_{FLAGS_kv_hbm_cache_direct_mapped_status_max_misses} {
+    FLAGS_kv_hbm_cache_direct_mapped_status = true;
+    FLAGS_kv_hbm_cache_direct_mapped_status_max_misses = max_misses;
+  }
+  ~DirectMappedStatus() {
+    FLAGS_kv_hbm_cache_direct_mapped_status = saved_;
+    FLAGS_kv_hbm_cache_direct_mapped_status_max_misses = saved_max_misses_;
+  }
+  bool saved_;
+  int64_t saved_max_misses_;
 };
 
 // Runs `hook` on each lookup's thread right after it queued the stream wait for
@@ -1275,6 +1389,216 @@ TEST(KvHbmCacheMappedRowsTest, DeviceKernelsAccessTheRowsWrittenOnTheHost) {
   device.fill_(7);
   c10::impl::VirtualGuardImpl(at::kCUDA).synchronizeDevice(0);
   EXPECT_TRUE(host.eq(7).all().item<bool>());
+}
+
+// kv_hbm_cache_lookup_direct_mapped serves the hit rows, hits, LRU stamps and
+// misses that kv_hbm_cache_lookup_direct does, with the misses in compact
+// order instead of sorted: its host miss keys are its device miss keys, and
+// every miss position maps through its slot and that slot's rank to its own
+// key. The second lookup reuses the buffer under the next sequence number.
+TEST(KvHbmCacheLookupDirectMappedTest, ServesWhatTheSynchronizedLookupServes) {
+  if (at::getNumGPUs() < 1) {
+    GTEST_SKIP() << "Needs a GPU";
+  }
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::DeviceGuard guard(cuda);
+  const auto cached = at::arange(10, 30, at::kLong);
+  const auto [host, device] = zeroed_mapped_status(64);
+  for (int64_t sequence = 1; sequence <= 2; ++sequence) {
+    SCOPED_TRACE("sequence " + std::to_string(sequence));
+    // Cached and uncached ids, repeated, and -1, which never hits.
+    const auto keys = at::cat(
+        {at::arange(5 * sequence, 25 + 5 * sequence, at::kLong),
+         at::arange(40, at::kLong).remainder(17 + sequence).add(100),
+         at::tensor({-1, 12, -1}, at::kLong)});
+    const auto hit = at::isin(keys, cached);
+    const auto hit_positions = hit.nonzero().squeeze(1);
+    // Way w holds key w + 10 and bytes w + 1.
+    const auto expected_hit_rows = (keys.index_select(0, hit_positions) - 9)
+                                       .to(at::kByte)
+                                       .unsqueeze(1)
+                                       .expand({hit_positions.numel(), 80});
+    const auto expected_misses = std::get<0>(
+        at::_unique2(keys.masked_select(hit.logical_not()), /*sorted=*/true));
+    const auto stamped = at::isin(cached, keys);
+    const auto expected_lru =
+        at::cat({stamped.to(at::kLong) * 7, at::zeros({12}, at::kLong)})
+            .view({1, 32});
+    const OneSetCache synchronized_cache(cached);
+    const OneSetCache mapped_cache(cached);
+
+    const auto [rows, miss_keys, miss_slots, miss_rank, hits] =
+        lookup_direct_op().call(
+            keys.to(cuda),
+            synchronized_cache.tags,
+            synchronized_cache.rows,
+            synchronized_cache.lru,
+            7);
+    const auto
+        [mapped_rows,
+         mapped_miss_keys,
+         mapped_miss_keys_cpu,
+         mapped_miss_slots,
+         mapped_miss_rank,
+         mapped_hits,
+         mapped_copied] =
+            lookup_direct_mapped_op().call(
+                keys.to(cuda),
+                mapped_cache.tags,
+                mapped_cache.rows,
+                mapped_cache.lru,
+                7,
+                host,
+                device,
+                sequence);
+
+    EXPECT_EQ(hits, stamped.sum().item<int64_t>());
+    EXPECT_EQ(mapped_hits, hits);
+    EXPECT_EQ(mapped_copied, kMappedFromBuffer);
+    EXPECT_TRUE(miss_slots.cpu().lt(0).equal(hit));
+    EXPECT_TRUE(mapped_miss_slots.cpu().lt(0).equal(hit));
+    EXPECT_TRUE(
+        rows.cpu().index_select(0, hit_positions).equal(expected_hit_rows));
+    EXPECT_TRUE(mapped_rows.cpu()
+                    .index_select(0, hit_positions)
+                    .equal(expected_hit_rows));
+    EXPECT_TRUE(synchronized_cache.lru.cpu().equal(expected_lru));
+    EXPECT_TRUE(mapped_cache.lru.cpu().equal(expected_lru));
+    EXPECT_TRUE(miss_keys.cpu().equal(expected_misses));
+    EXPECT_TRUE(mapped_miss_keys_cpu.equal(mapped_miss_keys.cpu()));
+    EXPECT_TRUE(
+        std::get<0>(mapped_miss_keys_cpu.sort()).equal(expected_misses));
+    expect_misses_map_to_their_keys(keys, miss_slots, miss_rank, miss_keys);
+    expect_misses_map_to_their_keys(
+        keys, mapped_miss_slots, mapped_miss_rank, mapped_miss_keys);
+  }
+}
+
+// Miss keys that do not fit in the buffer, none or 4 of the 10 here, are copied
+// from the device; the buffer still holds [sequence, hits, misses].
+TEST(
+    KvHbmCacheLookupDirectMappedTest,
+    CopiesMissKeysThatDoNotFitFromTheDevice) {
+  if (at::getNumGPUs() < 1) {
+    GTEST_SKIP() << "Needs a GPU";
+  }
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::DeviceGuard guard(cuda);
+  const auto uncached = at::arange(100, 110, at::kLong);
+  const auto keys = at::cat({uncached, at::arange(10, 15, at::kLong)});
+  for (const int64_t capacity : {0, 4}) {
+    SCOPED_TRACE("capacity " + std::to_string(capacity));
+    const OneSetCache cache(at::arange(10, 30, at::kLong));
+    const auto [host, device] = zeroed_mapped_status(capacity);
+
+    const auto
+        [rows, miss_keys, miss_keys_cpu, miss_slots, miss_rank, hits, copied] =
+            lookup_direct_mapped_op().call(
+                keys.to(cuda),
+                cache.tags,
+                cache.rows,
+                cache.lru,
+                1,
+                host,
+                device,
+                1);
+
+    EXPECT_EQ(hits, 5);
+    EXPECT_EQ(copied, kMappedKeysCopied);
+    EXPECT_TRUE(miss_keys_cpu.equal(miss_keys.cpu()));
+    EXPECT_TRUE(std::get<0>(miss_keys_cpu.sort()).equal(uncached));
+    const auto* header = host.const_data_ptr<int64_t>();
+    EXPECT_EQ(
+        std::vector<int64_t>(header, header + 3),
+        (std::vector<int64_t>{1, 5, 10}));
+  }
+}
+
+// A lookup given the CPU view of one buffer and the device view of another
+// never finds its sequence number where it polls, so once its stream is idle it
+// copies its status and miss keys from the device, and says so. The buffer it
+// polled stays as it was.
+TEST(
+    KvHbmCacheLookupDirectMappedTest,
+    CopiesAStatusThatWasNotPublishedFromTheDevice) {
+  if (at::getNumGPUs() < 1) {
+    GTEST_SKIP() << "Needs a GPU";
+  }
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::DeviceGuard guard(cuda);
+  const OneSetCache cache(at::arange(10, 30, at::kLong));
+  const auto uncached = at::arange(100, 110, at::kLong);
+  const auto keys = at::cat({uncached, at::arange(10, 15, at::kLong)});
+  const auto polled = zeroed_mapped_status(64);
+  const auto published = zeroed_mapped_status(64);
+
+  const auto
+      [rows, miss_keys, miss_keys_cpu, miss_slots, miss_rank, hits, copied] =
+          lookup_direct_mapped_op().call(
+              keys.to(cuda),
+              cache.tags,
+              cache.rows,
+              cache.lru,
+              1,
+              polled.first,
+              published.second,
+              1);
+
+  EXPECT_EQ(copied, kMappedStatusCopied);
+  EXPECT_EQ(hits, 5);
+  EXPECT_TRUE(miss_keys_cpu.equal(miss_keys.cpu()));
+  EXPECT_TRUE(std::get<0>(miss_keys_cpu.sort()).equal(uncached));
+  expect_misses_map_to_their_keys(keys, miss_slots, miss_rank, miss_keys);
+  const auto* header = polled.first.const_data_ptr<int64_t>();
+  EXPECT_EQ(
+      std::vector<int64_t>(header, header + 3),
+      (std::vector<int64_t>{0, 0, 0}));
+}
+
+// A lookup waits for its own sequence number: while its kernels are held behind
+// a host function, it does not return the status and miss keys of the previous
+// lookup, still in the buffer, and once they run it returns its own. A sequence
+// number already published there is rejected.
+TEST(KvHbmCacheLookupDirectMappedTest, WaitsForItsOwnSequenceNumber) {
+  if (at::getNumGPUs() < 1) {
+    GTEST_SKIP() << "Needs a GPU";
+  }
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::DeviceGuard guard(cuda);
+  const OneSetCache cache(at::arange(10, 30, at::kLong));
+  const auto status = zeroed_mapped_status(64);
+  // The sorted host miss keys of a lookup of keys already on the device.
+  const auto sorted_misses = [&](const at::Tensor& keys, int64_t sequence) {
+    const c10::DeviceGuard thread_guard(cuda);
+    const auto result = lookup_direct_mapped_op().call(
+        keys,
+        cache.tags,
+        cache.rows,
+        cache.lru,
+        sequence,
+        status.first,
+        status.second,
+        sequence);
+    return std::get<0>(std::get<2>(result).sort());
+  };
+  const auto first = at::arange(100, 110, at::kLong);
+  const auto second = at::arange(200, 205, at::kLong);
+  const auto second_on_device = second.to(cuda);
+  EXPECT_TRUE(sorted_misses(first.to(cuda), 1).equal(first));
+
+  const auto ready = at::zeros({1}, at::kInt);
+  wait_host_flag_op().call(
+      ready, cache.tags, 60000, std::nullopt, std::nullopt);
+  auto pending = std::async(
+      std::launch::async, [&] { return sorted_misses(second_on_device, 2); });
+  EXPECT_EQ(
+      pending.wait_for(std::chrono::milliseconds(300)),
+      std::future_status::timeout);
+  folly::atomic_ref<int32_t>(*ready.data_ptr<int32_t>())
+      .store(1, std::memory_order_release);
+  EXPECT_TRUE(pending.get().equal(second));
+
+  EXPECT_THROW(sorted_misses(second_on_device, 2), c10::Error);
 }
 
 // With --kv_hbm_cache_async_fetch_threads a direct-output lookup serves what a
@@ -2143,6 +2467,231 @@ TEST_P(HbmGenerationTest, AsyncZeroCopySlotOutlivesATimedOutRead) {
   EXPECT_EQ(
       full_->get_hbm_cache_async_zero_copy_stats(),
       (std::vector<int64_t>{2, 0, 0, 0, 0}));
+}
+
+// Seeded random batches of repeated, cached, uncached and absent ids, each with
+// ids never read before, read through a wrapper whose direct lookups copy their
+// status to the host and through one whose lookups take the mapped status,
+// with synchronous and then asynchronous miss reads: every round returns the
+// same rows, and both caches hit, miss and admit the same keys. The caches have
+// room for every id, so no admission depends on the order of the misses. A
+// lookup with hit masks then returns the same rows and masks from both. Every
+// mapped lookup finds its miss keys in the buffer it reuses, and only the
+// copying wrapper sorts misses.
+TEST_P(HbmGenerationTest, DirectMappedStatusMatchesTheCopiedStatus) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups hand their status to the host";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const auto ids = at::arange(3000, at::kLong);
+  // Multiples of 3 and -1 are absent.
+  const auto present_ids = ids.masked_select(ids.remainder(3).ne(0));
+  const auto stored_rows = [](const at::Tensor& keys) {
+    return (keys.unsqueeze(1) * 7 + at::arange(72, at::kLong))
+        .remainder(255)
+        .add(1)
+        .to(at::kByte);
+  };
+  const auto expected_rows = [&](const at::Tensor& keys) {
+    auto rows = at::zeros({keys.numel(), 80}, at::kByte);
+    rows.narrow(1, 0, 72).copy_(stored_rows(keys).masked_fill_(
+        at::isin(keys, present_ids).logical_not().unsqueeze(1), 0));
+    return rows;
+  };
+  const auto make = [&] {
+    auto backend = std::make_shared<ControlledBackend>();
+    auto wrapper = make_unplanned_wrapper(backend);
+    wrapper->set_hbm_cache_rows(8192);
+    wrapper->set_hbm_cache_fused_lookup(true);
+    wrapper->set_hbm_cache_fused_admission(true);
+    wrapper->set_hbm_cache_direct_output(true);
+    wrapper->set_embeddings(present_ids, stored_rows(present_ids), 1000);
+    return std::make_pair(backend, wrapper);
+  };
+  const auto with_hits = [](const auto& wrapper, const at::Tensor& keys) {
+    const c10::Device cuda(at::kCUDA, 0);
+    const c10::DeviceGuard guard(cuda);
+    const auto [rows, hits] = wrapper->get_embeddings_with_hits(keys.to(cuda));
+    return std::make_pair(rows.cpu(), hits.cpu());
+  };
+  std::mt19937 random(20261220);
+  const auto draw = [&](const at::Tensor& from, int64_t count) {
+    std::uniform_int_distribution<int64_t> pick(0, from.numel() - 1);
+    std::vector<int64_t> positions(count);
+    for (auto& position : positions) {
+      position = pick(random);
+    }
+    return from.index_select(0, at::tensor(positions, at::kLong));
+  };
+  const auto pool =
+      at::cat({present_ids.narrow(0, 0, 1000), ids.narrow(0, 0, 300)});
+  constexpr int64_t kRounds = 6;
+
+  for (const bool async : {false, true}) {
+    SCOPED_TRACE(async ? "asynchronous reads" : "synchronous reads");
+    std::optional<AsyncFetch> async_fetch;
+    if (async) {
+      async_fetch.emplace();
+    }
+    const auto [copy_backend, copy] = make();
+    const auto [mapped_backend, mapped] = make();
+    for (int64_t round = 0; round < kRounds; ++round) {
+      const auto keys = at::cat(
+          {draw(pool, 300),
+           present_ids.narrow(0, 1000 + 20 * round, 20),
+           at::full({2}, -1, at::kLong)});
+      const auto copied = read_keys(copy, keys, 0);
+      at::Tensor published;
+      {
+        const DirectMappedStatus mapped_status;
+        published = read_keys(mapped, keys, 0);
+      }
+      EXPECT_TRUE(at::equal(copied, expected_rows(keys))) << round;
+      EXPECT_TRUE(at::equal(published, copied)) << round;
+      if (async) {
+        ASSERT_TRUE(wait_async_fetches(copy, round + 1));
+        ASSERT_TRUE(wait_async_fetches(mapped, round + 1));
+      }
+      EXPECT_EQ(copy->get_hbm_cache_stats(), mapped->get_hbm_cache_stats())
+          << round;
+    }
+
+    // Cached, uncached and absent ids, and -1.
+    const auto masked = at::cat(
+        {pool.narrow(0, 0, 50),
+         present_ids.narrow(0, 1500, 30),
+         at::tensor({-1, 3}, at::kLong)});
+    const auto [copied_rows, copied_hits] = with_hits(copy, masked);
+    std::pair<at::Tensor, at::Tensor> published;
+    {
+      const DirectMappedStatus mapped_status;
+      published = with_hits(mapped, masked);
+    }
+    EXPECT_TRUE(copied_rows.equal(expected_rows(masked)));
+    EXPECT_TRUE(copied_hits.equal(at::isin(masked, present_ids)));
+    EXPECT_TRUE(published.first.equal(copied_rows));
+    EXPECT_TRUE(published.second.equal(copied_hits));
+    EXPECT_EQ(copy->get_hbm_cache_stats(), mapped->get_hbm_cache_stats());
+
+    EXPECT_EQ(
+        mapped->get_hbm_cache_direct_mapped_status_stats(),
+        (std::vector<int64_t>{kRounds + 1, 0, 0}));
+    EXPECT_EQ(
+        copy->get_hbm_cache_direct_mapped_status_stats(),
+        (std::vector<int64_t>{0, 0, 0}));
+    // [direct calls, sorted miss keys].
+    const auto copy_direct = copy->get_hbm_cache_direct_output_stats();
+    const auto mapped_direct = mapped->get_hbm_cache_direct_output_stats();
+    EXPECT_EQ(
+        std::vector<int64_t>(copy_direct.begin(), copy_direct.begin() + 2),
+        (std::vector<int64_t>{kRounds + 1, copy->get_hbm_cache_stats()[1]}));
+    EXPECT_EQ(
+        std::vector<int64_t>(mapped_direct.begin(), mapped_direct.begin() + 2),
+        (std::vector<int64_t>{kRounds + 1, 0}));
+  }
+}
+
+// A 1024-row cache read through the mapped status with seeded shuffles of the
+// ids 1..3000 and -1, with synchronous and then asynchronous miss reads, serves
+// the stored rows every round, though its admissions overflow sets and evict,
+// and the order of the misses, and so which keys an admission caches and which
+// ways it evicts, may differ between runs. Each stored row starts with its id,
+// so the cache's rows show that no key is cached twice.
+TEST_P(
+    HbmGenerationTest,
+    DirectMappedStatusServesTheStoredRowsWhenSetsOverflow) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups hand their status to the host";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const DirectMappedStatus mapped_status;
+  std::vector<int64_t> ids(3000);
+  std::iota(ids.begin(), ids.end(), 1);
+  const auto all_ids = at::tensor(ids, at::kLong);
+  // Multiples of 3 and -1 are absent.
+  const auto present_ids = all_ids.masked_select(all_ids.remainder(3).ne(0));
+  const auto stored_rows = [](const at::Tensor& keys) {
+    auto rows = at::zeros({keys.numel(), 72}, at::kByte);
+    rows.narrow(1, 0, 8).copy_(
+        keys.contiguous().view(at::kByte).view({keys.numel(), 8}));
+    return rows;
+  };
+  const auto expected_rows = [&](const at::Tensor& keys) {
+    auto rows = at::zeros({keys.numel(), 80}, at::kByte);
+    rows.narrow(1, 0, 72).copy_(stored_rows(keys).masked_fill_(
+        at::isin(keys, present_ids).logical_not().unsqueeze(1), 0));
+    return rows;
+  };
+  const auto backend = std::make_shared<ControlledBackend>();
+  const auto wrapper = make_wrapper(backend);
+  wrapper->set_embeddings(present_ids, stored_rows(present_ids), 1000);
+  std::mt19937 random(20261224);
+  constexpr int64_t kRounds = 6;
+
+  for (int64_t round = 0; round < kRounds; ++round) {
+    SCOPED_TRACE("round " + std::to_string(round));
+    std::optional<AsyncFetch> async_fetch;
+    if (round >= kRounds / 2) {
+      async_fetch.emplace();
+    }
+    std::shuffle(ids.begin(), ids.end(), random);
+    const auto keys =
+        at::cat({at::tensor(ids, at::kLong), at::full({1}, -1, at::kLong)});
+    EXPECT_TRUE(read_keys(wrapper, keys, 0).equal(expected_rows(keys)));
+    if (async_fetch.has_value()) {
+      ASSERT_TRUE(wait_async_fetches(wrapper, round - kRounds / 2 + 1));
+    }
+  }
+
+  EXPECT_EQ(
+      wrapper->get_hbm_cache_direct_mapped_status_stats(),
+      (std::vector<int64_t>{kRounds, 0, 0}));
+  // [hits, misses, admitted].
+  EXPECT_GT(wrapper->get_hbm_cache_stats()[2], 1024);
+  const auto leading = cache_rows_by_set(*wrapper)
+                           .reshape({-1, 80})
+                           .narrow(1, 0, 8)
+                           .contiguous()
+                           .view(at::kLong)
+                           .view({-1});
+  const auto cached = leading.masked_select(leading.ne(0));
+  EXPECT_GT(cached.numel(), 0);
+  EXPECT_EQ(std::get<0>(at::_unique2(cached)).numel(), cached.numel());
+  EXPECT_TRUE(at::isin(cached, present_ids).all().item<bool>());
+}
+
+// A lookup of more misses than --kv_hbm_cache_direct_mapped_status_max_misses
+// still takes its status from the buffer but copies its miss keys from the
+// device, and a lookup of at most that many reads them from the buffer; both
+// serve the stored rows, and the second hits the keys the first admitted.
+TEST_P(HbmGenerationTest, DirectMappedStatusCopiesMissKeysThatDoNotFit) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups hand their status to the host";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const DirectMappedStatus mapped_status(/*max_misses=*/8);
+  const auto stored = at::arange(100, 140, at::kLong);
+  full_->set_embeddings(stored, key_rows(stored), 1000);
+
+  const auto over = stored.narrow(0, 0, 9);
+  EXPECT_TRUE(read_keys(full_, over, 0).equal(expected_key_rows(over, stored)));
+  EXPECT_EQ(
+      full_->get_hbm_cache_direct_mapped_status_stats(),
+      (std::vector<int64_t>{1, 1, 0}));
+
+  // The 9 keys read above hit; 7 new keys and the absent id 7 miss.
+  const auto within =
+      at::cat({over, stored.narrow(0, 9, 7), at::tensor({7}, at::kLong)});
+  EXPECT_TRUE(
+      read_keys(full_, within, 0).equal(expected_key_rows(within, stored)));
+  EXPECT_EQ(
+      full_->get_hbm_cache_direct_mapped_status_stats(),
+      (std::vector<int64_t>{2, 1, 0}));
+  // [hits, misses].
+  const auto stats = full_->get_hbm_cache_stats();
+  EXPECT_EQ(
+      std::vector<int64_t>(stats.begin(), stats.begin() + 2),
+      (std::vector<int64_t>{9, 17}));
 }
 
 TEST_P(HbmGenerationTest, LoaderShapedWriteInvalidatesLiveCache) {
