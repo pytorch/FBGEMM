@@ -27,6 +27,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -338,6 +339,33 @@ int64_t exported_async_fetch_failures(const std::string& kind) {
   return exported_cuda0_sum("async_fetch_" + kind);
 }
 
+// The fb303 sums [waits, queue us, spin us] of the host functions in which the
+// streams of asynchronous miss reads on cuda:0 waited for them.
+std::vector<int64_t> exported_async_hostfn_timing() {
+  std::vector<int64_t> sums;
+  for (const std::string kind : {"waits", "queue_us", "spin_us"}) {
+    sums.push_back(
+        facebook::fb303::fbData
+            ->getCounterIfExists(
+                "fbgemm.kv_hbm_cache.cuda:0.async_hostfn_" + kind + ".sum")
+            .value_or(0));
+  }
+  return sums;
+}
+
+using WaitHostFlagSignature = void(
+    const at::Tensor&,
+    const at::Tensor&,
+    int64_t,
+    const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&);
+
+c10::TypedOperatorHandle<WaitHostFlagSignature> wait_host_flag_op() {
+  return c10::Dispatcher::singleton()
+      .findSchemaOrThrow("fbgemm::kv_hbm_cache_wait_host_flag", "")
+      .typed<WaitHostFlagSignature>();
+}
+
 // Sets --kv_hbm_cache_admit_zero_rows for the caches created in scope, samples
 // every admission, and restores both.
 struct AdmitZeroRows {
@@ -493,6 +521,17 @@ struct AsyncFetch {
   }
   int32_t saved_threads_;
   int32_t saved_timeout_ms_;
+};
+
+// Sets --kv_hbm_cache_hostfn_timing and restores it.
+struct HostfnTiming {
+  HostfnTiming() : saved_{FLAGS_kv_hbm_cache_hostfn_timing} {
+    FLAGS_kv_hbm_cache_hostfn_timing = true;
+  }
+  ~HostfnTiming() {
+    FLAGS_kv_hbm_cache_hostfn_timing = saved_;
+  }
+  bool saved_;
 };
 
 // Runs `hook` on each lookup's thread right after it queued the stream wait for
@@ -997,15 +1036,7 @@ TEST(KvHbmCacheWaitHostFlagTest, HoldsTheStreamUntilTheFlagIsSetOrTimesOut) {
   if (at::getNumGPUs() < 1) {
     GTEST_SKIP() << "Needs a GPU";
   }
-  using Signature = void(
-      const at::Tensor&,
-      const at::Tensor&,
-      int64_t,
-      const std::optional<at::Tensor>&);
-  const auto wait =
-      c10::Dispatcher::singleton()
-          .findSchemaOrThrow("fbgemm::kv_hbm_cache_wait_host_flag", "")
-          .typed<Signature>();
+  const auto wait = wait_host_flag_op();
   const c10::Device cuda(at::kCUDA, 0);
   const c10::DeviceGuard guard(cuda);
   const auto timeouts = at::zeros({1}, at::kLong);
@@ -1014,7 +1045,7 @@ TEST(KvHbmCacheWaitHostFlagTest, HoldsTheStreamUntilTheFlagIsSetOrTimesOut) {
     const auto device = at::zeros({1}, at::TensorOptions(cuda).dtype(at::kInt));
     auto host =
         at::zeros({1}, at::TensorOptions().dtype(at::kInt).pinned_memory(true));
-    wait.call(ready, device, timeout, timeouts);
+    wait.call(ready, device, timeout, timeouts, std::nullopt);
     host.copy_(device.add(7), /*non_blocking=*/true);
     c10::Event copied(at::kCUDA);
     copied.record(c10::impl::VirtualGuardImpl(at::kCUDA).getStream(cuda));
@@ -1054,7 +1085,7 @@ TEST(KvHbmCacheWaitHostFlagTest, HoldsTheStreamUntilTheFlagIsSetOrTimesOut) {
   // was queued, not after it started.
   const auto first = at::zeros({1}, at::kInt);
   const auto second = at::zeros({1}, at::kInt);
-  wait.call(first, at::zeros({1}, cuda), 10000, std::nullopt);
+  wait.call(first, at::zeros({1}, cuda), 10000, std::nullopt, std::nullopt);
   const auto [late, late_host] = wait_then_copy(second, 3000);
   std::this_thread::sleep_for(std::chrono::milliseconds(3500));
   set_from_another_thread(first);
@@ -1085,14 +1116,77 @@ TEST(KvHbmCacheWaitHostFlagTest, HoldsTheStreamUntilTheFlagIsSetOrTimesOut) {
     return at::zeros({1}, at::TensorOptions().dtype(type).pinned_memory(true));
   };
   EXPECT_THROW(
-      wait.call(pinned_int(at::kInt), at::zeros({1}, cuda), 1000, std::nullopt),
+      wait.call(
+          pinned_int(at::kInt),
+          at::zeros({1}, cuda),
+          1000,
+          std::nullopt,
+          std::nullopt),
       c10::Error);
   EXPECT_THROW(
       wait.call(
           at::zeros({1}, at::kInt),
           at::zeros({1}, cuda),
           1000,
-          pinned_int(at::kLong)),
+          pinned_int(at::kLong),
+          std::nullopt),
+      c10::Error);
+}
+
+// With timing totals, a wait adds 1, the microseconds from its queueing to its
+// start, and the microseconds from its start to its end to them. A wait queued
+// behind another on the same stream spends that one's spin in its queue, and a
+// wait that times out ends at its timeout.
+TEST(KvHbmCacheWaitHostFlagTest, AddsItsQueueAndSpinTimeToTheTimingTotals) {
+  if (at::getNumGPUs() < 1) {
+    GTEST_SKIP() << "Needs a GPU";
+  }
+  const auto wait = wait_host_flag_op();
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::DeviceGuard guard(cuda);
+  const auto anchor = at::zeros({1}, cuda);
+  const auto ready = at::zeros({1}, at::kInt);
+  const auto spun = at::zeros({3}, at::kLong);
+  const auto queued = at::zeros({3}, at::kLong);
+  const auto timed_out = at::zeros({3}, at::kLong);
+
+  wait.call(ready, anchor, 10000, std::nullopt, spun);
+  wait.call(at::ones({1}, at::kInt), anchor, 10000, std::nullopt, queued);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  std::thread([flag = ready.data_ptr<int32_t>()] {
+    folly::atomic_ref<int32_t>(*flag).store(1, std::memory_order_release);
+  }).join();
+  wait.call(at::zeros({1}, at::kInt), anchor, 100, std::nullopt, timed_out);
+  c10::Event done(at::kCUDA);
+  done.record(c10::impl::VirtualGuardImpl(at::kCUDA).getStream(cuda));
+  done.synchronize();
+
+  const auto totals = [](const at::Tensor& timing) {
+    const auto* values = timing.const_data_ptr<int64_t>();
+    return std::vector<int64_t>(values, values + 3);
+  };
+  // Started on the idle stream and spun until its flag was set 300 ms later.
+  const auto first = totals(spun);
+  EXPECT_EQ(first[0], 1);
+  EXPECT_GE(first[1] + first[2], 300000);
+  EXPECT_GE(first[2], 200000);
+  // Queued behind the first until then, and found its flag set.
+  const auto second = totals(queued);
+  EXPECT_EQ(second[0], 1);
+  EXPECT_GE(second[1], 300000);
+  EXPECT_LT(second[2], 100000);
+  const auto third = totals(timed_out);
+  EXPECT_EQ(third[0], 1);
+  EXPECT_GE(third[1] + third[2], 100000);
+
+  EXPECT_THROW(
+      wait.call(
+          at::zeros({1}, at::kInt),
+          anchor,
+          1000,
+          std::nullopt,
+          at::zeros(
+              {3}, at::TensorOptions().dtype(at::kLong).pinned_memory(true))),
       c10::Error);
 }
 
@@ -1603,6 +1697,74 @@ TEST_P(HbmGenerationTest, AsyncFetchAdmissionAfterCompletedUpdateIsRejected) {
   const auto misses = full_->get_hbm_cache_stats()[1];
   expect_rows(read_keys(full_, keys, 0), 20);
   EXPECT_EQ(full_->get_hbm_cache_stats()[1], misses);
+}
+
+// Without --kv_hbm_cache_hostfn_timing nothing is timed. With it, the host
+// function in which the lookup's stream waits for its read is timed: queued on
+// the idle stream, it starts at once and holds the stream until the read,
+// paused for 200 ms, is done. The read's end collects the timing into the stats
+// and exports it to fb303, and the stats log reports it, with and without
+// --kv_hbm_cache_lookup_phase_timing.
+TEST_P(HbmGenerationTest, AsyncFetchTimesItsHostFunctionWithTheFlag) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const auto keys = at::arange(100, 180, at::kLong);
+  full_->set_embeddings(keys, key_rows(keys), 1000);
+  const auto exported = exported_async_hostfn_timing();
+  const auto untimed = keys.narrow(0, 0, 20);
+  EXPECT_TRUE(
+      read_keys(full_, untimed, 0).equal(expected_key_rows(untimed, keys)));
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_hostfn_stats(),
+      (std::vector<int64_t>{0, 0, 0}));
+  EXPECT_EQ(exported_async_hostfn_timing(), exported);
+
+  const HostfnTiming hostfn_timing;
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::DeviceGuard guard(cuda);
+  std::vector<int64_t> timed{0, 0, 0};
+  for (const bool phase_timing : {false, true}) {
+    SCOPED_TRACE(phase_timing ? "phase timing" : "no phase timing");
+    const LookupPhaseTiming lookup_phase_timing(phase_timing);
+    // 20 then 40 misses.
+    const auto batch = keys.narrow(0, phase_timing ? 40 : 0, 40);
+    auto gate = std::make_shared<Gate>();
+    backend_->pause_next_read_before_rows(gate);
+    const ReleaseGate release{gate};
+    const auto rows = full_->get_embeddings(batch.to(cuda));
+    ASSERT_TRUE(gate->wait_entered());
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    gate->release();
+    EXPECT_TRUE(rows.cpu().equal(expected_key_rows(batch, keys)));
+    ASSERT_TRUE(wait_async_fetches(full_, phase_timing ? 3 : 2));
+    const auto total = full_->get_hbm_cache_async_hostfn_stats();
+    ASSERT_EQ(total.size(), 3);
+    const auto added = minus(total, timed);
+    EXPECT_EQ(added[0], 1);
+    EXPECT_GE(added[1] + added[2], 200000);
+    EXPECT_GE(added[2], 100000);
+    timed = total;
+
+    const InfoLines timing_lines("window call timing");
+    {
+      const LookupStatsEverySecond log_stats;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+      // A lookup without misses, whose probe logs the stats.
+      EXPECT_TRUE(
+          read_keys(full_, untimed, 0).equal(expected_key_rows(untimed, keys)));
+    }
+    const auto lines = timing_lines.lines();
+    ASSERT_EQ(lines.size(), 1);
+    EXPECT_NE(lines[0].find(" hostfn_waits=1 "), std::string::npos) << lines[0];
+    // Only the timed lookup with misses counts as a timed call.
+    EXPECT_EQ(lines[0].find(" calls=1 ") != std::string::npos, phase_timing)
+        << lines[0];
+  }
+  EXPECT_EQ(minus(exported_async_hostfn_timing(), exported), timed);
 }
 
 TEST_P(HbmGenerationTest, LoaderShapedWriteInvalidatesLiveCache) {

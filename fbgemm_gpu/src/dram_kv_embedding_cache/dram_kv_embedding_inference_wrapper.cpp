@@ -151,6 +151,17 @@ DEFINE_int32(
     "driver, the host functions of other streams, which may run one at a "
     "time, and on ROCm the streams that share its hardware queue. Values "
     "below 1 are taken as 1.");
+DEFINE_bool(
+    kv_hbm_cache_hostfn_timing,
+    false,
+    "Time the host functions in which the streams of asynchronous KV HBM miss "
+    "reads (--kv_hbm_cache_async_fetch_threads) wait for them: how long each "
+    "started after its lookup queued it, e.g. behind the host functions of "
+    "other streams on the runtime thread that runs them, and how long it then "
+    "held its stream until the read was done or timed out. Exported as the "
+    "fb303 sums fbgemm.kv_hbm_cache.<device>.async_hostfn_waits, "
+    ".async_hostfn_queue_us and .async_hostfn_spin_us, and logged with the "
+    "KV HBM row cache call timing.");
 
 namespace fbgemm_gpu {
 namespace {
@@ -1270,8 +1281,26 @@ class KVHbmRowCache {
       call_timing_[kAsyncAdmitNs].fetch_add(*admit_ns, relaxed);
       call_timing_[kAsyncAdmitErrors].fetch_add(admit_failed, relaxed);
     }
+    if (FLAGS_kv_hbm_cache_hostfn_timing) {
+      collect_host_wait_timing();
+    }
     collect_async_timeouts();
     call_timing_[kAsyncDone].fetch_add(1, std::memory_order_release);
+  }
+
+  // [waits, queue us, spin us] totals that the host functions in which the
+  // streams of this cache's asynchronous reads wait add to, with
+  // --kv_hbm_cache_hostfn_timing (fbgemm::kv_hbm_cache_wait_host_flag).
+  const at::Tensor& host_wait_totals() const {
+    return host_wait_totals_;
+  }
+
+  // [waits, queue us, spin us] of those host functions collected so far.
+  std::vector<int64_t> async_hostfn_stats() const {
+    return {
+        call_timing_[kHostWaits].load(),
+        call_timing_[kHostQueueUs].load(),
+        call_timing_[kHostSpinUs].load()};
   }
 
   // [reads, failed reads, timed-out reads, admissions, failed admissions,
@@ -2072,6 +2101,29 @@ class KVHbmRowCache {
     return probe_tags(tags_, keys);
   }
 
+  // Moves what the host functions added to host_wait_totals_ since the last
+  // collection into the call timing and fb303, unless another thread is
+  // collecting it; a later collection picks up the rest.
+  void collect_host_wait_timing() noexcept {
+    std::unique_lock<std::mutex> lock(host_wait_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      return;
+    }
+    constexpr std::array<std::string_view, 3> kNames{
+        "async_hostfn_waits", "async_hostfn_queue_us", "async_hostfn_spin_us"};
+    auto* totals = host_wait_totals_.data_ptr<int64_t>();
+    for (size_t i = 0; i < kNames.size(); ++i) {
+      const auto total =
+          folly::atomic_ref<int64_t>(totals[i]).load(std::memory_order_relaxed);
+      const auto added = total - host_wait_collected_[i];
+      host_wait_collected_[i] = total;
+      call_timing_[kHostWaits + i].fetch_add(added, std::memory_order_relaxed);
+      if (added != 0) {
+        export_kv_hbm_cache_sum(device_, kNames[i], added);
+      }
+    }
+  }
+
   void maybe_log_stats_locked() {
     const auto interval = std::chrono::seconds{
         FLAGS_kv_embedding_table_log_lookup_stats_interval_secs};
@@ -2117,7 +2169,8 @@ class KVHbmRowCache {
                 << " skipped=" << zero_row_sweeps_skipped_.load();
     }
     if (FLAGS_kv_hbm_cache_lookup_phase_timing ||
-        FLAGS_kv_hbm_cache_async_fetch_threads > 0) {
+        FLAGS_kv_hbm_cache_async_fetch_threads > 0 ||
+        FLAGS_kv_hbm_cache_hostfn_timing) {
       log_call_timing_locked();
     }
     last_log_time_ = now;
@@ -2162,6 +2215,13 @@ class KVHbmRowCache {
               " (lock wait {:.6g})",
               average_us(kAsyncAdmitLockNs, kAsyncAdmits))
         : std::string();
+    const auto host_waits = FLAGS_kv_hbm_cache_hostfn_timing
+        ? fmt::format(
+              " hostfn_waits={} avg_us hostfn_queue={:.6g} hostfn_spin={:.6g}",
+              timing[kHostWaits],
+              average(kHostQueueUs, kHostWaits),
+              average(kHostSpinUs, kHostWaits))
+        : std::string();
     LOG(INFO) << "KV HBM row cache on " << device_ << ": window call timing"
               << phases << "; async fetches=" << timing[kAsyncFetches]
               << " avg_us fetch=" << average_us(kAsyncFetchNs, kAsyncFetches)
@@ -2170,7 +2230,7 @@ class KVHbmRowCache {
               << " keys=" << average(kAsyncFetchKeys, kAsyncFetches)
               << " errors=" << timing[kAsyncFetchErrors]
               << " admit_errors=" << timing[kAsyncAdmitErrors]
-              << " timeouts=" << timing[kAsyncTimeouts];
+              << " timeouts=" << timing[kAsyncTimeouts] << host_waits;
   }
 
   // Copying a cache value to the host waits for all prior work on the stream.
@@ -2249,6 +2309,9 @@ class KVHbmRowCache {
   // backend time or keys, and its admit time is the time to queue the read,
   // the copy and the padding; the read and its admission are counted from
   // kAsyncFetches on, the admission's wait for mutex_ in kAsyncAdmitLockNs.
+  // With --kv_hbm_cache_hostfn_timing the host functions in which the reads
+  // are waited for are counted from kHostWaits on, in microseconds, as
+  // collected.
   static constexpr size_t kProbeLockNs = 6;
   static constexpr size_t kAdmitLockNs = 7;
   static constexpr size_t kAsyncFetches = 8;
@@ -2261,7 +2324,10 @@ class KVHbmRowCache {
   static constexpr size_t kAsyncAdmitErrors = 15;
   static constexpr size_t kAsyncDone = 16;
   static constexpr size_t kAsyncAdmitLockNs = 17;
-  static constexpr size_t kCallTimingFields = 18;
+  static constexpr size_t kHostWaits = 18;
+  static constexpr size_t kHostQueueUs = 19;
+  static constexpr size_t kHostSpinUs = 20;
+  static constexpr size_t kCallTimingFields = 21;
   std::array<std::atomic<int64_t>, kCallTimingFields> call_timing_{};
   std::array<int64_t, kCallTimingFields> last_logged_timing_{};
   // The timeout counter of async_timeouts(), its data once it exists, and the
@@ -2270,6 +2336,10 @@ class KVHbmRowCache {
   at::Tensor async_timeouts_;
   std::atomic<int64_t*> async_timeouts_data_{nullptr};
   std::atomic<int64_t> async_timeouts_collected_{0};
+  // Unpinned, since a host function may drop the last reference to it.
+  const at::Tensor host_wait_totals_ = at::zeros({3}, at::kLong);
+  std::mutex host_wait_mutex_;
+  std::array<int64_t, 3> host_wait_collected_{};
   std::once_flag async_admission_stream_once_;
   std::optional<c10::Stream> async_admission_stream_;
 };
@@ -2752,6 +2822,7 @@ void queue_async_miss_fetch(
       const at::Tensor&,
       const at::Tensor&,
       int64_t,
+      const std::optional<at::Tensor>&,
       const std::optional<at::Tensor>&);
   static const auto wait =
       c10::Dispatcher::singleton()
@@ -2793,7 +2864,10 @@ void queue_async_miss_fetch(
         fetch->ready,
         lookup.rows,
         std::max<int64_t>(FLAGS_kv_hbm_cache_async_fetch_timeout_ms, 1),
-        timeouts);
+        timeouts,
+        FLAGS_kv_hbm_cache_hostfn_timing
+            ? std::make_optional(fetch->cache->host_wait_totals())
+            : std::nullopt);
     if (const auto& hook = hbm_cache_async_fetch_hook()) {
       hook();
     }
@@ -4056,6 +4130,13 @@ DramKVEmbeddingInferenceWrapper::get_hbm_cache_async_fetch_stats() {
   std::scoped_lock lock(hbm_cache_mutex_);
   return hbm_cache_ ? hbm_cache_->async_fetch_stats()
                     : std::vector<int64_t>(6, 0);
+}
+
+std::vector<int64_t>
+DramKVEmbeddingInferenceWrapper::get_hbm_cache_async_hostfn_stats() {
+  std::scoped_lock lock(hbm_cache_mutex_);
+  return hbm_cache_ ? hbm_cache_->async_hostfn_stats()
+                    : std::vector<int64_t>(3, 0);
 }
 
 std::string DramKVEmbeddingInferenceWrapper::get_hbm_cache_device() {
