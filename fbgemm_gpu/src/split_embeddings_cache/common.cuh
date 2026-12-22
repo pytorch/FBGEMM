@@ -121,6 +121,20 @@ std::tuple<Tensor, Tensor> kv_hbm_cache_mapped_rows_cuda(
     int64_t row_bytes,
     const Tensor& device_anchor);
 
+// One int32 flag in host memory that streams on device_anchor's device can wait
+// on with kv_hbm_cache_wait_value_cuda, set to 0: the value of an HSA signal
+// (hipMallocSignalMemory) on ROCm, mapped pinned memory on CUDA. Returns its
+// CPU view and its device view, freed with the last of them. On ROCm it throws
+// on GPUs other than gfx90a, gfx940, gfx941, gfx942 and gfx950.
+std::tuple<Tensor, Tensor> kv_hbm_cache_wait_value_flag_cuda(
+    const Tensor& device_anchor);
+
+// Holds the work queued after it on the current stream of `flag`'s device
+// until the flag, the device view of one from
+// kv_hbm_cache_wait_value_flag_cuda, is at least 1, without a host function:
+// hipStreamWaitValue32 on ROCm, cuStreamWaitValue32 on CUDA.
+void kv_hbm_cache_wait_value_cuda(const Tensor& flag);
+
 std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_cuda(
     const Tensor& keys,
     const Tensor& input_rows,

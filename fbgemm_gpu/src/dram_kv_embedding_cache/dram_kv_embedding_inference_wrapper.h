@@ -36,6 +36,7 @@ DECLARE_bool(kv_hbm_cache_async_zero_copy_rows);
 DECLARE_int64(kv_hbm_cache_async_zero_copy_max_rows);
 DECLARE_bool(kv_hbm_cache_direct_mapped_status);
 DECLARE_int64(kv_hbm_cache_direct_mapped_status_max_misses);
+DECLARE_bool(kv_hbm_cache_async_fetch_wait_value);
 
 namespace fbgemm_gpu {
 
@@ -99,6 +100,11 @@ void set_kv_hbm_cache_async_pool_rejections_for_testing(
 // Tests only: whether asynchronous miss reads whose admission the admission
 // pool rejected on a read thread wait for a lookup to admit them.
 bool kv_hbm_cache_async_orphans_pending_for_testing();
+
+// Tests only: deadlines of wait-value flags
+// (--kv_hbm_cache_async_fetch_wait_value) that are neither cancelled nor
+// past; 0 if the deadline thread cannot start.
+int64_t kv_hbm_cache_wait_value_deadlines_for_testing();
 
 // Tests only: keys a dropped-key invalidation probes per cache lock (64Ki by
 // default).
@@ -294,6 +300,12 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   // had more rows than a slot holds] of this wrapper's HBM cache's ring of
   // device-mapped pinned host buffers (--kv_hbm_cache_async_zero_copy_rows).
   std::vector<int64_t> get_hbm_cache_async_zero_copy_stats();
+
+  // [asynchronous miss reads whose stream waited on a flag of this wrapper's
+  // HBM cache, reads whose stream waited in a host function because there was
+  // no flag for it, retired flags, flags in use] with
+  // --kv_hbm_cache_async_fetch_wait_value.
+  std::vector<int64_t> get_hbm_cache_async_wait_value_stats();
 
   // [attempts, fused calls, fused rows, small-batch fallbacks, set-overflow
   // fallbacks, generation-overflow fallbacks, unsupported fallbacks].

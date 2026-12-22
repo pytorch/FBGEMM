@@ -84,6 +84,15 @@ TORCH_LIBRARY_FRAGMENT(fbgemm, m) {
   // device_anchor's device: on the CPU, and on that device.
   m.def(
       "kv_hbm_cache_mapped_rows(int rows, int row_bytes, Tensor device_anchor) -> (Tensor, Tensor)");
+  // One int32 flag in host memory that streams on device_anchor's device can
+  // wait on with kv_hbm_cache_wait_value: an HSA signal value on ROCm, mapped
+  // pinned memory on CUDA. Returns its CPU view, set to 0, and its device view.
+  m.def(
+      "kv_hbm_cache_wait_value_flag(Tensor device_anchor) -> (Tensor, Tensor)");
+  // Holds later work on the current stream of `flag`'s device, without a host
+  // function, until the flag (the device view of one from
+  // kv_hbm_cache_wait_value_flag) is at least 1.
+  m.def("kv_hbm_cache_wait_value(Tensor flag) -> ()");
   m.def(
       "reset_weight_momentum(Tensor dev_weights, Tensor uvm_weights, Tensor lxu_cache_weights, Tensor weights_placements, Tensor weights_offsets, Tensor momentum1_dev, Tensor momentum1_uvm, Tensor momentum1_placements, Tensor momentum1_offsets, Tensor D_offsets, Tensor pruned_indices, Tensor pruned_indices_offsets, Tensor logical_table_ids, Tensor buffer_ids, Tensor cache_hash_size_cumsum, Tensor lxu_cache_state, int total_cache_hash_size) -> ()");
   m.def(
