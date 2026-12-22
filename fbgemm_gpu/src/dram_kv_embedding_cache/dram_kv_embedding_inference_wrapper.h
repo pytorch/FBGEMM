@@ -31,6 +31,7 @@ DECLARE_bool(kv_hbm_cache_admit_zero_rows);
 DECLARE_bool(kv_hbm_cache_sweep_absent_off_lock);
 DECLARE_int32(kv_hbm_cache_async_fetch_threads);
 DECLARE_int32(kv_hbm_cache_async_fetch_timeout_ms);
+DECLARE_bool(kv_hbm_cache_hostfn_timing);
 
 namespace fbgemm_gpu {
 
@@ -58,7 +59,12 @@ struct KVLookupCoverage {
 // .async_fetch_timeouts count the asynchronous miss reads that failed and the
 // streams that stopped waiting for one, both of which served zero rows for
 // the misses, and .direct_capacity_fallbacks the direct lookups that read
-// their misses synchronously because their cache already ran 4.
+// their misses synchronously because their cache already ran 4. With
+// --kv_hbm_cache_hostfn_timing the fb303 sums
+// fbgemm.kv_hbm_cache.<device>.async_hostfn_waits, .async_hostfn_queue_us and
+// .async_hostfn_spin_us count the host functions in which the streams wait for
+// those reads, the microseconds each started after it was queued, and the
+// microseconds each then held its stream, as each read finishes.
 // Blocks until every device count so far has been exported.
 void flush_kv_lookup_coverage();
 
@@ -266,6 +272,11 @@ class DramKVEmbeddingInferenceWrapper : public torch::jit::CustomClassHolder {
   // times out when its stream stops waiting for it, and finishes after its
   // admission, if any.
   std::vector<int64_t> get_hbm_cache_async_fetch_stats();
+
+  // [waits, queue us, spin us] of the host functions in which the streams of
+  // this wrapper's HBM cache waited for its asynchronous miss reads with
+  // --kv_hbm_cache_hostfn_timing, as collected when the reads finished.
+  std::vector<int64_t> get_hbm_cache_async_hostfn_stats();
 
   // [attempts, fused calls, fused rows, small-batch fallbacks, set-overflow
   // fallbacks, generation-overflow fallbacks, unsupported fallbacks].
