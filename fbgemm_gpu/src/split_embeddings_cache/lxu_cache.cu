@@ -1156,6 +1156,37 @@ DLL_PUBLIC std::vector<int64_t> kv_hbm_cache_private_stream_cuda(
       static_cast<int64_t>(packed.device_type)};
 }
 
+DLL_PUBLIC std::tuple<Tensor, Tensor> kv_hbm_cache_mapped_rows_cuda(
+    int64_t rows,
+    int64_t row_bytes,
+    const Tensor& device_anchor) {
+  TORCH_CHECK(device_anchor.is_cuda(), "KV HBM mapped rows need a CUDA anchor");
+  TORCH_CHECK(
+      rows > 0 && row_bytes > 0 &&
+          rows <= std::numeric_limits<int64_t>::max() / row_bytes,
+      "KV HBM mapped rows need a positive row count and row width");
+  CUDA_DEVICE_GUARD(device_anchor);
+  void* host = nullptr;
+  AT_CUDA_CHECK(cudaHostAlloc(
+      &host, static_cast<size_t>(rows * row_bytes), cudaHostAllocMapped));
+  // Freed with the last view of it.
+  const std::shared_ptr<void> memory(
+      host, [](void* pointer) { C10_CUDA_CHECK_WARN(cudaFreeHost(pointer)); });
+  void* device = nullptr;
+  AT_CUDA_CHECK(cudaHostGetDevicePointer(&device, host, 0));
+  const auto view = [&](void* data, const at::TensorOptions& options) {
+    return at::from_blob(
+        data,
+        {rows, row_bytes},
+        [memory](void*) {},
+        options.dtype(at::kByte),
+        options.device());
+  };
+  return {
+      view(host, at::TensorOptions(at::kCPU)),
+      view(device, device_anchor.options())};
+}
+
 namespace {
 
 std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(

@@ -534,6 +534,23 @@ struct HostfnTiming {
   bool saved_;
 };
 
+// Sets --kv_hbm_cache_async_zero_copy_rows and the rows of the slots of the
+// rings allocated in scope, and restores both.
+struct AsyncZeroCopyRows {
+  explicit AsyncZeroCopyRows(int64_t max_rows = 16384)
+      : saved_{FLAGS_kv_hbm_cache_async_zero_copy_rows},
+        saved_max_rows_{FLAGS_kv_hbm_cache_async_zero_copy_max_rows} {
+    FLAGS_kv_hbm_cache_async_zero_copy_rows = true;
+    FLAGS_kv_hbm_cache_async_zero_copy_max_rows = max_rows;
+  }
+  ~AsyncZeroCopyRows() {
+    FLAGS_kv_hbm_cache_async_zero_copy_rows = saved_;
+    FLAGS_kv_hbm_cache_async_zero_copy_max_rows = saved_max_rows_;
+  }
+  bool saved_;
+  int64_t saved_max_rows_;
+};
+
 // Runs `hook` on each lookup's thread right after it queued the stream wait for
 // its asynchronous miss read, until the end of the scope.
 struct AsyncFetchHook {
@@ -1225,6 +1242,41 @@ TEST(KvHbmCachePrivateStreamTest, IsTheSameStreamAndNoneOfThePool) {
   EXPECT_EQ(at::ones({4}, cuda).sum().item<float>(), 4);
 }
 
+// kv_hbm_cache_mapped_rows returns a CPU view and a device view of one buffer:
+// a kernel reading the device view sees the rows last written through the CPU
+// view, each time they are rewritten, and the CPU view sees what a kernel
+// writes.
+TEST(KvHbmCacheMappedRowsTest, DeviceKernelsAccessTheRowsWrittenOnTheHost) {
+  if (at::getNumGPUs() < 1) {
+    GTEST_SKIP() << "Needs a GPU";
+  }
+  using Signature =
+      std::tuple<at::Tensor, at::Tensor>(int64_t, int64_t, const at::Tensor&);
+  const auto mapped_rows =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("fbgemm::kv_hbm_cache_mapped_rows", "")
+          .typed<Signature>();
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::DeviceGuard guard(cuda);
+  const auto [host, device] = mapped_rows.call(4, 80, at::zeros({1}, cuda));
+  EXPECT_TRUE(host.is_cpu());
+  EXPECT_EQ(device.device(), cuda);
+  EXPECT_EQ(host.sizes().vec(), (std::vector<int64_t>{4, 80}));
+  EXPECT_EQ(device.sizes().vec(), (std::vector<int64_t>{4, 80}));
+
+  for (const int64_t salt : {1, 2}) {
+    const auto rows = (at::arange(320, at::kLong) * salt)
+                          .remainder(251)
+                          .to(at::kByte)
+                          .view({4, 80});
+    host.copy_(rows);
+    EXPECT_TRUE(device.to(at::kInt).cpu().equal(rows.to(at::kInt))) << salt;
+  }
+  device.fill_(7);
+  c10::impl::VirtualGuardImpl(at::kCUDA).synchronizeDevice(0);
+  EXPECT_TRUE(host.eq(7).all().item<bool>());
+}
+
 // With --kv_hbm_cache_async_fetch_threads a direct-output lookup serves what a
 // synchronous one does: cached hits, the backend's rows of its misses, and
 // zero rows for absent ids. Once its read has finished, the keys it read are
@@ -1765,6 +1817,332 @@ TEST_P(HbmGenerationTest, AsyncFetchTimesItsHostFunctionWithTheFlag) {
         << lines[0];
   }
   EXPECT_EQ(minus(exported_async_hostfn_timing(), exported), timed);
+}
+
+// Seeded random batches of repeated, cached, uncached and absent ids, each with
+// ids never read before, read through a wrapper whose asynchronous reads copy
+// their rows to the device and through one whose reads leave them in a slot of
+// the zero-copy ring for the padding to read in place: every round returns the
+// same rows, and both caches hit, miss and admit the same keys. Each read's
+// slot goes back to the 4-slot ring, so all six reads find one.
+TEST_P(HbmGenerationTest, AsyncZeroCopyRowsMatchTheCopiedRows) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const auto ids = at::arange(3000, at::kLong);
+  // Multiples of 3 and -1 are absent.
+  const auto present_ids = ids.masked_select(ids.remainder(3).ne(0));
+  const auto stored_rows = [](const at::Tensor& keys) {
+    return (keys.unsqueeze(1) * 7 + at::arange(72, at::kLong))
+        .remainder(255)
+        .add(1)
+        .to(at::kByte);
+  };
+  const auto make = [&] {
+    auto backend = std::make_shared<ControlledBackend>();
+    auto wrapper = make_wrapper(backend);
+    wrapper->set_embeddings(present_ids, stored_rows(present_ids), 1000);
+    return std::make_pair(backend, wrapper);
+  };
+  const auto [copy_backend, copy] = make();
+  const auto [zero_copy_backend, zero_copy] = make();
+  std::mt19937 random(20261219);
+  const auto draw = [&](const at::Tensor& from, int64_t count) {
+    std::uniform_int_distribution<int64_t> pick(0, from.numel() - 1);
+    std::vector<int64_t> positions(count);
+    for (auto& position : positions) {
+      position = pick(random);
+    }
+    return from.index_select(0, at::tensor(positions, at::kLong));
+  };
+  const auto pool =
+      at::cat({present_ids.narrow(0, 0, 1000), ids.narrow(0, 0, 300)});
+  constexpr int64_t kRounds = 6;
+
+  for (int64_t round = 0; round < kRounds; ++round) {
+    const auto keys = at::cat(
+        {draw(pool, 300),
+         present_ids.narrow(0, 1000 + 20 * round, 20),
+         at::full({2}, -1, at::kLong)});
+    auto expected = at::zeros({keys.numel(), 80}, at::kByte);
+    expected.narrow(1, 0, 72).copy_(stored_rows(keys).masked_fill_(
+        at::isin(keys, present_ids).logical_not().unsqueeze(1), 0));
+    const auto copied = read_keys(copy, keys, 0);
+    at::Tensor in_place;
+    {
+      const AsyncZeroCopyRows zero_copy_rows;
+      in_place = read_keys(zero_copy, keys, 0);
+    }
+    EXPECT_TRUE(at::equal(copied, expected)) << round;
+    EXPECT_TRUE(at::equal(in_place, copied)) << round;
+    ASSERT_TRUE(wait_async_fetches(copy, round + 1));
+    ASSERT_TRUE(wait_async_fetches(zero_copy, round + 1));
+    EXPECT_EQ(copy->get_hbm_cache_stats(), zero_copy->get_hbm_cache_stats())
+        << round;
+  }
+
+  EXPECT_EQ(
+      zero_copy->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{kRounds, 0, 0, 0, 0}));
+  EXPECT_EQ(
+      copy->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{0, 0, 0, 0, 0}));
+  EXPECT_EQ(
+      copy->get_hbm_cache_async_fetch_stats(),
+      zero_copy->get_hbm_cache_async_fetch_stats());
+}
+
+// A read of more misses than --kv_hbm_cache_async_zero_copy_max_rows copies its
+// rows to the device, counted as oversize, and a read of at most that many
+// leaves them in a slot; both serve the stored rows.
+TEST_P(HbmGenerationTest, AsyncZeroCopyRowsFallBackToTheCopyAboveTheSlotRows) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const AsyncZeroCopyRows zero_copy_rows(/*max_rows=*/8);
+  const auto stored = at::arange(100, 140, at::kLong);
+  full_->set_embeddings(stored, key_rows(stored), 1000);
+
+  const auto over = stored.narrow(0, 0, 9);
+  EXPECT_TRUE(read_keys(full_, over, 0).equal(expected_key_rows(over, stored)));
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{0, 1, 0, 0, 1}));
+
+  // The 9 keys read above hit; 7 new keys and the absent id 7 miss.
+  const auto within =
+      at::cat({over, stored.narrow(0, 9, 7), at::tensor({7}, at::kLong)});
+  EXPECT_TRUE(
+      read_keys(full_, within, 0).equal(expected_key_rows(within, stored)));
+  ASSERT_TRUE(wait_async_fetches(full_, 2));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{1, 1, 0, 0, 1}));
+}
+
+// A cache created while --kv_hbm_cache_async_zero_copy_rows and
+// --kv_hbm_cache_async_fetch_threads are set allocates its zero-copy ring then,
+// with slots of the rows --kv_hbm_cache_async_zero_copy_max_rows gave at that
+// time: a later read of more misses than that copies its rows, though the flag
+// now allows more.
+TEST_P(HbmGenerationTest, AsyncZeroCopyRingIsAllocatedWithTheCache) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const AsyncZeroCopyRows zero_copy_rows(/*max_rows=*/8);
+  const auto backend = std::make_shared<ControlledBackend>();
+  const auto wrapper = make_wrapper(backend);
+  wrapper->allocate_hbm_cache(c10::Device(at::kCUDA, 0));
+  FLAGS_kv_hbm_cache_async_zero_copy_max_rows = 16384;
+  const auto stored = at::arange(100, 140, at::kLong);
+  wrapper->set_embeddings(stored, key_rows(stored), 1000);
+
+  const auto over = stored.narrow(0, 0, 9);
+  EXPECT_TRUE(
+      read_keys(wrapper, over, 0).equal(expected_key_rows(over, stored)));
+  ASSERT_TRUE(wait_async_fetches(wrapper, 1));
+  EXPECT_EQ(
+      wrapper->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{0, 1, 0, 0, 1}));
+}
+
+// A read whose admission the admission pool rejects on the read thread keeps
+// its zero-copy slot, as it keeps its lease, until the next lookup admits it;
+// that admission returns the slot to the ring.
+TEST_P(HbmGenerationTest, AsyncZeroCopySlotReturnsWithAnOrphanedAdmission) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const AsyncZeroCopyRows zero_copy_rows;
+  struct NoRejections {
+    ~NoRejections() {
+      set_kv_hbm_cache_async_pool_rejections_for_testing(0, 0);
+    }
+  } no_rejections;
+  const auto stored = at::arange(100, 180, at::kLong);
+  full_->set_embeddings(stored, key_rows(stored), 1000);
+  const auto first = stored.narrow(0, 0, 40);
+  const auto second = stored.narrow(0, 40, 40);
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::DeviceGuard guard(cuda);
+
+  // The read finishes after the lookup's thread, so the read thread hands the
+  // fetch to the admission pool, which rejects it.
+  auto gate = std::make_shared<Gate>();
+  backend_->pause_next_read_before_rows(gate);
+  const ReleaseGate release{gate};
+  set_kv_hbm_cache_async_pool_rejections_for_testing(0, 1);
+  const auto rows = full_->get_embeddings(first.to(cuda));
+  ASSERT_TRUE(gate->wait_entered());
+  gate->release();
+  EXPECT_TRUE(rows.cpu().equal(expected_key_rows(first, stored)));
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (!kv_hbm_cache_async_orphans_pending_for_testing() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(kv_hbm_cache_async_orphans_pending_for_testing());
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{1, 0, 0, 0, 0, 0}));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{1, 0, 0, 1, 0}));
+
+  EXPECT_TRUE(
+      read_keys(full_, second, 0).equal(expected_key_rows(second, stored)));
+  ASSERT_TRUE(wait_async_fetches(full_, 2));
+  EXPECT_FALSE(kv_hbm_cache_async_orphans_pending_for_testing());
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{2, 0, 0, 2, 0, 2}));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{2, 0, 0, 0, 0}));
+}
+
+// A lookup that throws after its stream's wait was queued, before it queued the
+// padding that reads its zero-copy slot, does not hold its stream, keeps the
+// slot until its read is done, and then returns it to the ring rather than
+// retiring it, as no stream reads it; the slot serves the next read.
+TEST_P(HbmGenerationTest, AsyncZeroCopySlotReturnsWhenTheLookupThrows) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch(/*timeout_ms=*/60000);
+  const AsyncZeroCopyRows zero_copy_rows;
+  const auto keys = at::arange(100, 140, at::kLong);
+  full_->set_embeddings(keys, key_rows(keys), 1000);
+  const auto admitted = full_->get_hbm_cache_stats()[2];
+  auto gate = std::make_shared<Gate>();
+  backend_->pause_next_read_before_rows(gate);
+  const ReleaseGate release{gate};
+  {
+    const AsyncFetchHook fail(
+        [] { throw std::runtime_error("Controlled failure after the wait"); });
+    EXPECT_THROW(read_keys(full_, keys, 0), std::runtime_error);
+  }
+  const auto start = std::chrono::steady_clock::now();
+  c10::impl::VirtualGuardImpl(at::kCUDA)
+      .getStream(c10::Device(at::kCUDA, 0))
+      .synchronize();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(30));
+  ASSERT_TRUE(gate->wait_entered());
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{1, 0, 0, 1, 0}));
+
+  gate->release();
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{1, 0, 0, 0, 0, 1}));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{1, 0, 0, 0, 0}));
+  EXPECT_EQ(full_->get_hbm_cache_stats()[2], admitted);
+
+  EXPECT_TRUE(read_keys(full_, keys, 0).equal(expected_key_rows(keys, keys)));
+  ASSERT_TRUE(wait_async_fetches(full_, 2));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{2, 0, 0, 1, 0, 2}));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{2, 0, 0, 0, 0}));
+}
+
+// A read into a zero-copy slot is still waited for: the lookup's stream runs
+// nothing queued after the lookup, its own padding from the slot included,
+// until the read is done.
+TEST_P(HbmGenerationTest, AsyncZeroCopyRowsAreReadOnlyOnceTheReadIsDone) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const AsyncZeroCopyRows zero_copy_rows;
+  const auto keys = at::arange(100, 140, at::kLong);
+  full_->set_embeddings(keys, key_rows(keys), 1000);
+  auto gate = std::make_shared<Gate>();
+  backend_->pause_next_read_before_rows(gate);
+  const ReleaseGate release{gate};
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::DeviceGuard guard(cuda);
+
+  const auto rows = full_->get_embeddings(keys.to(cuda));
+  ASSERT_TRUE(gate->wait_entered());
+  auto host = at::empty(
+      {keys.numel(), 80},
+      at::TensorOptions().dtype(at::kByte).pinned_memory(true));
+  host.copy_(rows, /*non_blocking=*/true);
+  c10::Event copied(at::kCUDA);
+  copied.record(c10::impl::VirtualGuardImpl(at::kCUDA).getStream(cuda));
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_FALSE(copied.query());
+
+  gate->release();
+  copied.synchronize();
+  EXPECT_TRUE(host.equal(expected_key_rows(keys, keys)));
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{1, 0, 0, 1, 0, 1}));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{1, 0, 0, 0, 0}));
+}
+
+// A read into a zero-copy slot that outlasts its stream's wait serves zero rows
+// for its misses and keeps its slot until it is done, though the padding from
+// the slot was done long before; the slot then serves the next read.
+TEST_P(HbmGenerationTest, AsyncZeroCopySlotOutlivesATimedOutRead) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const AsyncZeroCopyRows zero_copy_rows;
+  const auto keys = at::arange(100, 140, at::kLong);
+  full_->set_embeddings(keys, key_rows(keys), 1000);
+  auto gate = std::make_shared<Gate>();
+  backend_->pause_next_read_before_rows(gate);
+  const ReleaseGate release{gate};
+
+  {
+    const AsyncFetch short_wait(/*timeout_ms=*/100);
+    EXPECT_TRUE(read_keys(full_, keys, 0)
+                    .equal(at::zeros({keys.numel(), 80}, at::kByte)));
+  }
+  ASSERT_TRUE(gate->wait_entered());
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{1, 0, 0, 1, 0}));
+  gate->release();
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{1, 0, 0, 0, 0}));
+
+  EXPECT_TRUE(read_keys(full_, keys, 0).equal(expected_key_rows(keys, keys)));
+  ASSERT_TRUE(wait_async_fetches(full_, 2));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{2, 0, 1, 1, 0, 2}));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_zero_copy_stats(),
+      (std::vector<int64_t>{2, 0, 0, 0, 0}));
 }
 
 TEST_P(HbmGenerationTest, LoaderShapedWriteInvalidatesLiveCache) {
