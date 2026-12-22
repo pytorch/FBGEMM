@@ -9,8 +9,11 @@
 #include <ATen/ATen.h>
 #include <ATen/detail/CUDAHooksInterface.h>
 #include <c10/core/DeviceGuard.h>
+#include <c10/core/StreamGuard.h>
+#include <c10/core/impl/VirtualGuardImpl.h>
 #include <fb303/ServiceData.h>
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -19,6 +22,8 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <numeric>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -245,6 +250,46 @@ std::vector<int64_t> minus(
   return delta;
 }
 
+// Seeded random batches over the ids 0..2999. Multiples of 3 and -1 are absent;
+// every other id stores stored_rows() of itself.
+struct SeededIds {
+  explicit SeededIds(uint32_t seed = 0) : random(seed) {}
+
+  static at::Tensor stored_rows(const at::Tensor& keys) {
+    return (keys.unsqueeze(1) * 7 + at::arange(72, at::kLong))
+        .remainder(255)
+        .add(1)
+        .to(at::kByte);
+  }
+
+  void store(DramKVEmbeddingInferenceWrapper& wrapper) const {
+    wrapper.set_embeddings(present_ids, stored_rows(present_ids), 1000);
+  }
+
+  // `count` ids drawn from `from` with replacement.
+  at::Tensor draw(const at::Tensor& from, int64_t count) {
+    std::uniform_int_distribution<int64_t> pick(0, from.numel() - 1);
+    std::vector<int64_t> positions(count);
+    for (auto& position : positions) {
+      position = pick(random);
+    }
+    return from.index_select(0, at::tensor(positions, at::kLong));
+  }
+
+  // The 80-byte rows a lookup of `keys` returns: the stored bytes, zeros for
+  // absent ids, and zero padding.
+  at::Tensor expected_rows(const at::Tensor& keys) const {
+    auto expected = at::zeros({keys.numel(), 80}, at::kByte);
+    expected.narrow(1, 0, 72).copy_(stored_rows(keys).masked_fill_(
+        at::isin(keys, present_ids).logical_not().unsqueeze(1), 0));
+    return expected;
+  }
+
+  at::Tensor ids = at::arange(3000, at::kLong);
+  at::Tensor present_ids = ids.masked_select(ids.remainder(3).ne(0));
+  std::mt19937 random;
+};
+
 int64_t disabled_backends_gauge() {
   return facebook::fb303::fbData
       ->getCounterIfExists("fbgemm.kv_hbm_cache.disabled_backends")
@@ -261,6 +306,17 @@ struct AdmitZeroRows {
   ~AdmitZeroRows() {
     FLAGS_kv_hbm_cache_admit_zero_rows = saved_;
     set_kv_lookup_coverage_sample_every_for_testing(16);
+  }
+  bool saved_;
+};
+
+// Sets --kv_hbm_cache_rocm_fast_paths and restores it.
+struct RocmFastPaths {
+  RocmFastPaths() : saved_{FLAGS_kv_hbm_cache_rocm_fast_paths} {
+    FLAGS_kv_hbm_cache_rocm_fast_paths = true;
+  }
+  ~RocmFastPaths() {
+    FLAGS_kv_hbm_cache_rocm_fast_paths = saved_;
   }
   bool saved_;
 };
@@ -362,7 +418,7 @@ TEST_P(HbmGenerationTest, RejectsAdmissionAfterCompletedUpdate) {
   EXPECT_EQ(full_->get_hbm_cache_generation_stats()[3], 40);
   EXPECT_EQ(full_->get_hbm_cache_fused_admission_stats()[0], 0);
   expect_rows(read_keys(full_, keys, 0), 20);
-  // ROCm admits through the host path: the fused kernel is CUDA-only.
+  // Without --kv_hbm_cache_rocm_fast_paths ROCm admits through the host path.
   EXPECT_EQ(
       full_->get_hbm_cache_fused_admission_stats()[1],
       at::detail::getCUDAHooks().hasROCM() ? 0 : 1);
@@ -372,8 +428,77 @@ TEST_P(HbmGenerationTest, RejectsAdmissionAfterCompletedUpdate) {
   EXPECT_EQ(full_->get_hbm_cache_stats()[2], admitted);
 }
 
-// ROCm cannot run the direct lookup kernel, so direct output falls back to
-// the other lookup there.
+// With --kv_hbm_cache_rocm_fast_paths, direct output (with the parameter) and
+// fused admission serve the stored rows to two pool streams on each GPU at
+// once, on ROCm as on CUDA.
+TEST_P(HbmGenerationTest, FastPathsServeEveryStreamAndGpu) {
+  const RocmFastPaths rocm_fast_paths;
+  const auto backend = std::make_shared<ControlledBackend>();
+  std::vector<std::shared_ptr<DramKVEmbeddingInferenceWrapper>> wrappers;
+  wrappers.reserve(2);
+  for (int device = 0; device < 2; ++device) {
+    auto wrapper = make_unplanned_wrapper(backend);
+    wrapper->set_hbm_cache_rows(1024);
+    wrapper->set_hbm_cache_fused_lookup(true);
+    wrapper->set_hbm_cache_fused_admission(true);
+    wrapper->set_hbm_cache_direct_output(GetParam());
+    wrappers.push_back(std::move(wrapper));
+  }
+  SeededIds().store(*wrappers[0]);
+
+  constexpr int kRounds = 8;
+  std::vector<std::future<void>> threads;
+  threads.reserve(4);
+  for (int thread = 0; thread < 4; ++thread) {
+    threads.push_back(std::async(std::launch::async, [&, thread] {
+      const int device = thread / 2;
+      const c10::StreamGuard stream_guard(
+          c10::impl::VirtualGuardImpl(at::kCUDA).getStreamFromGlobalPool(
+              c10::Device(at::kCUDA, device)));
+      SeededIds batches(20261223 + thread);
+      for (int round = 0; round < kRounds; ++round) {
+        // 40 ids no lookup read before, so that every round admits more than
+        // 32 rows, shuffled with 40 repeats of them or of ids every thread
+        // reads. On even rounds a third of the latter are absent and two -1
+        // keys come along; odd rounds have no absent id, so that direct
+        // lookups admit them through the fused kernel too.
+        const bool absent = round % 2 == 0;
+        const auto fresh = batches.present_ids.narrow(
+            0, 200 + (thread * kRounds + round) * 40, 40);
+        const auto shared = absent ? batches.ids.narrow(0, 0, 300)
+                                   : batches.present_ids.narrow(0, 0, 200);
+        auto drawn =
+            at::cat({fresh, batches.draw(at::cat({fresh, shared}), 40)});
+        if (absent) {
+          drawn = at::cat({drawn, at::full({2}, -1, at::kLong)});
+        }
+        std::vector<int64_t> order(drawn.numel());
+        std::iota(order.begin(), order.end(), 0);
+        std::shuffle(order.begin(), order.end(), batches.random);
+        const auto keys = drawn.index_select(0, at::tensor(order, at::kLong));
+        EXPECT_TRUE(
+            at::equal(
+                read_keys(wrappers[device], keys, device),
+                batches.expected_rows(keys)))
+            << "thread " << thread << " round " << round;
+      }
+    }));
+  }
+  for (auto& thread : threads) {
+    thread.get();
+  }
+
+  for (int device = 0; device < 2; ++device) {
+    const auto& wrapper = wrappers[device];
+    EXPECT_EQ(
+        wrapper->get_hbm_cache_device(), "cuda:" + std::to_string(device));
+    EXPECT_GT(wrapper->get_hbm_cache_fused_admission_stats()[1], 0);
+    EXPECT_EQ(wrapper->get_hbm_cache_direct_output_stats()[0] > 0, GetParam());
+  }
+}
+
+// Without --kv_hbm_cache_rocm_fast_paths direct output on ROCm falls back to
+// the other lookup.
 TEST_P(HbmGenerationTest, DirectOutputServesCorrectRowsOnEveryGpu) {
   const auto stored = at::arange(40, at::kLong);
   full_->set_embeddings(
@@ -392,6 +517,53 @@ TEST_P(HbmGenerationTest, DirectOutputServesCorrectRowsOnEveryGpu) {
   EXPECT_EQ(direct[0] > 0, GetParam() && !rocm);
   EXPECT_EQ(direct[2] > 0, GetParam() && rocm);
   EXPECT_GT(full_->get_hbm_cache_stats()[0], 0);
+}
+
+// Seeded random batches of repeated, cached, uncached and absent ids, read
+// through the fast paths (direct output, or the fused lookup, with fused
+// admission) and through the sorted lookup with host admission: every round
+// returns the same rows, and both caches hit, miss, admit and reject the same
+// keys. With --kv_hbm_cache_rocm_fast_paths the fast paths run on ROCm too.
+TEST_P(HbmGenerationTest, FastPathsMatchTheSortedLookupAndHostAdmission) {
+  const RocmFastPaths rocm_fast_paths;
+  SeededIds seeded(20261217);
+  const auto make = [&](bool fast) {
+    auto backend = std::make_shared<ControlledBackend>();
+    auto wrapper = make_unplanned_wrapper(backend);
+    wrapper->set_hbm_cache_rows(1024);
+    wrapper->set_hbm_cache_fused_lookup(fast);
+    wrapper->set_hbm_cache_fused_admission(fast);
+    wrapper->set_hbm_cache_direct_output(fast && GetParam());
+    seeded.store(*wrapper);
+    return std::make_pair(backend, wrapper);
+  };
+  const auto [fast_backend, fast] = make(true);
+  const auto [sorted_backend, sorted] = make(false);
+  const auto cached = seeded.draw(seeded.present_ids, 700);
+  const auto mixed = at::cat(
+      {seeded.draw(at::cat({cached, seeded.ids}), 800),
+       at::full({3}, -1, at::kLong)});
+  // More distinct ids than the 1024 slots in the last batch, so it evicts.
+  const std::vector<at::Tensor> batches{
+      cached, mixed, mixed.flip(0), seeded.draw(seeded.present_ids, 2000)};
+
+  for (size_t round = 0; round < batches.size(); ++round) {
+    const auto& keys = batches[round];
+    const auto expected = seeded.expected_rows(keys);
+    EXPECT_TRUE(at::equal(read_keys(fast, keys, 0), expected)) << round;
+    EXPECT_TRUE(at::equal(read_keys(sorted, keys, 0), expected)) << round;
+    EXPECT_EQ(fast->get_hbm_cache_stats(), sorted->get_hbm_cache_stats())
+        << round;
+  }
+
+  const auto fused = fast->get_hbm_cache_fused_admission_stats();
+  EXPECT_GT(fused[1], 0);
+  EXPECT_EQ(fused[6], 0);
+  const auto direct = fast->get_hbm_cache_direct_output_stats();
+  EXPECT_EQ(direct[0], GetParam() ? static_cast<int64_t>(batches.size()) : 0);
+  EXPECT_EQ(direct[2], 0);
+  EXPECT_EQ(sorted->get_hbm_cache_fused_admission_stats()[0], 0);
+  EXPECT_EQ(sorted->get_hbm_cache_direct_output_stats()[0], 0);
 }
 
 TEST_P(HbmGenerationTest, LoaderShapedWriteInvalidatesLiveCache) {
