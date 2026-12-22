@@ -7,11 +7,14 @@
  */
 
 #include <ATen/ATen.h>
+#include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/detail/CUDAHooksInterface.h>
 #include <c10/core/DeviceGuard.h>
+#include <c10/core/Event.h>
 #include <c10/core/StreamGuard.h>
 #include <c10/core/impl/VirtualGuardImpl.h>
 #include <fb303/ServiceData.h>
+#include <folly/synchronization/AtomicRef.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -117,6 +120,12 @@ class ControlledBackend : public kv_mem::DramKVInferenceEmbedding<uint8_t> {
     read_gate_ = gate;
   }
 
+  // The next read pauses before it writes any row.
+  void pause_next_read_before_rows(const std::shared_ptr<Gate>& gate) {
+    std::scoped_lock lock(control_mutex_);
+    early_read_gate_ = gate;
+  }
+
   void pause_next_write(const std::shared_ptr<Gate>& gate) {
     std::scoped_lock lock(control_mutex_);
     write_gates_.push_back(gate);
@@ -127,20 +136,34 @@ class ControlledBackend : public kv_mem::DramKVInferenceEmbedding<uint8_t> {
     fail_write_ = true;
   }
 
+  // The next read fails after it wrote its rows.
+  void fail_next_read() {
+    std::scoped_lock lock(control_mutex_);
+    fail_read_ = true;
+  }
+
   folly::SemiFuture<std::vector<folly::Unit>> get_kv_db_async(
       const at::Tensor& indices,
       const at::Tensor& weights,
       const at::Tensor& count) override {
+    std::shared_ptr<Gate> early_gate;
     std::shared_ptr<Gate> gate;
+    bool fail;
     {
       std::scoped_lock lock(control_mutex_);
+      early_gate = std::exchange(early_read_gate_, nullptr);
       gate = std::exchange(read_gate_, nullptr);
+      fail = std::exchange(fail_read_, false);
+    }
+    if (early_gate) {
+      early_gate->pause();
     }
     return DramKVInferenceEmbedding::get_kv_db_async(indices, weights, count)
-        .deferValue([gate](std::vector<folly::Unit> result) {
+        .deferValue([gate, fail](std::vector<folly::Unit> result) {
           if (gate) {
             gate->pause();
           }
+          TORCH_CHECK(!fail, "Controlled failure after backend read");
           return result;
         });
   }
@@ -213,9 +236,11 @@ class ControlledBackend : public kv_mem::DramKVInferenceEmbedding<uint8_t> {
 
  private:
   std::mutex control_mutex_;
+  std::shared_ptr<Gate> early_read_gate_;
   std::shared_ptr<Gate> read_gate_;
   std::deque<std::shared_ptr<Gate>> write_gates_;
   bool fail_write_ = false;
+  bool fail_read_ = false;
 };
 
 // {keys, zero rows, backend keys, HBM unique keys, HBM unique hits} exported
@@ -297,6 +322,20 @@ int64_t disabled_backends_gauge() {
   return facebook::fb303::fbData
       ->getCounterIfExists("fbgemm.kv_hbm_cache.disabled_backends")
       .value_or(0);
+}
+
+// The fb303 sum fbgemm.kv_hbm_cache.cuda:0.<name> exported so far.
+int64_t exported_cuda0_sum(const std::string& name) {
+  return facebook::fb303::fbData
+      ->getCounterIfExists("fbgemm.kv_hbm_cache.cuda:0." + name + ".sum")
+      .value_or(0);
+}
+
+// The fb303 sum of asynchronous miss reads on cuda:0 that served zero rows
+// because they failed ("errors") or their stream stopped waiting for them
+// ("timeouts").
+int64_t exported_async_fetch_failures(const std::string& kind) {
+  return exported_cuda0_sum("async_fetch_" + kind);
 }
 
 // Sets --kv_hbm_cache_admit_zero_rows for the caches created in scope, samples
@@ -386,6 +425,33 @@ struct RocmFastPaths {
   bool saved_;
 };
 
+// Sets --kv_hbm_cache_async_fetch_threads and its timeout, and restores them.
+struct AsyncFetch {
+  explicit AsyncFetch(int32_t timeout_ms = 10000)
+      : saved_threads_{FLAGS_kv_hbm_cache_async_fetch_threads},
+        saved_timeout_ms_{FLAGS_kv_hbm_cache_async_fetch_timeout_ms} {
+    FLAGS_kv_hbm_cache_async_fetch_threads = 2;
+    FLAGS_kv_hbm_cache_async_fetch_timeout_ms = timeout_ms;
+  }
+  ~AsyncFetch() {
+    FLAGS_kv_hbm_cache_async_fetch_threads = saved_threads_;
+    FLAGS_kv_hbm_cache_async_fetch_timeout_ms = saved_timeout_ms_;
+  }
+  int32_t saved_threads_;
+  int32_t saved_timeout_ms_;
+};
+
+// Runs `hook` on each lookup's thread right after it queued the stream wait for
+// its asynchronous miss read, until the end of the scope.
+struct AsyncFetchHook {
+  explicit AsyncFetchHook(std::function<void()> hook) {
+    set_kv_hbm_cache_async_fetch_hook_for_testing(std::move(hook));
+  }
+  ~AsyncFetchHook() {
+    set_kv_hbm_cache_async_fetch_hook_for_testing(nullptr);
+  }
+};
+
 class HbmGenerationTest : public ::testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
@@ -461,6 +527,42 @@ class HbmGenerationTest : public ::testing::TestWithParam<bool> {
   static void expect_rows(const at::Tensor& rows, uint8_t value) {
     EXPECT_TRUE(rows.narrow(1, 0, 72).eq(value).all().item<bool>());
     EXPECT_TRUE(rows.narrow(1, 72, 8).eq(0).all().item<bool>());
+  }
+
+  // Stored rows of `keys`: every byte is key + 1.
+  static at::Tensor key_rows(const at::Tensor& keys) {
+    return (keys + 1)
+        .to(at::kByte)
+        .unsqueeze(1)
+        .expand({keys.numel(), 72})
+        .contiguous();
+  }
+
+  // Lookup rows of `keys` when the ids in `present` store key_rows: zero for
+  // the other ids, and zero past the 72 stored bytes.
+  static at::Tensor expected_key_rows(
+      const at::Tensor& keys,
+      const at::Tensor& present) {
+    auto rows = at::zeros({keys.numel(), 80}, at::kByte);
+    rows.narrow(1, 0, 72).copy_(key_rows(keys).masked_fill_(
+        at::isin(keys, present).logical_not().unsqueeze(1), 0));
+    return rows;
+  }
+
+  // Waits until `count` asynchronous miss reads of the wrapper's cache have
+  // finished, admissions included.
+  static bool wait_async_fetches(
+      const std::shared_ptr<DramKVEmbeddingInferenceWrapper>& wrapper,
+      int64_t count) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (wrapper->get_hbm_cache_async_fetch_stats()[5] < count) {
+      if (std::chrono::steady_clock::now() > deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
   }
 
   std::shared_ptr<ControlledBackend> backend_;
@@ -683,6 +785,622 @@ TEST_P(HbmGenerationTest, FastPathsMatchTheSortedLookupAndHostAdmission) {
   EXPECT_EQ(direct[2], 0);
   EXPECT_EQ(sorted->get_hbm_cache_fused_admission_stats()[0], 0);
   EXPECT_EQ(sorted->get_hbm_cache_direct_output_stats()[0], 0);
+}
+
+// kv_hbm_cache_wait_host_flag holds the work queued after it on its stream
+// until another thread sets the flag, or until its timeout, which marks a flag
+// still unset and counts it. A publishing flag (3) holds it until it is set,
+// past the timeout too.
+TEST(KvHbmCacheWaitHostFlagTest, HoldsTheStreamUntilTheFlagIsSetOrTimesOut) {
+  if (at::getNumGPUs() < 1) {
+    GTEST_SKIP() << "Needs a GPU";
+  }
+  using Signature = void(
+      const at::Tensor&,
+      const at::Tensor&,
+      int64_t,
+      const std::optional<at::Tensor>&);
+  const auto wait =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("fbgemm::kv_hbm_cache_wait_host_flag", "")
+          .typed<Signature>();
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::DeviceGuard guard(cuda);
+  const auto timeouts = at::zeros({1}, at::kLong);
+  // Queues the wait, then a device add whose result is copied to the host.
+  const auto wait_then_copy = [&](const at::Tensor& ready, int64_t timeout) {
+    const auto device = at::zeros({1}, at::TensorOptions(cuda).dtype(at::kInt));
+    auto host =
+        at::zeros({1}, at::TensorOptions().dtype(at::kInt).pinned_memory(true));
+    wait.call(ready, device, timeout, timeouts);
+    host.copy_(device.add(7), /*non_blocking=*/true);
+    c10::Event copied(at::kCUDA);
+    copied.record(c10::impl::VirtualGuardImpl(at::kCUDA).getStream(cuda));
+    return std::make_pair(std::move(copied), host);
+  };
+  const auto set_from_another_thread = [](const at::Tensor& flag) {
+    std::thread([data = flag.data_ptr<int32_t>()] {
+      folly::atomic_ref<int32_t>(*data).store(1, std::memory_order_release);
+    }).join();
+  };
+  // The first launch of a kernel can wait for pending host functions (lazy
+  // module loading), so the kernels queued after the wait are loaded first,
+  // behind a flag that is already set.
+  wait_then_copy(at::ones({1}, at::kInt), 10000).first.synchronize();
+
+  const auto ready = at::zeros({1}, at::kInt);
+  const auto [held, held_host] = wait_then_copy(ready, 10000);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_FALSE(held.query());
+  set_from_another_thread(ready);
+  held.synchronize();
+  EXPECT_EQ(held_host.item<int32_t>(), 7);
+  EXPECT_EQ(ready.item<int32_t>(), 1);
+  EXPECT_EQ(timeouts.item<int64_t>(), 0);
+
+  const auto unset = at::zeros({1}, at::kInt);
+  const auto start = std::chrono::steady_clock::now();
+  const auto [released, released_host] = wait_then_copy(unset, 300);
+  released.synchronize();
+  EXPECT_GE(
+      std::chrono::steady_clock::now() - start, std::chrono::milliseconds(300));
+  EXPECT_EQ(released_host.item<int32_t>(), 7);
+  EXPECT_EQ(unset.item<int32_t>(), 2);
+  EXPECT_EQ(timeouts.item<int64_t>(), 1);
+
+  // A wait that starts late, behind another one, gives up timeout_ms after it
+  // was queued, not after it started.
+  const auto first = at::zeros({1}, at::kInt);
+  const auto second = at::zeros({1}, at::kInt);
+  wait.call(first, at::zeros({1}, cuda), 10000, std::nullopt);
+  const auto [late, late_host] = wait_then_copy(second, 3000);
+  std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+  set_from_another_thread(first);
+  const auto first_set = std::chrono::steady_clock::now();
+  late.synchronize();
+  EXPECT_LT(
+      std::chrono::steady_clock::now() - first_set,
+      std::chrono::milliseconds(2500));
+  EXPECT_EQ(late_host.item<int32_t>(), 7);
+  EXPECT_EQ(second.item<int32_t>(), 2);
+  EXPECT_EQ(timeouts.item<int64_t>(), 2);
+
+  // A read writing its rows into what the stream reads next keeps the flag
+  // publishing until they are complete, so the stream waits for it even past
+  // the timeout, and does not count a timeout.
+  const auto publishing = at::full({1}, 3, at::kInt);
+  const auto [published, published_host] = wait_then_copy(publishing, 100);
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  EXPECT_FALSE(published.query());
+  set_from_another_thread(publishing);
+  published.synchronize();
+  EXPECT_EQ(published_host.item<int32_t>(), 7);
+  EXPECT_EQ(publishing.item<int32_t>(), 1);
+  EXPECT_EQ(timeouts.item<int64_t>(), 2);
+
+  // Freeing pinned memory calls CUDA, which a host function must not.
+  const auto pinned_int = [](at::ScalarType type) {
+    return at::zeros({1}, at::TensorOptions().dtype(type).pinned_memory(true));
+  };
+  EXPECT_THROW(
+      wait.call(pinned_int(at::kInt), at::zeros({1}, cuda), 1000, std::nullopt),
+      c10::Error);
+  EXPECT_THROW(
+      wait.call(
+          at::zeros({1}, at::kInt),
+          at::zeros({1}, cuda),
+          1000,
+          pinned_int(at::kLong)),
+      c10::Error);
+}
+
+// The admission stream of a device's caches is one that no other code gets:
+// the op returns the same stream at every call, one per device, and the stream
+// pool never returns it.
+TEST(KvHbmCachePrivateStreamTest, IsTheSameStreamAndNoneOfThePool) {
+  if (at::getNumGPUs() < 2) {
+    GTEST_SKIP() << "Needs 2 GPUs";
+  }
+  using Signature = std::vector<int64_t>(const at::Tensor&);
+  const auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("fbgemm::kv_hbm_cache_private_stream", "")
+          .typed<Signature>();
+  const auto private_stream = [&](int device) {
+    const auto packed = op.call(at::zeros({1}, c10::Device(at::kCUDA, device)));
+    return c10::Stream::unpack3(
+        packed.at(0),
+        static_cast<c10::DeviceIndex>(packed.at(1)),
+        static_cast<c10::DeviceType>(packed.at(2)));
+  };
+  const c10::Device cuda(at::kCUDA, 0);
+  const auto stream = private_stream(0);
+  EXPECT_EQ(stream.device(), cuda);
+  EXPECT_EQ(private_stream(0), stream);
+  EXPECT_EQ(private_stream(1).device(), c10::Device(at::kCUDA, 1));
+  EXPECT_NE(private_stream(1), stream);
+  const c10::impl::VirtualGuardImpl impl(at::kCUDA);
+  for (const bool high_priority : {false, true}) {
+    for (int i = 0; i < 32; ++i) {
+      EXPECT_NE(impl.getStreamFromGlobalPool(cuda, high_priority), stream);
+    }
+  }
+  const c10::StreamGuard stream_guard(stream);
+  EXPECT_EQ(at::ones({4}, cuda).sum().item<float>(), 4);
+}
+
+// With --kv_hbm_cache_async_fetch_threads a direct-output lookup serves what a
+// synchronous one does: cached hits, the backend's rows of its misses, and
+// zero rows for absent ids. Once its read has finished, the keys it read are
+// cached. Without direct output, lookups stay synchronous.
+TEST_P(HbmGenerationTest, AsyncFetchServesTheRowsOfASyncLookup) {
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const auto stored = at::arange(100, 140, at::kLong);
+  full_->set_embeddings(stored, key_rows(stored), 1000);
+  const int64_t reads_per_lookup = GetParam() ? 1 : 0;
+  const auto cached = stored.narrow(0, 0, 16);
+  EXPECT_TRUE(
+      read_keys(full_, cached, 0).equal(expected_key_rows(cached, stored)));
+  ASSERT_TRUE(wait_async_fetches(full_, reads_per_lookup));
+
+  // Hits, misses, repeated keys, and the absent ids 7 and -1.
+  const auto keys =
+      at::cat({stored.flip(0), cached, at::tensor({7, -1, 7}, at::kLong)});
+  EXPECT_TRUE(read_keys(full_, keys, 0).equal(expected_key_rows(keys, stored)));
+  ASSERT_TRUE(wait_async_fetches(full_, 2 * reads_per_lookup));
+  const auto reads = 2 * reads_per_lookup;
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{reads, 0, 0, reads, 0, reads}));
+
+  const auto misses = full_->get_hbm_cache_stats()[1];
+  EXPECT_TRUE(
+      read_keys(full_, stored, 0).equal(expected_key_rows(stored, stored)));
+  EXPECT_EQ(full_->get_hbm_cache_stats()[1], misses);
+}
+
+// The lookup returns before the read of its misses has written any row, and
+// its stream runs nothing queued after the lookup, its own copy of the rows
+// included, until the read is done.
+TEST_P(HbmGenerationTest, AsyncFetchHoldsTheStreamUntilTheMissesAreRead) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const auto keys = at::arange(100, 140, at::kLong);
+  full_->set_embeddings(keys, key_rows(keys), 1000);
+  auto gate = std::make_shared<Gate>();
+  backend_->pause_next_read_before_rows(gate);
+  const ReleaseGate release{gate};
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::DeviceGuard guard(cuda);
+
+  const auto rows = full_->get_embeddings(keys.to(cuda));
+  ASSERT_TRUE(gate->wait_entered());
+  auto host = at::empty(
+      {keys.numel(), 80},
+      at::TensorOptions().dtype(at::kByte).pinned_memory(true));
+  host.copy_(rows, /*non_blocking=*/true);
+  c10::Event copied(at::kCUDA);
+  copied.record(c10::impl::VirtualGuardImpl(at::kCUDA).getStream(cuda));
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_FALSE(copied.query());
+
+  gate->release();
+  copied.synchronize();
+  EXPECT_TRUE(host.equal(expected_key_rows(keys, keys)));
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  // The stream saw the read finish, rather than giving up on it.
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{1, 0, 0, 1, 0, 1}));
+}
+
+// A failed read serves zero rows for the lookup's misses and the cached rows
+// for its hits, releases the stream, is counted and exported, and admits
+// nothing.
+TEST_P(HbmGenerationTest, AsyncFetchFailureServesZeroRowsForTheMisses) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const auto stored = at::arange(100, 140, at::kLong);
+  full_->set_embeddings(stored, key_rows(stored), 1000);
+  const auto cached = stored.narrow(0, 0, 16);
+  EXPECT_TRUE(
+      read_keys(full_, cached, 0).equal(expected_key_rows(cached, stored)));
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  const auto admitted = full_->get_hbm_cache_stats()[2];
+  const auto exported_errors = exported_async_fetch_failures("errors");
+
+  backend_->fail_next_read();
+  EXPECT_TRUE(
+      read_keys(full_, stored, 0).equal(expected_key_rows(stored, cached)));
+  ASSERT_TRUE(wait_async_fetches(full_, 2));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{2, 1, 0, 1, 0, 2}));
+  EXPECT_EQ(exported_async_fetch_failures("errors"), exported_errors + 1);
+  EXPECT_EQ(full_->get_hbm_cache_stats()[2], admitted);
+  EXPECT_TRUE(
+      read_keys(full_, stored, 0).equal(expected_key_rows(stored, stored)));
+  EXPECT_TRUE(wait_async_fetches(full_, 3));
+}
+
+// A read that outlasts --kv_hbm_cache_async_fetch_timeout_ms releases the
+// lookup's stream at the timeout with zero rows for the misses and admits
+// nothing. The timeout is counted when the stream stops waiting, and exported
+// by the next lookup of the cache, before the read returns.
+TEST_P(HbmGenerationTest, AsyncFetchTimeoutReleasesTheStreamAndAdmitsNothing) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch(/*timeout_ms=*/100);
+  const auto keys = at::arange(100, 140, at::kLong);
+  const auto cached = at::arange(200, 240, at::kLong);
+  full_->set_embeddings(keys, key_rows(keys), 1000);
+  full_->set_embeddings(cached, key_rows(cached), 1000);
+  EXPECT_TRUE(
+      read_keys(full_, cached, 0).equal(expected_key_rows(cached, cached)));
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  const auto admitted = full_->get_hbm_cache_stats()[2];
+  const auto exported_timeouts = exported_async_fetch_failures("timeouts");
+  auto gate = std::make_shared<Gate>();
+  backend_->pause_next_read_before_rows(gate);
+  const ReleaseGate release{gate};
+
+  // The read cannot write a row before the gate is released, so only the
+  // timeout lets the copy of the rows to the host complete.
+  EXPECT_TRUE(read_keys(full_, keys, 0)
+                  .equal(at::zeros({keys.numel(), 80}, at::kByte)));
+  EXPECT_TRUE(gate->wait_entered());
+  EXPECT_EQ(full_->get_hbm_cache_async_fetch_stats()[2], 1);
+  {
+    // A lookup of cached rows on another stream, which reads nothing.
+    const c10::StreamGuard stream_guard(
+        c10::impl::VirtualGuardImpl(at::kCUDA).getStreamFromGlobalPool(
+            c10::Device(at::kCUDA, 0)));
+    EXPECT_TRUE(
+        read_keys(full_, cached, 0).equal(expected_key_rows(cached, cached)));
+  }
+  EXPECT_EQ(exported_async_fetch_failures("timeouts"), exported_timeouts + 1);
+  gate->release();
+  ASSERT_TRUE(wait_async_fetches(full_, 2));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{2, 0, 1, 1, 0, 2}));
+  EXPECT_EQ(exported_async_fetch_failures("timeouts"), exported_timeouts + 1);
+  EXPECT_EQ(full_->get_hbm_cache_stats()[2], admitted);
+}
+
+// A read that wrote its rows but returns after the timeout never publishes
+// them: the stream that stopped waiting serves zero rows for the misses rather
+// than rows read while it copied them, nothing is admitted, and a later lookup
+// reads the rows again.
+TEST_P(HbmGenerationTest, AsyncFetchTimeoutServesZeroRowsOfAReadThatWroteThem) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch(/*timeout_ms=*/200);
+  const auto keys = at::arange(100, 140, at::kLong);
+  full_->set_embeddings(keys, key_rows(keys), 1000);
+  const auto admitted = full_->get_hbm_cache_stats()[2];
+  auto gate = std::make_shared<Gate>();
+  backend_->pause_next_read(gate);
+  const ReleaseGate release{gate};
+
+  EXPECT_TRUE(read_keys(full_, keys, 0)
+                  .equal(at::zeros({keys.numel(), 80}, at::kByte)));
+  EXPECT_TRUE(gate->wait_entered());
+  gate->release();
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{1, 0, 1, 0, 0, 1}));
+  EXPECT_EQ(full_->get_hbm_cache_stats()[2], admitted);
+  EXPECT_TRUE(read_keys(full_, keys, 0).equal(expected_key_rows(keys, keys)));
+}
+
+// A lookup that throws after its stream's wait was queued releases the stream
+// at once rather than at the timeout, and admits nothing; its read finishes.
+TEST_P(HbmGenerationTest, AsyncFetchThrowAfterTheWaitReleasesTheStream) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch(/*timeout_ms=*/60000);
+  const auto keys = at::arange(100, 140, at::kLong);
+  full_->set_embeddings(keys, key_rows(keys), 1000);
+  const auto admitted = full_->get_hbm_cache_stats()[2];
+  {
+    const AsyncFetchHook fail(
+        [] { throw std::runtime_error("Controlled failure after the wait"); });
+    EXPECT_THROW(read_keys(full_, keys, 0), std::runtime_error);
+  }
+  const auto start = std::chrono::steady_clock::now();
+  c10::impl::VirtualGuardImpl(at::kCUDA)
+      .getStream(c10::Device(at::kCUDA, 0))
+      .synchronize();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(30));
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{1, 0, 0, 0, 0, 1}));
+  EXPECT_EQ(full_->get_hbm_cache_stats()[2], admitted);
+  EXPECT_TRUE(read_keys(full_, keys, 0).equal(expected_key_rows(keys, keys)));
+}
+
+// Asynchronous lookups on pool streams, which other code may share, serve the
+// stored rows, and their reads are admitted.
+TEST_P(HbmGenerationTest, AsyncFetchOnPoolStreamsServesTheRows) {
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const auto stored = at::arange(100, 180, at::kLong);
+  full_->set_embeddings(stored, key_rows(stored), 1000);
+  const int64_t reads = GetParam() ? 2 : 0;
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::impl::VirtualGuardImpl impl(at::kCUDA);
+  const auto first = stored.narrow(0, 0, 40);
+  const auto second = stored.narrow(0, 40, 40);
+  {
+    const c10::StreamGuard stream_guard(impl.getStreamFromGlobalPool(cuda));
+    EXPECT_TRUE(
+        read_keys(full_, first, 0).equal(expected_key_rows(first, stored)));
+  }
+  const c10::StreamGuard stream_guard(impl.getStreamFromGlobalPool(cuda));
+  EXPECT_TRUE(
+      read_keys(full_, second, 0).equal(expected_key_rows(second, stored)));
+  ASSERT_TRUE(wait_async_fetches(full_, reads));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{reads, 0, 0, reads, 0, reads}));
+  const auto misses = full_->get_hbm_cache_stats()[1];
+  EXPECT_TRUE(
+      read_keys(full_, stored, 0).equal(expected_key_rows(stored, stored)));
+  EXPECT_EQ(full_->get_hbm_cache_stats()[1], misses);
+}
+
+// A read that the read pool rejects is read on the lookup's thread before its
+// stream waits for it. An admission that the admission pool rejects on a read
+// thread, which must not wait for a device, is left to the next lookup, which
+// admits it.
+TEST_P(HbmGenerationTest, AsyncFetchPoolRejectionsStillServeAndAdmitTheRows) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  struct NoRejections {
+    ~NoRejections() {
+      set_kv_hbm_cache_async_pool_rejections_for_testing(0, 0);
+    }
+  } no_rejections;
+  const auto stored = at::arange(100, 220, at::kLong);
+  full_->set_embeddings(stored, key_rows(stored), 1000);
+  const auto first = stored.narrow(0, 0, 40);
+  const auto second = stored.narrow(0, 40, 40);
+  const auto third = stored.narrow(0, 80, 40);
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::DeviceGuard guard(cuda);
+
+  set_kv_hbm_cache_async_pool_rejections_for_testing(1, 0);
+  EXPECT_TRUE(
+      read_keys(full_, first, 0).equal(expected_key_rows(first, stored)));
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{1, 0, 0, 1, 0, 1}));
+
+  // The read finishes after the lookup's thread, so the read thread hands the
+  // fetch to the admission pool, which rejects it.
+  auto gate = std::make_shared<Gate>();
+  backend_->pause_next_read_before_rows(gate);
+  const ReleaseGate release{gate};
+  set_kv_hbm_cache_async_pool_rejections_for_testing(0, 1);
+  const auto rows = full_->get_embeddings(second.to(cuda));
+  ASSERT_TRUE(gate->wait_entered());
+  gate->release();
+  EXPECT_TRUE(rows.cpu().equal(expected_key_rows(second, stored)));
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (!kv_hbm_cache_async_orphans_pending_for_testing() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(kv_hbm_cache_async_orphans_pending_for_testing());
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{2, 0, 0, 1, 0, 1}));
+
+  EXPECT_TRUE(
+      read_keys(full_, third, 0).equal(expected_key_rows(third, stored)));
+  ASSERT_TRUE(wait_async_fetches(full_, 3));
+  EXPECT_FALSE(kv_hbm_cache_async_orphans_pending_for_testing());
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{3, 0, 0, 3, 0, 3}));
+  const auto misses = full_->get_hbm_cache_stats()[1];
+  EXPECT_TRUE(
+      read_keys(full_, second, 0).equal(expected_key_rows(second, stored)));
+  EXPECT_EQ(full_->get_hbm_cache_stats()[1], misses);
+}
+
+// An admission left to the next lookup is admitted by it also once
+// --kv_hbm_cache_async_fetch_threads is back at 0, though that lookup reads its
+// own misses synchronously, so the orphan does not keep its lookup's place
+// among the direct lookups its cache runs at once.
+TEST_P(HbmGenerationTest, AsyncFetchOrphanIsAdoptedAfterThePoolsAreTurnedOff) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  struct NoRejections {
+    ~NoRejections() {
+      set_kv_hbm_cache_async_pool_rejections_for_testing(0, 0);
+    }
+  } no_rejections;
+  const auto stored = at::arange(100, 180, at::kLong);
+  full_->set_embeddings(stored, key_rows(stored), 1000);
+  const auto first = stored.narrow(0, 0, 40);
+  const auto second = stored.narrow(0, 40, 40);
+  const c10::Device cuda(at::kCUDA, 0);
+  const c10::DeviceGuard guard(cuda);
+  {
+    const AsyncFetch async_fetch;
+    auto gate = std::make_shared<Gate>();
+    backend_->pause_next_read_before_rows(gate);
+    const ReleaseGate release{gate};
+    set_kv_hbm_cache_async_pool_rejections_for_testing(0, 1);
+    const auto rows = full_->get_embeddings(first.to(cuda));
+    ASSERT_TRUE(gate->wait_entered());
+    gate->release();
+    EXPECT_TRUE(rows.cpu().equal(expected_key_rows(first, stored)));
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!kv_hbm_cache_async_orphans_pending_for_testing() &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(kv_hbm_cache_async_orphans_pending_for_testing());
+  }
+  ASSERT_EQ(FLAGS_kv_hbm_cache_async_fetch_threads, 0);
+
+  EXPECT_TRUE(
+      read_keys(full_, second, 0).equal(expected_key_rows(second, stored)));
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  EXPECT_FALSE(kv_hbm_cache_async_orphans_pending_for_testing());
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{1, 0, 0, 1, 0, 1}));
+  const auto misses = full_->get_hbm_cache_stats()[1];
+  EXPECT_TRUE(
+      read_keys(full_, first, 0).equal(expected_key_rows(first, stored)));
+  EXPECT_EQ(full_->get_hbm_cache_stats()[1], misses);
+}
+
+// A direct lookup keeps its place among the 4 a cache runs at once until its
+// read is admitted, so while 4 are in flight the next direct lookup reads its
+// misses synchronously through the sorted lookup, as before, and with the
+// pools on is exported as a capacity fallback.
+TEST_P(HbmGenerationTest, AsyncFetchCapacityFallbacksAreExported) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const auto stored = at::arange(100, 200, at::kLong);
+  full_->set_embeddings(stored, key_rows(stored), 1000);
+  const auto fallbacks = exported_cuda0_sum("direct_capacity_fallbacks");
+  auto gate = std::make_shared<Gate>();
+  std::atomic<int> held{0};
+  const AsyncFetchHook hold([&] {
+    ++held;
+    gate->pause();
+  });
+  std::vector<std::future<at::Tensor>> lookups;
+  lookups.reserve(4);
+  // Released before the lookups are waited for.
+  const ReleaseGate release{gate};
+  for (int lookup = 0; lookup < 4; ++lookup) {
+    lookups.push_back(std::async(std::launch::async, [&, lookup] {
+      const c10::StreamGuard stream_guard(
+          c10::impl::VirtualGuardImpl(at::kCUDA).getStreamFromGlobalPool(
+              c10::Device(at::kCUDA, 0)));
+      return read_keys(full_, stored.narrow(0, 20 * lookup, 20), 0);
+    }));
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (held.load() < 4 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_EQ(held.load(), 4);
+
+  const auto last = stored.narrow(0, 80, 20);
+  EXPECT_TRUE(read_keys(full_, last, 0).equal(expected_key_rows(last, stored)));
+  EXPECT_EQ(exported_cuda0_sum("direct_capacity_fallbacks"), fallbacks + 1);
+  EXPECT_EQ(full_->get_hbm_cache_direct_output_stats()[3], 1);
+  gate->release();
+  for (int lookup = 0; lookup < 4; ++lookup) {
+    const auto keys = stored.narrow(0, 20 * lookup, 20);
+    EXPECT_TRUE(lookups[lookup].get().equal(expected_key_rows(keys, stored)));
+  }
+  ASSERT_TRUE(wait_async_fetches(full_, 4));
+  // The fifth lookup read its misses on its own thread.
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{4, 0, 0, 4, 0, 4}));
+}
+
+// A lookup queues the read of its misses before its stream waits for it, so a
+// wait for the whole device on the lookup's thread right after that, as an
+// allocator freeing cached memory does, ends with the read instead of making
+// the stream give up on it.
+TEST_P(HbmGenerationTest, AsyncFetchReadIsQueuedBeforeTheStreamWaitsForIt) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const auto keys = at::arange(100, 140, at::kLong);
+  full_->set_embeddings(keys, key_rows(keys), 1000);
+  const AsyncFetchHook device_wait(
+      [] { c10::impl::VirtualGuardImpl(at::kCUDA).synchronizeDevice(0); });
+
+  EXPECT_TRUE(read_keys(full_, keys, 0).equal(expected_key_rows(keys, keys)));
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{1, 0, 0, 1, 0, 1}));
+}
+
+// A backend write that completes after a lookup's asynchronous read but before
+// its deferred admission rejects the admission, as it does for a synchronous
+// read: the lookup serves the rows it read, and the next lookup reads the
+// written rows and admits them, more than the host admission takes at once, so
+// that the lookup after it misses nothing.
+TEST_P(HbmGenerationTest, AsyncFetchAdmissionAfterCompletedUpdateIsRejected) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only direct-output lookups read misses asynchronously";
+  }
+  const RocmFastPaths rocm_fast_paths;
+  const AsyncFetch async_fetch;
+  const auto keys = at::arange(40, at::kLong);
+  full_->set_embeddings(keys, at::full({40, 72}, 10, at::kByte), 1000);
+  {
+    // The admission cannot start before the lookup's thread is past the hook,
+    // so the write lands between the read and the admission. Pausing the read
+    // across the write instead would deadlock until the timeout: the write's
+    // allocations can wait for the lookup's stream, which waits for the read.
+    const AsyncFetchHook write_after_read([&] {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(60);
+      while (full_->get_hbm_cache_async_fetch_stats()[0] < 1 &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      early_->set_embeddings(keys, at::full({40, 72}, 20, at::kByte), 1000);
+    });
+    expect_rows(read_keys(full_, keys, 0), 10);
+  }
+  ASSERT_TRUE(wait_async_fetches(full_, 1));
+  EXPECT_EQ(full_->get_hbm_cache_generation_stats()[3], 40);
+  EXPECT_EQ(full_->get_hbm_cache_fused_admission_stats()[0], 0);
+
+  expect_rows(read_keys(full_, keys, 0), 20);
+  ASSERT_TRUE(wait_async_fetches(full_, 2));
+  EXPECT_EQ(full_->get_hbm_cache_fused_admission_stats()[1], 1);
+  EXPECT_EQ(
+      full_->get_hbm_cache_async_fetch_stats(),
+      (std::vector<int64_t>{2, 0, 0, 2, 0, 2}));
+  const auto misses = full_->get_hbm_cache_stats()[1];
+  expect_rows(read_keys(full_, keys, 0), 20);
+  EXPECT_EQ(full_->get_hbm_cache_stats()[1], misses);
 }
 
 TEST_P(HbmGenerationTest, LoaderShapedWriteInvalidatesLiveCache) {

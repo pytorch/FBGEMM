@@ -32,6 +32,10 @@ TORCH_LIBRARY_FRAGMENT(fbgemm, m) {
       "kv_hbm_cache_merge_direct_hits", kv_hbm_cache_merge_direct_hits_cuda);
   DISPATCH_TO_CUDA("kv_hbm_cache_pad_output", kv_hbm_cache_pad_output_cuda);
   DISPATCH_TO_CUDA(
+      "kv_hbm_cache_wait_host_flag", kv_hbm_cache_wait_host_flag_cuda);
+  DISPATCH_TO_CUDA(
+      "kv_hbm_cache_private_stream", kv_hbm_cache_private_stream_cuda);
+  DISPATCH_TO_CUDA(
       "direct_mapped_lxu_cache_lookup", direct_mapped_lxu_cache_lookup_cuda);
   DISPATCH_TO_CUDA("lxu_cache_flush", lxu_cache_flush_cuda);
   DISPATCH_TO_ALL("lxu_cache_slot", host_lxu_cache_slot);
