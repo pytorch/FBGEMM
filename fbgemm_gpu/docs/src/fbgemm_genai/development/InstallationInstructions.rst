@@ -42,12 +42,12 @@ PyTorch PIP is the preferred channel for installing FBGEMM GenAI:
   # !! Run inside the Conda environment !!
 
   # CUDA Nightly
-  pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cu126/
-  pip install --pre fbgemm-genai --index-url https://download.pytorch.org/whl/nightly/cu126/
+  pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cu132/
+  pip install --pre fbgemm-gpu-genai --index-url https://download.pytorch.org/whl/nightly/cu132/
 
   # CUDA Release
-  pip install torch --index-url https://download.pytorch.org/whl/cu126/
-  pip install fbgemm-genai --index-url https://download.pytorch.org/whl/cu126/
+  pip install torch --index-url https://download.pytorch.org/whl/cu132/
+  pip install fbgemm-gpu-genai --index-url https://download.pytorch.org/whl/cu132/
 
   # Test the installation
   python -c "import torch; import fbgemm_gpu.experimental.gen_ai"
