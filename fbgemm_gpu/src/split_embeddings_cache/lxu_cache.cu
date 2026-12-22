@@ -156,9 +156,9 @@ __launch_bounds__(kKvDirectThreads) void kv_hbm_cache_direct_probe_kernel(
     int64_t assoc,
     int64_t table_mask,
     int64_t tick) {
-  const auto lane = threadIdx.x % 32;
-  const auto warp = threadIdx.x / 32;
-  constexpr int kWarps = kKvDirectThreads / 32;
+  const auto lane = threadIdx.x % kWarpSize;
+  const auto warp = threadIdx.x / kWarpSize;
+  constexpr int kWarps = kKvDirectThreads / kWarpSize;
   int hits = 0;
   for (int64_t index = static_cast<int64_t>(blockIdx.x) * kWarps + warp;
        index < num_keys;
@@ -183,7 +183,7 @@ __launch_bounds__(kKvDirectThreads) void kv_hbm_cache_direct_probe_kernel(
           reinterpret_cast<uint4*>(output_rows + index * kKvDirectRowBytes);
       for (int chunk = lane;
            chunk < static_cast<int>(kKvDirectRowBytes / sizeof(uint4));
-           chunk += 32) {
+           chunk += kWarpSize) {
         destination[chunk] = source[chunk];
       }
     } else if (lane == 0) {
@@ -450,7 +450,7 @@ __device__ bool kv_hbm_prepare_admission_set(
 }
 
 __global__
-__launch_bounds__(32 * kKvAdmitWarps) void kv_hbm_cache_admission_probe_kernel(
+__launch_bounds__(kWarpSize* kKvAdmitWarps) void kv_hbm_cache_admission_probe_kernel(
     const int64_t* __restrict__ keys,
     const int64_t* __restrict__ tags,
     int64_t* __restrict__ epochs,
@@ -735,9 +735,6 @@ kv_hbm_cache_lookup_direct_cuda(
                   sizeof(uint4) ==
               0,
       "KV HBM direct rows must be 16-byte-aligned contiguous uint8 80-byte rows");
-#ifdef USE_ROCM
-  TORCH_CHECK(false, "KV HBM direct lookup requires CUDA with 32-thread warps");
-#endif
   CUDA_DEVICE_GUARD(keys);
   const auto num_keys = keys.numel();
   auto output_rows =
@@ -756,7 +753,7 @@ kv_hbm_cache_lookup_direct_cuda(
     table_capacity *= 2;
   }
   const auto probe_blocks = std::min<int64_t>(
-      div_round_up(num_keys, kKvDirectThreads / 32),
+      div_round_up(num_keys, kKvDirectThreads / kWarpSizeHost()),
       get_max_thread_blocks_for_cache_kernels_());
   const auto stream = at::cuda::getCurrentCUDAStream();
   auto miss_keys_in = at::empty({num_keys}, keys.options());
@@ -1037,9 +1034,6 @@ std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(
   if (generation <= 0 || generation > std::numeric_limits<int64_t>::max() / 2) {
     return {0, 0, false, false, true, false};
   }
-#ifdef USE_ROCM
-  return {0, 0, false, false, false, true};
-#endif
   if (assoc > kKvHbmMaxWays || num_keys > std::numeric_limits<int32_t>::max() ||
       num_sets > std::numeric_limits<int32_t>::max()) {
     return {0, 0, false, false, false, true};
@@ -1071,7 +1065,7 @@ std::tuple<int64_t, int64_t, bool, bool, bool, bool> kv_hbm_cache_admit_impl(
   FBGEMM_LAUNCH_KERNEL(
       kv_hbm_cache_admission_probe_kernel,
       probe_blocks,
-      dim3(32, kKvAdmitWarps),
+      dim3(kWarpSizeHost(), kKvAdmitWarps),
       0,
       stream,
       keys.const_data_ptr<int64_t>(),
