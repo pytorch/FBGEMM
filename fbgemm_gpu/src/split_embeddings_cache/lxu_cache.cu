@@ -982,11 +982,15 @@ namespace {
 struct KvHostFlagWait {
   Tensor ready;
   int64_t timeout_ms;
+  std::chrono::steady_clock::time_point queued;
   // timeout_ms after the wait was queued, so a host function that starts late,
   // e.g. behind another stream's, does not wait the whole timeout again.
   std::chrono::steady_clock::time_point deadline;
   // One int64 that a timeout adds 1 to; undefined when the caller passed none.
   Tensor timeouts;
+  // [waits, queue us, spin us] totals the host function adds to; undefined
+  // when the caller passed none.
+  Tensor timing;
 };
 
 // Whether the stream still waits on a flag of this value: an unset flag may yet
@@ -994,6 +998,25 @@ struct KvHostFlagWait {
 bool kv_host_flag_pending(int32_t value) {
   return value == kKvHbmCacheHostFlagUnset ||
       value == kKvHbmCacheHostFlagPublishing;
+}
+
+// Adds one wait, the microseconds from queueing it to `started`, and the
+// microseconds from `started` until now, to `wait.timing`.
+void kv_host_flag_add_timing(
+    const KvHostFlagWait& wait,
+    std::chrono::steady_clock::time_point started) {
+  const auto micros = [](std::chrono::steady_clock::duration elapsed) {
+    return static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+  };
+  auto* totals = wait.timing.data_ptr<int64_t>();
+  __atomic_fetch_add(totals, int64_t{1}, __ATOMIC_RELAXED);
+  __atomic_fetch_add(
+      totals + 1, micros(started - wait.queued), __ATOMIC_RELAXED);
+  __atomic_fetch_add(
+      totals + 2,
+      micros(std::chrono::steady_clock::now() - started),
+      __ATOMIC_RELAXED);
 }
 
 // Whether a timed-out or failed wait may log: at most once every 10 s per
@@ -1010,14 +1033,17 @@ bool kv_host_flag_timeout_log_due() {
 }
 
 // A host function runs on a CUDA runtime thread, so this one makes no CUDA call
-// and throws nothing. The flag and the timeout counter are not pinned, so
-// dropping what may be the last references to them frees ordinary host memory.
-// Past the deadline only an unset flag times out: a publishing one is waited
-// for until it is set.
+// and throws nothing. The flag, the timeout counter and the timing totals are
+// not pinned, so dropping what may be the last references to them frees
+// ordinary host memory. Past the deadline only an unset flag times out: a
+// publishing one is waited for until it is set.
 void kv_hbm_cache_wait_host_flag_fn(void* user_data) noexcept {
   const std::unique_ptr<KvHostFlagWait> wait(
       static_cast<KvHostFlagWait*>(user_data));
   try {
+    const bool timed = wait->timing.defined();
+    const auto started =
+        timed ? std::chrono::steady_clock::now() : wait->queued;
     auto* flag = wait->ready.data_ptr<int32_t>();
     for (int64_t polls = 0;
          kv_host_flag_pending(__atomic_load_n(flag, __ATOMIC_ACQUIRE));
@@ -1039,13 +1065,16 @@ void kv_hbm_cache_wait_host_flag_fn(void* user_data) noexcept {
           LOG(ERROR) << "KV HBM host flag still unset " << wait->timeout_ms
                      << " ms after its wait was queued; its stream runs on";
         }
-        return;
+        break;
       }
       if (polls < 64) {
         std::this_thread::yield();
       } else {
         std::this_thread::sleep_for(std::chrono::microseconds(10));
       }
+    }
+    if (timed) {
+      kv_host_flag_add_timing(*wait, started);
     }
   } catch (...) {
     if (kv_host_flag_timeout_log_due()) {
@@ -1060,7 +1089,8 @@ DLL_PUBLIC void kv_hbm_cache_wait_host_flag_cuda(
     const Tensor& ready,
     const Tensor& device_anchor,
     int64_t timeout_ms,
-    const std::optional<Tensor>& timeouts) {
+    const std::optional<Tensor>& timeouts,
+    const std::optional<Tensor>& timing) {
   TORCH_CHECK(
       device_anchor.is_cuda(), "KV HBM host flag waits need a CUDA anchor");
   TORCH_CHECK(
@@ -1074,13 +1104,23 @@ DLL_PUBLIC void kv_hbm_cache_wait_host_flag_cuda(
            timeouts->numel() == 1 && !timeouts->is_pinned()),
       "KV HBM host flag timeout counter must be one int64 in unpinned CPU "
       "memory: its host function may free it");
+  TORCH_CHECK(
+      !timing.has_value() ||
+          (timing->is_cpu() && timing->scalar_type() == at::kLong &&
+           timing->numel() == 3 && timing->is_contiguous() &&
+           !timing->is_pinned()),
+      "KV HBM host flag timing must be three contiguous int64 in unpinned CPU "
+      "memory: its host function may free it");
   TORCH_CHECK(timeout_ms > 0, "KV HBM host flag timeout must be positive");
   CUDA_DEVICE_GUARD(device_anchor);
+  const auto queued = std::chrono::steady_clock::now();
   auto wait = std::make_unique<KvHostFlagWait>(KvHostFlagWait{
       ready,
       timeout_ms,
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms),
-      timeouts.value_or(Tensor())});
+      queued,
+      queued + std::chrono::milliseconds(timeout_ms),
+      timeouts.value_or(Tensor()),
+      timing.value_or(Tensor())});
   AT_CUDA_CHECK(cudaLaunchHostFunc(
       at::cuda::getCurrentCUDAStream(),
       kv_hbm_cache_wait_host_flag_fn,

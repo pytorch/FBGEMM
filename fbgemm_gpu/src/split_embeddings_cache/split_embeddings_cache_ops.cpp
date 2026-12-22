@@ -55,9 +55,12 @@ TORCH_LIBRARY_FRAGMENT(fbgemm, m) {
   // another thread sets `ready` (one int32 in unpinned CPU memory) to 1. If it
   // is still 0 timeout_ms after the wait was queued, the wait sets it to 2 and
   // adds 1 to `timeouts` (one int64 in unpinned CPU memory) if given; 3 holds
-  // the stream until 1 regardless of the timeout.
+  // the stream until 1 regardless of the timeout. With `timing` (three int64
+  // in unpinned CPU memory), the wait then adds 1, the microseconds from its
+  // queueing to its start, and the microseconds from its start to its end to
+  // it.
   m.def(
-      "kv_hbm_cache_wait_host_flag(Tensor(a!) ready, Tensor device_anchor, int timeout_ms, Tensor(b!)? timeouts=None) -> ()");
+      "kv_hbm_cache_wait_host_flag(Tensor(a!) ready, Tensor device_anchor, int timeout_ms, Tensor(b!)? timeouts=None, Tensor(c!)? timing=None) -> ()");
   // [stream id, device index, device type] of a stream of device_anchor's
   // device that no other code gets: created at the first call for the device
   // and never destroyed.
