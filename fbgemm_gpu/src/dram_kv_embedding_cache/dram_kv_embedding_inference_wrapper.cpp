@@ -59,6 +59,12 @@ DEFINE_bool(
     "lookup rows in request order with one fused kernel instead of sorting "
     "unique ids. set_hbm_cache_direct_output overrides it.");
 DEFINE_bool(
+    kv_hbm_cache_rocm_fast_paths,
+    false,
+    "On ROCm, let KV HBM row caches run the direct-output lookup and fused "
+    "admission kernels when they are enabled, as on CUDA. Without it ROCm "
+    "uses the sorted lookup and host admission. No effect on CUDA.");
+DEFINE_bool(
     kv_hbm_cache_admit_zero_rows,
     false,
     "Admit the all-zero rows the backend returns for absent ids to KV HBM row "
@@ -271,6 +277,14 @@ constexpr int64_t kHbmCacheProbeChunkKeys = 1 << 16;
 // Batches of at most this many keys take the host admission path instead of
 // the fused kernels.
 constexpr int64_t kHbmCacheMinFusedAdmissionKeys = 32;
+
+// USE_ROCM is not defined for this CPU library, so ROCm is detected at run
+// time. There the direct-output lookup and fused admission kernels run only
+// with --kv_hbm_cache_rocm_fast_paths.
+bool hbm_cache_fast_paths_supported() {
+  static const bool rocm = at::detail::getCUDAHooks().hasROCM();
+  return !rocm || FLAGS_kv_hbm_cache_rocm_fast_paths;
+}
 
 // How often lookups retry HBM caches disabled after a failed cache update;
 // zero keeps them disabled.
@@ -764,17 +778,10 @@ class KVHbmRowCache {
       ++direct_fallback_unsupported_;
       return std::nullopt;
     }
-    // USE_ROCM is not defined for this CPU library; ask the runtime instead.
-    // The direct kernel assumes 32-lane warps.
-    static const bool direct_supported = [] {
-      const bool supported = !at::detail::getCUDAHooks().hasROCM();
-      if (!supported) {
-        LOG(WARNING) << "KV HBM direct output is not supported on this GPU; "
-                        "using the non-direct lookup";
-      }
-      return supported;
-    }();
-    if (!direct_supported) {
+    if (!hbm_cache_fast_paths_supported()) {
+      LOG_FIRST_N(WARNING, 1)
+          << "KV HBM direct output on ROCm needs "
+             "--kv_hbm_cache_rocm_fast_paths; using the non-direct lookup";
       ++direct_fallback_unsupported_;
       return std::nullopt;
     }
@@ -1602,6 +1609,10 @@ class KVHbmRowCache {
     }
     if (keys.numel() <= kHbmCacheMinFusedAdmissionKeys) {
       ++fallback_small_batch_;
+      return false;
+    }
+    if (!hbm_cache_fast_paths_supported()) {
+      ++fallback_unsupported_;
       return false;
     }
     if (!admission_epochs_.defined()) {
