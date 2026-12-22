@@ -489,12 +489,12 @@ with the version of FBGEMM GenAI you plan to install.</p>
 <div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="c1"># !! Run inside the Conda environment !!</span>
 
 <span class="c1"># CUDA Nightly</span>
-pip<span class="w"> </span>install<span class="w"> </span>--pre<span class="w"> </span>torch<span class="w"> </span>--index-url<span class="w"> </span>https://download.pytorch.org/whl/nightly/cu126/
-pip<span class="w"> </span>install<span class="w"> </span>--pre<span class="w"> </span>fbgemm-genai<span class="w"> </span>--index-url<span class="w"> </span>https://download.pytorch.org/whl/nightly/cu126/
+pip<span class="w"> </span>install<span class="w"> </span>--pre<span class="w"> </span>torch<span class="w"> </span>--index-url<span class="w"> </span>https://download.pytorch.org/whl/nightly/cu132/
+pip<span class="w"> </span>install<span class="w"> </span>--pre<span class="w"> </span>fbgemm-gpu-genai<span class="w"> </span>--index-url<span class="w"> </span>https://download.pytorch.org/whl/nightly/cu132/
 
 <span class="c1"># CUDA Release</span>
-pip<span class="w"> </span>install<span class="w"> </span>torch<span class="w"> </span>--index-url<span class="w"> </span>https://download.pytorch.org/whl/cu126/
-pip<span class="w"> </span>install<span class="w"> </span>fbgemm-genai<span class="w"> </span>--index-url<span class="w"> </span>https://download.pytorch.org/whl/cu126/
+pip<span class="w"> </span>install<span class="w"> </span>torch<span class="w"> </span>--index-url<span class="w"> </span>https://download.pytorch.org/whl/cu132/
+pip<span class="w"> </span>install<span class="w"> </span>fbgemm-gpu-genai<span class="w"> </span>--index-url<span class="w"> </span>https://download.pytorch.org/whl/cu132/
 
 <span class="c1"># Test the installation</span>
 python<span class="w"> </span>-c<span class="w"> </span><span class="s2">"import torch; import fbgemm_gpu.experimental.gen_ai"</span>
