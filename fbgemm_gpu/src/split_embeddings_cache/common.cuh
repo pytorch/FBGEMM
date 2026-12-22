@@ -74,11 +74,15 @@ Tensor kv_hbm_cache_pad_output_cuda(
 // (fbgemm_gpu::kKvHbmCacheHostFlag*). timeout_ms after it was queued it moves a
 // flag still unset to timed out and adds 1 to `timeouts`, one int64 in
 // unpinned CPU memory, if given; a publishing flag holds it until it is set.
+// With `timing`, three int64 in unpinned CPU memory, the wait then adds 1, the
+// microseconds from its queueing to its start, and the microseconds from its
+// start to its end to them, with relaxed atomics.
 void kv_hbm_cache_wait_host_flag_cuda(
     const Tensor& ready,
     const Tensor& device_anchor,
     int64_t timeout_ms,
-    const std::optional<Tensor>& timeouts);
+    const std::optional<Tensor>& timeouts,
+    const std::optional<Tensor>& timing);
 
 // [stream id, device index, device type] of a non-blocking stream of
 // device_anchor's device that is created at the first call for that device,
