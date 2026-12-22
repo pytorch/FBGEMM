@@ -42,11 +42,11 @@ TORCH_LIBRARY_FRAGMENT(fbgemm, m) {
   m.def(
       "kv_hbm_cache_lookup(Tensor unique_keys, Tensor tags, Tensor cache_rows, Tensor(a!) lru, int tick) -> (Tensor, Tensor)");
   m.def(
-      "kv_hbm_cache_admit(Tensor keys, Tensor input_rows, Tensor(a!) tags, Tensor(b!) cache_rows, Tensor(c!) lru, Tensor(d!) epochs, Tensor(e!) heads, Tensor(f!) counts, Tensor(g!) next, Tensor(h!) touched, int tick, int generation) -> (int, int, bool, bool, bool, bool)");
+      "kv_hbm_cache_admit(Tensor keys, Tensor input_rows, Tensor(a!) tags, Tensor(b!) cache_rows, Tensor(c!) lru, Tensor(d!) epochs, Tensor(e!) heads, Tensor(f!) counts, Tensor(g!) next, Tensor(h!) touched, int tick, int generation, int min_fused_keys=32) -> (int, int, bool, bool, bool, bool)");
   m.def(
       "kv_hbm_cache_lookup_direct(Tensor keys, Tensor tags, Tensor cache_rows, Tensor(a!) lru, int tick) -> (Tensor, Tensor, Tensor, Tensor, int)");
   m.def(
-      "kv_hbm_cache_admit_direct(Tensor keys, Tensor input_rows, Tensor(a!) tags, Tensor(b!) cache_rows, Tensor(c!) lru, Tensor(d!) epochs, Tensor(e!) heads, Tensor(f!) counts, Tensor(g!) next, Tensor(h!) touched, Tensor miss_slots, Tensor miss_rank, Tensor(i!) output_rows, int tick, int generation) -> (int, int, bool, bool, bool, bool)");
+      "kv_hbm_cache_admit_direct(Tensor keys, Tensor input_rows, Tensor(a!) tags, Tensor(b!) cache_rows, Tensor(c!) lru, Tensor(d!) epochs, Tensor(e!) heads, Tensor(f!) counts, Tensor(g!) next, Tensor(h!) touched, Tensor miss_slots, Tensor miss_rank, Tensor(i!) output_rows, int tick, int generation, int min_fused_keys=32) -> (int, int, bool, bool, bool, bool)");
   m.def(
       "kv_hbm_cache_merge_direct_hits(Tensor miss_slots, Tensor miss_rank, Tensor backend_hits) -> Tensor");
   m.def(
