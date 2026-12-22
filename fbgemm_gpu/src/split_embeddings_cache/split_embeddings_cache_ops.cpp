@@ -51,6 +51,17 @@ TORCH_LIBRARY_FRAGMENT(fbgemm, m) {
       "kv_hbm_cache_merge_direct_hits(Tensor miss_slots, Tensor miss_rank, Tensor backend_hits) -> Tensor");
   m.def(
       "kv_hbm_cache_pad_output(Tensor input_rows, Tensor miss_slots, Tensor miss_rank, Tensor(a!) output_rows) -> Tensor");
+  // Holds later work on the current stream of device_anchor's device until
+  // another thread sets `ready` (one int32 in unpinned CPU memory) to 1. If it
+  // is still 0 timeout_ms after the wait was queued, the wait sets it to 2 and
+  // adds 1 to `timeouts` (one int64 in unpinned CPU memory) if given; 3 holds
+  // the stream until 1 regardless of the timeout.
+  m.def(
+      "kv_hbm_cache_wait_host_flag(Tensor(a!) ready, Tensor device_anchor, int timeout_ms, Tensor(b!)? timeouts=None) -> ()");
+  // [stream id, device index, device type] of a stream of device_anchor's
+  // device that no other code gets: created at the first call for the device
+  // and never destroyed.
+  m.def("kv_hbm_cache_private_stream(Tensor device_anchor) -> int[]");
   m.def(
       "reset_weight_momentum(Tensor dev_weights, Tensor uvm_weights, Tensor lxu_cache_weights, Tensor weights_placements, Tensor weights_offsets, Tensor momentum1_dev, Tensor momentum1_uvm, Tensor momentum1_placements, Tensor momentum1_offsets, Tensor D_offsets, Tensor pruned_indices, Tensor pruned_indices_offsets, Tensor logical_table_ids, Tensor buffer_ids, Tensor cache_hash_size_cumsum, Tensor lxu_cache_state, int total_cache_hash_size) -> ()");
   m.def(

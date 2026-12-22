@@ -200,6 +200,17 @@ inline SparseType getSparseType(at::ScalarType dtype) {
   }
 };
 
+// Values of the int32 host flag that fbgemm::kv_hbm_cache_wait_host_flag holds
+// a stream on while an asynchronous KV HBM miss read runs: unset until the read
+// publishes its rows, publishing while it writes them into the rows the stream
+// reads after the wait, set once it is done, and timed out once the wait gave
+// up on a flag still unset. A publishing flag does not time out, so the stream
+// reads either every row of the read or none.
+[[maybe_unused]] constexpr int32_t kKvHbmCacheHostFlagUnset = 0;
+[[maybe_unused]] constexpr int32_t kKvHbmCacheHostFlagSet = 1;
+[[maybe_unused]] constexpr int32_t kKvHbmCacheHostFlagTimedOut = 2;
+[[maybe_unused]] constexpr int32_t kKvHbmCacheHostFlagPublishing = 3;
+
 } // namespace fbgemm_gpu
 
 namespace nbit {
