@@ -216,6 +216,19 @@ inline SparseType getSparseType(at::ScalarType dtype) {
 // KVHbmRowCache::lookup_direct applies before it falls back.
 [[maybe_unused]] constexpr int64_t kKvHbmCacheDirectMaxKeys = 1 << 20;
 
+// Words of the [sequence, hits, misses] header that
+// fbgemm::kv_hbm_cache_lookup_direct_mapped writes before the miss keys in a
+// mapped status buffer.
+[[maybe_unused]] constexpr int64_t kKvHbmCacheMappedStatusHeaderWords = 3;
+// Where fbgemm::kv_hbm_cache_lookup_direct_mapped took a lookup's status and
+// miss keys from, as its last output: both from the mapped status buffer; the
+// status from the buffer and the miss keys, which did not fit there, from the
+// device; or both from the device, because the buffer held no valid status
+// once the stream was idle.
+[[maybe_unused]] constexpr int64_t kKvHbmCacheMappedFromBuffer = 0;
+[[maybe_unused]] constexpr int64_t kKvHbmCacheMappedKeysCopied = 1;
+[[maybe_unused]] constexpr int64_t kKvHbmCacheMappedStatusCopied = 2;
+
 } // namespace fbgemm_gpu
 
 namespace nbit {

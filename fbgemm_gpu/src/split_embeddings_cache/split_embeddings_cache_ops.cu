@@ -27,6 +27,9 @@ TORCH_LIBRARY_FRAGMENT(fbgemm, m) {
   DISPATCH_TO_CUDA("kv_hbm_cache_admit", kv_hbm_cache_admit_cuda);
   DISPATCH_TO_CUDA(
       "kv_hbm_cache_lookup_direct", kv_hbm_cache_lookup_direct_cuda);
+  DISPATCH_TO_CUDA(
+      "kv_hbm_cache_lookup_direct_mapped",
+      kv_hbm_cache_lookup_direct_mapped_cuda);
   DISPATCH_TO_CUDA("kv_hbm_cache_admit_direct", kv_hbm_cache_admit_direct_cuda);
   DISPATCH_TO_CUDA(
       "kv_hbm_cache_merge_direct_hits", kv_hbm_cache_merge_direct_hits_cuda);

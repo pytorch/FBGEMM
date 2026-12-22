@@ -187,6 +187,35 @@ DEFINE_int64(
     "other cache at its first zero-copy read; either way it logs the ring's "
     "size and keeps it. Values above 1048576, the most keys of a direct "
     "lookup, are taken as 1048576; values below 1 copy every read's rows.");
+DEFINE_bool(
+    kv_hbm_cache_direct_mapped_status,
+    false,
+    "Have each direct-output KV HBM row cache lookup hand its hit and miss "
+    "counts and its miss keys to its thread through a device-mapped pinned "
+    "host buffer of its cache, which its last kernel fills and then marks "
+    "with a sequence number that the thread polls for, instead of copying "
+    "the counts to the host, synchronizing its stream, sorting the misses by "
+    "key on the device and copying them to the host. The misses then keep "
+    "the order in which the kernels found them, which can differ between "
+    "runs, and so can which keys an admission caches when more keys not "
+    "cached yet than a set has ways map to it, and which of several equally "
+    "recent ways it evicts; the served rows do not. Lookups of more misses "
+    "than --kv_hbm_cache_direct_mapped_status_max_misses copy their keys "
+    "from the device after the poll. A lookup that finds no valid status in "
+    "the buffer once its stream is idle copies its status and keys from the "
+    "device. A cache whose buffer cannot be allocated, or after such a "
+    "lookup or a failed lookup through the buffer, keeps the synchronized "
+    "copy, and logs why.");
+DEFINE_int64(
+    kv_hbm_cache_direct_mapped_status_max_misses,
+    65536,
+    "Miss keys that the mapped status buffer of each KV HBM row cache "
+    "(--kv_hbm_cache_direct_mapped_status) holds, fixed at the cache's first "
+    "such lookup: the buffer takes 8 x (3 + this many) bytes of pinned host "
+    "memory (512 KiB at the default) per cache, and a process has one cache "
+    "per KV backend and device. Values above 1048576, the most keys of a "
+    "direct lookup, are taken as 1048576; values below 0 as 0, which copies "
+    "every lookup's miss keys from the device.");
 
 namespace fbgemm_gpu {
 namespace {
@@ -878,9 +907,11 @@ class KVBackendMutationState {
 // the same backend on the same device. Lookups copy hit rows into a per-call
 // buffer under the lock, so later evictions cannot change rows a caller has
 // already taken. Every locked section waits for its stream after the last
-// kernel it queued on the cache's tensors, which orders cache mutations across
-// the callers' streams; kernels on a call's own tensors may still be running
-// when the lock is released.
+// kernel it queued on the cache's tensors (a direct lookup with
+// --kv_hbm_cache_direct_mapped_status waits instead for a later kernel on its
+// stream to publish its status to the host), which orders cache mutations
+// across the callers' streams; kernels on a call's own tensors may still be
+// running when the lock is released.
 class KVHbmRowCache {
  public:
   // Tag of empty and invalidated ways. Key -1 is never cached, so it cannot
@@ -1016,6 +1047,12 @@ class KVHbmRowCache {
     }
     record_lock_wait(kProbeLockNs, lock_start);
     auto lease = std::make_shared<DirectLease>(direct_inflight_);
+    if (FLAGS_kv_hbm_cache_direct_mapped_status) {
+      if (mapped_status_locked()) {
+        return lookup_direct_mapped_locked(keys, *generation, std::move(lease));
+      }
+      call_timing_[kMappedFallbacks].fetch_add(1, std::memory_order_relaxed);
+    }
     using Result =
         std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, int64_t>;
     using Signature = Result(
@@ -1184,6 +1221,17 @@ class KVHbmRowCache {
         direct_sorted_miss_keys_.load(),
         direct_fallback_unsupported_.load(),
         direct_fallback_capacity_.load()};
+  }
+
+  // [direct lookups through the mapped status buffer, those of them that
+  // copied their miss keys from the device, direct lookups that copied their
+  // status because the cache had no buffer] with
+  // --kv_hbm_cache_direct_mapped_status.
+  std::vector<int64_t> direct_mapped_status_stats() const {
+    return {
+        call_timing_[kMappedLookups].load(),
+        call_timing_[kMappedKeyCopies].load(),
+        call_timing_[kMappedFallbacks].load()};
   }
 
   // Wall time of one cached lookup, split where the backend read of its misses
@@ -1835,6 +1883,133 @@ class KVHbmRowCache {
   }
 
  private:
+  // A direct lookup through the mapped status buffer: the op's last kernel
+  // publishes the status and miss keys there after the probe kernel, the only
+  // kernel on the cache's tensors, and the op polls for them, so it returns
+  // only after that kernel. After a failure a kernel may still publish there
+  // later, so the buffer is retired, as it is after a lookup that found no
+  // valid status there and copied it from the device.
+  DirectLookup lookup_direct_mapped_locked(
+      const at::Tensor& keys,
+      int64_t generation,
+      std::shared_ptr<DirectLease> lease) {
+    using Result = std::tuple<
+        at::Tensor,
+        at::Tensor,
+        at::Tensor,
+        at::Tensor,
+        at::Tensor,
+        int64_t,
+        int64_t>;
+    using Signature = Result(
+        const at::Tensor&,
+        const at::Tensor&,
+        const at::Tensor&,
+        const at::Tensor&,
+        int64_t,
+        const at::Tensor&,
+        const at::Tensor&,
+        int64_t);
+    static const auto op =
+        c10::Dispatcher::singleton()
+            .findSchemaOrThrow("fbgemm::kv_hbm_cache_lookup_direct_mapped", "")
+            .typed<Signature>();
+    const auto next_tick = tick_ + 1;
+    Result result;
+    try {
+      result = op.call(
+          keys,
+          tags_,
+          rows_,
+          lru_,
+          next_tick,
+          mapped_status_host_,
+          mapped_status_device_,
+          ++mapped_status_sequence_);
+    } catch (...) {
+      mapped_status_retired_ = true;
+      LOG(ERROR) << "KV HBM row cache on " << device_
+                 << ": a direct lookup through the mapped status buffer "
+                 << "failed, so the buffer is retired, as a kernel of the "
+                 << "lookup may still write it: "
+                 << folly::exceptionStr(std::current_exception());
+      throw;
+    }
+    auto& [rows, miss_keys, miss_keys_cpu, miss_slots, miss_rank, hits, copied] =
+        result;
+    tick_ = next_tick;
+    hits_ += hits;
+    misses_ += miss_keys.numel();
+    lookups_ += keys.numel();
+    ++direct_lookup_calls_;
+    call_timing_[kMappedLookups].fetch_add(1, std::memory_order_relaxed);
+    if (copied != kKvHbmCacheMappedFromBuffer) {
+      call_timing_[kMappedKeyCopies].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (copied == kKvHbmCacheMappedStatusCopied) {
+      mapped_status_retired_ = true;
+      LOG(ERROR) << "KV HBM row cache on " << device_ << ": direct lookup "
+                 << mapped_status_sequence_
+                 << " found no valid status in its mapped status buffer once "
+                 << "its stream was idle, so it copied its status from the "
+                 << "device, and the buffer is retired";
+    }
+    maybe_log_stats_locked();
+    return DirectLookup{
+        generation,
+        std::move(lease),
+        std::move(rows),
+        std::move(miss_keys),
+        std::move(miss_keys_cpu),
+        std::move(miss_slots),
+        std::move(miss_rank)};
+  }
+
+  // Whether direct lookups can take the mapped status buffer, allocating it at
+  // the first call: the header words, then
+  // --kv_hbm_cache_direct_mapped_status_max_misses miss keys, in one
+  // device-mapped pinned host allocation.
+  bool mapped_status_locked() {
+    if (mapped_status_retired_) {
+      return false;
+    }
+    if (mapped_status_host_.defined()) {
+      return true;
+    }
+    const auto max_misses = std::clamp<int64_t>(
+        FLAGS_kv_hbm_cache_direct_mapped_status_max_misses,
+        0,
+        kHbmCacheDirectMaxKeys);
+    try {
+      using Signature = std::tuple<at::Tensor, at::Tensor>(
+          int64_t, int64_t, const at::Tensor&);
+      static const auto op =
+          c10::Dispatcher::singleton()
+              .findSchemaOrThrow("fbgemm::kv_hbm_cache_mapped_rows", "")
+              .typed<Signature>();
+      const auto [host, device] = op.call(
+          1,
+          (kMappedStatusHeaderWords + max_misses) *
+              static_cast<int64_t>(sizeof(int64_t)),
+          rows_);
+      // No sequence number is 0. No in-place op: the buffer may come from
+      // another inference mode.
+      std::memset(host.data_ptr(), 0, host.nbytes());
+      mapped_status_host_ = host.view(at::kLong).view({-1});
+      mapped_status_device_ = device.view(at::kLong).view({-1});
+    } catch (const std::exception& e) {
+      mapped_status_retired_ = true;
+      LOG(ERROR) << "KV HBM row cache on " << device_
+                 << ": cannot allocate its mapped status buffer, so direct "
+                 << "lookups copy their status to the host: " << e.what();
+      return false;
+    }
+    LOG(INFO) << "KV HBM row cache on " << device_
+              << ": mapped direct-lookup status of " << max_misses
+              << " miss keys";
+    return true;
+  }
+
   std::tuple<at::Tensor, at::Tensor> fused_probe_locked(
       const at::Tensor& unique_keys) {
     using Signature = std::tuple<at::Tensor, at::Tensor>(
@@ -2314,7 +2489,8 @@ class KVHbmRowCache {
     if (FLAGS_kv_hbm_cache_lookup_phase_timing ||
         FLAGS_kv_hbm_cache_async_fetch_threads > 0 ||
         FLAGS_kv_hbm_cache_hostfn_timing ||
-        FLAGS_kv_hbm_cache_async_zero_copy_rows) {
+        FLAGS_kv_hbm_cache_async_zero_copy_rows ||
+        FLAGS_kv_hbm_cache_direct_mapped_status) {
       log_call_timing_locked();
     }
     last_log_time_ = now;
@@ -2375,6 +2551,14 @@ class KVHbmRowCache {
               timing[kZeroCopyRetired],
               timing[kZeroCopyOversize])
         : std::string();
+    const auto mapped_status = FLAGS_kv_hbm_cache_direct_mapped_status
+        ? fmt::format(
+              " mapped_status_lookups={} mapped_status_key_copies={} "
+              "mapped_status_fallbacks={}",
+              timing[kMappedLookups],
+              timing[kMappedKeyCopies],
+              timing[kMappedFallbacks])
+        : std::string();
     LOG(INFO) << "KV HBM row cache on " << device_ << ": window call timing"
               << phases << "; async fetches=" << timing[kAsyncFetches]
               << " avg_us fetch=" << average_us(kAsyncFetchNs, kAsyncFetches)
@@ -2384,7 +2568,7 @@ class KVHbmRowCache {
               << " errors=" << timing[kAsyncFetchErrors]
               << " admit_errors=" << timing[kAsyncAdmitErrors]
               << " timeouts=" << timing[kAsyncTimeouts] << host_waits
-              << zero_copy;
+              << zero_copy << mapped_status;
   }
 
   // Copying a cache value to the host waits for all prior work on the stream.
@@ -2468,9 +2652,10 @@ class KVHbmRowCache {
   // kAsyncFetches on, the admission's wait for mutex_ in kAsyncAdmitLockNs.
   // With --kv_hbm_cache_hostfn_timing the host functions in which the reads
   // are waited for are counted from kHostWaits on, in microseconds, as
-  // collected, and with
+  // collected, with
   // --kv_hbm_cache_async_zero_copy_rows the zero-copy ring from
-  // kZeroCopyReads on.
+  // kZeroCopyReads on, and with --kv_hbm_cache_direct_mapped_status the
+  // mapped status of direct lookups from kMappedLookups on.
   static constexpr size_t kProbeLockNs = 6;
   static constexpr size_t kAdmitLockNs = 7;
   static constexpr size_t kAsyncFetches = 8;
@@ -2490,7 +2675,10 @@ class KVHbmRowCache {
   static constexpr size_t kZeroCopyFallbacks = 22;
   static constexpr size_t kZeroCopyRetired = 23;
   static constexpr size_t kZeroCopyOversize = 24;
-  static constexpr size_t kCallTimingFields = 25;
+  static constexpr size_t kMappedLookups = 25;
+  static constexpr size_t kMappedKeyCopies = 26;
+  static constexpr size_t kMappedFallbacks = 27;
+  static constexpr size_t kCallTimingFields = 28;
   std::array<std::atomic<int64_t>, kCallTimingFields> call_timing_{};
   std::array<int64_t, kCallTimingFields> last_logged_timing_{};
   // The timeout counter of async_timeouts(), its data once it exists, and the
@@ -2513,6 +2701,18 @@ class KVHbmRowCache {
   int64_t zero_copy_slot_rows_ = 0;
   std::vector<int64_t> zero_copy_free_;
   bool zero_copy_failed_ = false;
+  // [sequence, hits, misses] before the miss keys in the mapped status buffer,
+  // as fbgemm::kv_hbm_cache_lookup_direct_mapped lays it out.
+  static constexpr int64_t kMappedStatusHeaderWords =
+      kKvHbmCacheMappedStatusHeaderWords;
+  // int64 CPU and device views of the mapped status buffer, guarded by mutex_
+  // like the sequence of the last lookup through it, and freed with the cache
+  // after its destructor synchronized the device. A retired buffer is not used
+  // again, nor allocated if it never was.
+  at::Tensor mapped_status_host_;
+  at::Tensor mapped_status_device_;
+  int64_t mapped_status_sequence_ = 0;
+  bool mapped_status_retired_ = false;
   std::once_flag async_admission_stream_once_;
   std::optional<c10::Stream> async_admission_stream_;
 };
@@ -4360,6 +4560,13 @@ std::vector<int64_t>
 DramKVEmbeddingInferenceWrapper::get_hbm_cache_direct_output_stats() {
   std::scoped_lock lock(hbm_cache_mutex_);
   return hbm_cache_ ? hbm_cache_->direct_stats() : std::vector<int64_t>(4, 0);
+}
+
+std::vector<int64_t>
+DramKVEmbeddingInferenceWrapper::get_hbm_cache_direct_mapped_status_stats() {
+  std::scoped_lock lock(hbm_cache_mutex_);
+  return hbm_cache_ ? hbm_cache_->direct_mapped_status_stats()
+                    : std::vector<int64_t>(3, 0);
 }
 
 std::vector<int64_t>
