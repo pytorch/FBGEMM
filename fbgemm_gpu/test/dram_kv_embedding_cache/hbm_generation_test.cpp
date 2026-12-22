@@ -12,6 +12,7 @@
 #include <c10/core/StreamGuard.h>
 #include <c10/core/impl/VirtualGuardImpl.h>
 #include <fb303/ServiceData.h>
+#include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <atomic>
@@ -33,6 +34,8 @@
 
 #include "deeplearning/fbgemm/fbgemm_gpu/src/dram_kv_embedding_cache/dram_kv_embedding_inference_wrapper.h"
 #include "deeplearning/fbgemm/fbgemm_gpu/src/dram_kv_embedding_cache/dram_kv_inference_embedding.h"
+
+DECLARE_int32(kv_embedding_table_log_lookup_stats_interval_secs);
 
 namespace fbgemm_gpu {
 namespace {
@@ -310,6 +313,68 @@ struct AdmitZeroRows {
   bool saved_;
 };
 
+// Sets --kv_hbm_cache_lookup_phase_timing and restores it.
+struct LookupPhaseTiming {
+  explicit LookupPhaseTiming(bool timed)
+      : saved_{FLAGS_kv_hbm_cache_lookup_phase_timing} {
+    FLAGS_kv_hbm_cache_lookup_phase_timing = timed;
+  }
+  ~LookupPhaseTiming() {
+    FLAGS_kv_hbm_cache_lookup_phase_timing = saved_;
+  }
+  bool saved_;
+};
+
+// Lets the caches log their lookup stats once a second, and restores the
+// interval.
+struct LookupStatsEverySecond {
+  LookupStatsEverySecond()
+      : saved_{FLAGS_kv_embedding_table_log_lookup_stats_interval_secs} {
+    FLAGS_kv_embedding_table_log_lookup_stats_interval_secs = 1;
+  }
+  ~LookupStatsEverySecond() {
+    FLAGS_kv_embedding_table_log_lookup_stats_interval_secs = saved_;
+  }
+  int32_t saved_;
+};
+
+// Collects the INFO lines that contain `needle` while it is alive.
+class InfoLines : public google::LogSink {
+ public:
+  explicit InfoLines(std::string needle) : needle_(std::move(needle)) {
+    google::AddLogSink(this);
+  }
+  ~InfoLines() override {
+    google::RemoveLogSink(this);
+  }
+
+  void send(
+      google::LogSeverity severity,
+      const char* /* full_filename */,
+      const char* /* base_filename */,
+      int /* line */,
+      const struct ::tm* /* tm_time */,
+      const char* message,
+      size_t message_len) override {
+    std::string text(message, message_len);
+    if (severity == google::GLOG_INFO &&
+        text.find(needle_) != std::string::npos) {
+      std::scoped_lock lock(mutex_);
+      lines_.push_back(std::move(text));
+    }
+  }
+
+  std::vector<std::string> lines() const {
+    std::scoped_lock lock(mutex_);
+    return lines_;
+  }
+
+ private:
+  const std::string needle_;
+  mutable std::mutex mutex_;
+  std::vector<std::string> lines_;
+};
+
 // Sets --kv_hbm_cache_rocm_fast_paths and restores it.
 struct RocmFastPaths {
   RocmFastPaths() : saved_{FLAGS_kv_hbm_cache_rocm_fast_paths} {
@@ -517,6 +582,60 @@ TEST_P(HbmGenerationTest, DirectOutputServesCorrectRowsOnEveryGpu) {
   EXPECT_EQ(direct[0] > 0, GetParam() && !rocm);
   EXPECT_EQ(direct[2] > 0, GetParam() && rocm);
   EXPECT_GT(full_->get_hbm_cache_stats()[0], 0);
+}
+
+// Without --kv_hbm_cache_lookup_phase_timing nothing is timed and the stats
+// log has no call timing line; with it, the line averages the cached lookups
+// of the window. Both serve the same rows and end with the same cache stats.
+TEST_P(HbmGenerationTest, LookupPhaseTimingIsLoggedOnlyWithTheFlag) {
+  const RocmFastPaths rocm_fast_paths;
+  const auto stored = at::arange(100, 140, at::kLong);
+  // The stored ids twice, then absent id 140 and -1.
+  const auto keys =
+      at::cat({stored, stored.flip(0), at::tensor({140, -1}, at::kLong)});
+  auto expected = at::zeros({keys.numel(), 80}, at::kByte);
+  expected.narrow(0, 0, 80).narrow(1, 0, 72).copy_(
+      (keys.narrow(0, 0, 80) + 1).to(at::kByte).unsqueeze(1));
+  std::vector<std::vector<int64_t>> stats;
+  for (const bool timed : {false, true}) {
+    SCOPED_TRACE(timed ? "timed" : "untimed");
+    const LookupPhaseTiming phase_timing(timed);
+    auto backend = std::make_shared<ControlledBackend>();
+    auto wrapper = make_wrapper(backend);
+    wrapper->set_embeddings(
+        stored,
+        (stored + 1).to(at::kByte).unsqueeze(1).expand({40, 72}).contiguous(),
+        1000);
+    // The first lookup admits the stored ids, the second hits them.
+    EXPECT_TRUE(read_keys(wrapper, keys, 0).equal(expected));
+    EXPECT_TRUE(read_keys(wrapper, keys, 0).equal(expected));
+
+    const InfoLines stats_lines("window unique-key hit rate");
+    const InfoLines timing_lines("window call timing");
+    {
+      const LookupStatsEverySecond log_stats;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+      // Its probe logs the stats of the two lookups above.
+      EXPECT_TRUE(read_keys(wrapper, keys, 0).equal(expected));
+    }
+    EXPECT_EQ(stats_lines.lines().size(), 1);
+    const auto lines = timing_lines.lines();
+    if (timed) {
+      ASSERT_EQ(lines.size(), 1);
+      EXPECT_NE(lines[0].find(" calls=2 "), std::string::npos) << lines[0];
+      // The phases sum nanoseconds, so however short the probes are, their
+      // average is positive.
+      const std::string probe = " avg_us probe=";
+      const auto position = lines[0].find(probe);
+      ASSERT_NE(position, std::string::npos) << lines[0];
+      EXPECT_GT(std::stod(lines[0].substr(position + probe.size())), 0.0)
+          << lines[0];
+    } else {
+      EXPECT_TRUE(lines.empty());
+    }
+    stats.push_back(wrapper->get_hbm_cache_stats());
+  }
+  EXPECT_EQ(stats[0], stats[1]);
 }
 
 // Seeded random batches of repeated, cached, uncached and absent ids, read
