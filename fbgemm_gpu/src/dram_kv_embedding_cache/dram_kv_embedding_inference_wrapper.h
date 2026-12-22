@@ -22,6 +22,7 @@ DECLARE_int64(dram_kv_embedding_num_shards);
 DECLARE_bool(kv_embedding_async_get_set);
 DECLARE_bool(kv_hbm_cache_invalidate_dropped_keys_only);
 DECLARE_bool(kv_hbm_cache_direct_output);
+DECLARE_bool(kv_hbm_cache_rocm_fast_paths);
 DECLARE_bool(kv_hbm_cache_admit_zero_rows);
 DECLARE_bool(kv_hbm_cache_sweep_absent_off_lock);
 
