@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -276,6 +277,114 @@ __launch_bounds__(kKvDirectThreads) void kv_hbm_cache_direct_rank_kernel(
        index += static_cast<int64_t>(gridDim.x) * blockDim.x) {
     miss_rank[sorted_slots[index]] = static_cast<int32_t>(index);
   }
+}
+
+// kv_hbm_cache_direct_compact_kernel for kv_hbm_cache_lookup_direct_mapped,
+// which does not sort the misses: writes the miss keys in the order the blocks
+// reach them (compact order) and, for the miss at each compact position, that
+// position as the rank of its miss-table slot in miss_rank.
+__global__
+__launch_bounds__(kKvDirectThreads) void kv_hbm_cache_direct_compact_ranked_kernel(
+    const int64_t* __restrict__ keys,
+    const int32_t* __restrict__ miss_table,
+    const int32_t* __restrict__ block_hits,
+    int64_t* __restrict__ miss_keys,
+    int32_t* __restrict__ miss_rank,
+    int32_t* __restrict__ status,
+    int64_t table_capacity,
+    int64_t num_probe_blocks) {
+  using Reduce =
+      FBGEMM_GPU_CUB_NS_PREFIX cub::BlockReduce<int, kKvDirectThreads>;
+  using Scan = FBGEMM_GPU_CUB_NS_PREFIX cub::BlockScan<int, kKvDirectThreads>;
+  __shared__ union {
+    typename Reduce::TempStorage reduce;
+    typename Scan::TempStorage scan;
+  } temp;
+  __shared__ int base;
+  int hits = 0;
+  for (int64_t index =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       index < num_probe_blocks;
+       index += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    hits += block_hits[index];
+  }
+  const auto total_hits = Reduce(temp.reduce).Sum(hits);
+  if (threadIdx.x == 0 && total_hits != 0) {
+    atomicAdd(status, total_hits);
+  }
+  __syncthreads();
+  for (int64_t tile = static_cast<int64_t>(blockIdx.x) * blockDim.x;
+       tile < table_capacity;
+       tile += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const auto slot = tile + threadIdx.x;
+    const auto owner = slot < table_capacity ? miss_table[slot] : -1;
+    int offset;
+    int count;
+    Scan(temp.scan).ExclusiveSum(owner >= 0 ? 1 : 0, offset, count);
+    if (threadIdx.x == 0) {
+      base = count == 0 ? 0 : atomicAdd(status + 1, count);
+    }
+    __syncthreads();
+    if (owner >= 0) {
+      miss_keys[base + offset] = keys[owner];
+      miss_rank[slot] = base + offset;
+    }
+    __syncthreads();
+  }
+}
+
+// Words of the mapped status of kv_hbm_cache_lookup_direct_mapped: the
+// sequence number its publish kernel writes last, the hits, the misses, and
+// then the miss keys when they fit.
+constexpr int64_t kKvMappedSequence = 0;
+constexpr int64_t kKvMappedHits = 1;
+constexpr int64_t kKvMappedMisses = 2;
+constexpr int64_t kKvMappedHeader = kKvHbmCacheMappedStatusHeaderWords;
+
+// One block. Copies the [hits, misses] status and, when they fit in
+// `capacity`, the miss keys to the mapped status, then publishes `sequence`.
+// Every thread fences its writes at system scope before the barrier, and
+// thread 0 then writes the sequence with system-scope release semantics, so a
+// host thread that reads the sequence with acquire semantics reads everything
+// written before it.
+__global__
+__launch_bounds__(kKvDirectThreads) void kv_hbm_cache_direct_publish_kernel(
+    const int64_t* __restrict__ miss_keys,
+    const int32_t* __restrict__ status,
+    int64_t* mapped,
+    int64_t capacity,
+    int64_t sequence) {
+  const int64_t misses = status[1];
+  if (misses <= capacity) {
+    for (int64_t index = threadIdx.x; index < misses; index += blockDim.x) {
+      mapped[kKvMappedHeader + index] = miss_keys[index];
+    }
+  }
+  if (threadIdx.x == 0) {
+    mapped[kKvMappedHits] = status[0];
+    mapped[kKvMappedMisses] = misses;
+  }
+#ifdef USE_ROCM
+  // Release only: the kernel reads nothing after the fences, so it skips the
+  // L2 invalidate that the acquire half of __threadfence_system adds on gfx94x
+  // and gfx950.
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __hip_atomic_store(
+        mapped + kKvMappedSequence,
+        sequence,
+        __ATOMIC_RELEASE,
+        __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+#else
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    *reinterpret_cast<volatile int64_t*>(mapped + kKvMappedSequence) = sequence;
+  }
+#endif
 }
 
 __device__ __forceinline__ void kv_hbm_copy_packed_row(
@@ -872,6 +981,242 @@ kv_hbm_cache_lookup_direct_cuda(
       miss_slots,
       miss_rank,
       observed[0]};
+}
+
+namespace {
+
+// Polls the sequence word of a mapped status until it holds `sequence`,
+// spinning for 50 us and then yielding between polls, without any CUDA call
+// and without sleeping, so it sees the sequence as soon as a spinning stream
+// sync would. Every 100 ms it queries the stream instead: a failed stream
+// throws, and once the stream is idle its kernels have run, so a sequence
+// still missing then was not published there. Returns whether it was.
+bool kv_hbm_wait_for_mapped_sequence(
+    const int64_t* sequence_word,
+    int64_t sequence,
+    const at::cuda::CUDAStream& stream) {
+  using Clock = std::chrono::steady_clock;
+  constexpr auto kSpin = std::chrono::microseconds(50);
+  constexpr auto kQueryInterval = std::chrono::milliseconds(100);
+  const auto published = [&] {
+    return __atomic_load_n(sequence_word, __ATOMIC_ACQUIRE) == sequence;
+  };
+  const auto start = Clock::now();
+  auto next_query = start + kQueryInterval;
+  while (!published()) {
+    const auto now = Clock::now();
+    if (now >= next_query) {
+      if (stream.query()) {
+        return published();
+      }
+      next_query = now + kQueryInterval;
+    }
+    if (now - start >= kSpin) {
+      std::this_thread::yield();
+    }
+  }
+  return true;
+}
+
+} // namespace
+
+// The lookup of kv_hbm_cache_lookup_direct_cuda, except that the status and
+// miss keys reach the host through the mapped status, which the last kernel
+// publishes under `sequence` and the host polls for, instead of a copy and a
+// stream sync, and that the misses stay in compact order instead of being
+// sorted. A status that is not there once the stream is idle, or that is out of
+// range, is copied from the device instead, with the miss keys.
+DLL_PUBLIC std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, int64_t, int64_t>
+kv_hbm_cache_lookup_direct_mapped_cuda(
+    const Tensor& keys,
+    const Tensor& tags,
+    const Tensor& cache_rows,
+    const Tensor& lru,
+    int64_t tick,
+    const Tensor& status_host,
+    const Tensor& status_device,
+    int64_t sequence) {
+  TENSORS_ON_SAME_CUDA_GPU_IF_NOT_OPTIONAL(keys, tags, cache_rows, lru);
+  TORCH_CHECK(
+      keys.dim() == 1 && keys.scalar_type() == at::kLong &&
+          keys.is_contiguous() && keys.numel() <= kKvDirectMaxKeys,
+      "KV HBM direct keys must be contiguous int64 data with at most 1M keys");
+  TORCH_CHECK(
+      tags.dim() == 2 && tags.scalar_type() == at::kLong &&
+          tags.is_contiguous() && tags.size(0) > 0 && tags.size(1) > 0 &&
+          tags.size(1) <= kKvHbmMaxWays,
+      "KV HBM direct tags must be contiguous int64 data with 1 to 32 ways");
+  TORCH_CHECK(
+      lru.sizes() == tags.sizes() && lru.scalar_type() == at::kLong &&
+          lru.is_contiguous(),
+      "KV HBM direct LRU data must match the tags");
+  TORCH_CHECK(
+      cache_rows.dim() == 2 && cache_rows.scalar_type() == at::kByte &&
+          cache_rows.is_contiguous() && cache_rows.size(0) == tags.numel() &&
+          cache_rows.size(1) == kKvDirectRowBytes &&
+          reinterpret_cast<uintptr_t>(cache_rows.const_data_ptr<uint8_t>()) %
+                  sizeof(uint4) ==
+              0,
+      "KV HBM direct rows must be 16-byte-aligned contiguous uint8 80-byte rows");
+  TORCH_CHECK(
+      status_host.is_cpu() && status_host.dim() == 1 &&
+          status_host.scalar_type() == at::kLong &&
+          status_host.is_contiguous() &&
+          status_host.numel() >= kKvMappedHeader &&
+          status_device.device() == keys.device() && status_device.dim() == 1 &&
+          status_device.scalar_type() == at::kLong &&
+          status_device.is_contiguous() &&
+          status_device.numel() == status_host.numel(),
+      "KV HBM mapped status must be contiguous CPU and device int64 views of "
+      "one mapped buffer of at least 3 words, on the keys' device");
+  auto* mapped = status_host.data_ptr<int64_t>();
+  TORCH_CHECK(
+      sequence > 0 &&
+          __atomic_load_n(mapped + kKvMappedSequence, __ATOMIC_ACQUIRE) !=
+              sequence,
+      "KV HBM mapped status sequence ",
+      sequence,
+      " must be positive and not yet published there");
+  CUDA_DEVICE_GUARD(keys);
+  const auto num_keys = keys.numel();
+  auto output_rows =
+      at::empty({num_keys, kKvDirectRowBytes}, cache_rows.options());
+  auto miss_slots = at::empty({num_keys}, keys.options().dtype(at::kInt));
+  if (num_keys == 0) {
+    return {
+        output_rows,
+        at::empty({0}, keys.options()),
+        at::empty({0}, at::kLong),
+        miss_slots,
+        at::empty({0}, keys.options().dtype(at::kInt)),
+        0,
+        kKvHbmCacheMappedFromBuffer};
+  }
+  int64_t table_capacity = 1;
+  while (table_capacity < 2 * num_keys) {
+    table_capacity *= 2;
+  }
+  const auto probe_blocks = std::min<int64_t>(
+      div_round_up(num_keys, kKvDirectThreads / kWarpSizeHost()),
+      get_max_thread_blocks_for_cache_kernels_());
+  constexpr int64_t kMaxScratchBytes = 128 * 1024 * 1024;
+  TORCH_CHECK(
+      8 * table_capacity + 12 * num_keys + 4 * probe_blocks + 8 <=
+          kMaxScratchBytes,
+      "KV HBM direct workspace exceeds 128 MiB");
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  auto miss_keys = at::empty({num_keys}, keys.options());
+  auto miss_table =
+      at::full({table_capacity}, -1, keys.options().dtype(at::kInt));
+  auto miss_rank = at::empty({table_capacity}, keys.options().dtype(at::kInt));
+  auto block_hits = at::empty({probe_blocks}, keys.options().dtype(at::kInt));
+  auto status = at::zeros({2}, keys.options().dtype(at::kInt));
+  FBGEMM_LAUNCH_KERNEL(
+      kv_hbm_cache_direct_probe_kernel,
+      dim3(probe_blocks),
+      dim3(kKvDirectThreads),
+      0,
+      stream,
+      keys.const_data_ptr<int64_t>(),
+      tags.const_data_ptr<int64_t>(),
+      cache_rows.const_data_ptr<uint8_t>(),
+      lru.data_ptr<int64_t>(),
+      output_rows.data_ptr<uint8_t>(),
+      miss_table.data_ptr<int32_t>(),
+      miss_slots.data_ptr<int32_t>(),
+      block_hits.data_ptr<int32_t>(),
+      num_keys,
+      tags.size(0),
+      tags.size(1),
+      table_capacity - 1,
+      tick);
+  const auto compact_blocks = std::min<int64_t>(
+      div_round_up(table_capacity, kKvDirectThreads),
+      get_max_thread_blocks_for_cache_kernels_());
+  FBGEMM_LAUNCH_KERNEL(
+      kv_hbm_cache_direct_compact_ranked_kernel,
+      dim3(compact_blocks),
+      dim3(kKvDirectThreads),
+      0,
+      stream,
+      keys.const_data_ptr<int64_t>(),
+      miss_table.const_data_ptr<int32_t>(),
+      block_hits.const_data_ptr<int32_t>(),
+      miss_keys.data_ptr<int64_t>(),
+      miss_rank.data_ptr<int32_t>(),
+      status.data_ptr<int32_t>(),
+      table_capacity,
+      probe_blocks);
+  const auto capacity = status_host.numel() - kKvMappedHeader;
+  FBGEMM_LAUNCH_KERNEL(
+      kv_hbm_cache_direct_publish_kernel,
+      dim3(1),
+      dim3(kKvDirectThreads),
+      0,
+      stream,
+      miss_keys.const_data_ptr<int64_t>(),
+      status.const_data_ptr<int32_t>(),
+      status_device.data_ptr<int64_t>(),
+      capacity,
+      sequence);
+  // The publish kernel runs after the probe kernel, the only one on the cache
+  // tensors, so the poll returns only after that kernel, as a stream sync
+  // would.
+  const bool published = kv_hbm_wait_for_mapped_sequence(
+      mapped + kKvMappedSequence, sequence, stream);
+  int64_t hits = published ? mapped[kKvMappedHits] : 0;
+  int64_t misses = published ? mapped[kKvMappedMisses] : -1;
+  if (misses < 0 || misses > num_keys) {
+    // Not published as the publish kernel writes it, e.g. through views of
+    // different buffers: the status and miss keys are copied from the device,
+    // as kv_hbm_cache_lookup_direct_cuda copies its status. The copies wait for
+    // the stream.
+    const auto observed = status.to(at::kCPU);
+    hits = observed.const_data_ptr<int32_t>()[0];
+    misses = observed.const_data_ptr<int32_t>()[1];
+    TORCH_CHECK(
+        misses >= 0 && misses <= num_keys,
+        "KV HBM direct lookup found ",
+        misses,
+        " misses of ",
+        num_keys,
+        " keys");
+    miss_keys = miss_keys.narrow(0, 0, misses);
+    return {
+        output_rows,
+        miss_keys,
+        miss_keys.to(at::kCPU),
+        miss_slots,
+        miss_rank,
+        hits,
+        kKvHbmCacheMappedStatusCopied};
+  }
+  miss_keys = miss_keys.narrow(0, 0, misses);
+  if (misses > capacity) {
+    return {
+        output_rows,
+        miss_keys,
+        miss_keys.to(at::kCPU),
+        miss_slots,
+        miss_rank,
+        hits,
+        kKvHbmCacheMappedKeysCopied};
+  }
+  auto miss_keys_cpu = at::empty({misses}, at::kLong);
+  if (misses > 0) {
+    std::memcpy(
+        miss_keys_cpu.data_ptr<int64_t>(),
+        mapped + kKvMappedHeader,
+        misses * sizeof(int64_t));
+  }
+  return {
+      output_rows,
+      miss_keys,
+      miss_keys_cpu,
+      miss_slots,
+      miss_rank,
+      hits,
+      kKvHbmCacheMappedFromBuffer};
 }
 
 namespace {

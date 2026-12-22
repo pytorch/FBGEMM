@@ -58,6 +58,29 @@ kv_hbm_cache_lookup_direct_cuda(
     const Tensor& lru,
     int64_t tick);
 
+// kv_hbm_cache_lookup_direct_cuda without its status copy, stream sync, sort
+// and miss key copy: its last kernel writes the [hits, misses] status and, when
+// they fit, the miss keys after the 3-word header of `status_host` (through
+// `status_device`, the device view of the same mapped memory), then publishes
+// `sequence` in its first word, which the host polls for. The op cannot check
+// that the two views alias, and only one call at a time may use a buffer.
+// Returns [rows, device miss keys, host miss keys, miss slots, miss rank, hits,
+// copied], the misses in compact order. Host miss keys that do not fit are
+// copied from the device (copied kKvHbmCacheMappedKeysCopied); a status not
+// published there once the stream is idle, e.g. through views of different
+// buffers, or out of range, is copied from the device with the miss keys
+// (kKvHbmCacheMappedStatusCopied).
+std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor, int64_t, int64_t>
+kv_hbm_cache_lookup_direct_mapped_cuda(
+    const Tensor& keys,
+    const Tensor& tags,
+    const Tensor& cache_rows,
+    const Tensor& lru,
+    int64_t tick,
+    const Tensor& status_host,
+    const Tensor& status_device,
+    int64_t sequence);
+
 Tensor kv_hbm_cache_merge_direct_hits_cuda(
     const Tensor& miss_slots,
     const Tensor& miss_rank,
