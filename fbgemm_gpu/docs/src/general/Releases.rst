@@ -15,7 +15,7 @@ older than the one that the FBGEMM release corresponds to.
 |                 | PyTorch Release  | Python Versions  | CUDA Versions  | Architectures      | ROCm Versions             | ROCm Architectures        |
 +=================+==================+==================+================+====================+===========================+===========================+
 | 1.11.0          | 2.16.x           | 3.11, 3.12, 3.13 | 13.2, 13.4,    | 8.0, 9.0a, 10.0f,  | 10.1, 10.2                | gfx908, gfx90a, gfx942,   |
-|                 |                  | 3.14             | 13.5           | 12.0a [1]          |                           | gfx950                    |
+|                 |                  | 3.14, 3.15 [2]   | 13.5           | 12.0a [1]          |                           | gfx950                    |
 +-----------------+------------------+------------------+----------------+--------------------+---------------------------+---------------------------+
 | 1.10.0          | 2.15.x           | 3.11, 3.12, 3.13 | 13.2           | 8.0, 9.0a, 10.0f,  | 7.14                      | gfx908, gfx90a, gfx942,   |
 |                 |                  | 3.14             |                | 12.0a [1]          |                           | gfx950                    |
@@ -67,6 +67,8 @@ older than the one that the FBGEMM release corresponds to.
 
 [1] Due to PyPI file size limitations, support for SM 12.0a is available only through download.pytorch.org.
 
+[2] On PyPI, Python 3.15 wheels are published only for the CPU package (``fbgemm-gpu-cpu``); CUDA and GenAI Python 3.15 wheels are available through download.pytorch.org.
+
 Note that the list of supported CUDA and ROCm architectures refer to the targets
 support available in the default installation packages, and that building for
 other architecures may be possible, but not guaranteed.
@@ -80,6 +82,10 @@ For more information, please visit:
 FBGEMM Release Notes
 --------------------
 
+- `FBGEMM v1.10.0 Release Notes <https://github.com/pytorch/FBGEMM/releases/tag/v1.10.0>`_
+- `FBGEMM v1.9.0 Release Notes <https://github.com/pytorch/FBGEMM/releases/tag/v1.9.0>`_
+- `FBGEMM v1.8.0 Release Notes <https://github.com/pytorch/FBGEMM/releases/tag/v1.8.0>`_
+- `FBGEMM v1.7.0 Release Notes <https://github.com/pytorch/FBGEMM/releases/tag/v1.7.0>`_
 - `FBGEMM v1.6.0 Release Notes <https://github.com/pytorch/FBGEMM/releases/tag/v1.6.0>`_
 - `FBGEMM v1.5.0 Release Notes <https://github.com/pytorch/FBGEMM/releases/tag/v1.5.0>`_
 - `FBGEMM v1.4.0 Release Notes <https://github.com/pytorch/FBGEMM/releases/tag/v1.4.0>`_

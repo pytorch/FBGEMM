@@ -230,16 +230,16 @@ PyTorch PIP is the preferred channel for installing FBGEMM_GPU:
   pip install fbgemm-gpu --index-url https://download.pytorch.org/whl/cpu/
 
   # CUDA Nightly
-  pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cu128/
-  pip install --pre fbgemm-gpu --index-url https://download.pytorch.org/whl/nightly/cu128/
+  pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cu132/
+  pip install --pre fbgemm-gpu --index-url https://download.pytorch.org/whl/nightly/cu132/
 
   # CUDA Release
-  pip install torch --index-url https://download.pytorch.org/whl/cu128/
-  pip install fbgemm-gpu --index-url https://download.pytorch.org/whl/cu128/
+  pip install torch --index-url https://download.pytorch.org/whl/cu132/
+  pip install fbgemm-gpu --index-url https://download.pytorch.org/whl/cu132/
 
   # ROCm Nightly
-  pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/rocm7.1/
-  pip install --pre fbgemm-gpu --index-url https://download.pytorch.org/whl/nightly/rocm7.1/
+  pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/rocm10.2/
+  pip install --pre fbgemm-gpu --index-url https://download.pytorch.org/whl/nightly/rocm10.2/
 
   # Test the installation
   python -c "import torch; import fbgemm_gpu"
