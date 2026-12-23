@@ -267,13 +267,22 @@ def _fbgemm_silu_mul_quant(
         ).to(tl.float32)
 
         y = x0 * tl.sigmoid(x0) * x1
+        # Prevent finite BF16/FP32 products from overflowing FP32 to +/-inf, which
+        # would set y_scale = 0 and turn all row elements into NaN on dequant.
+        if x0_ptr.dtype.element_ty != tl.float16:
+            y = tl.clamp(
+                y,
+                -3.4028234663852886e38,
+                3.4028234663852886e38,
+                propagate_nan=tl.PropagateNan.ALL,
+            )
 
         # Masked values are set to 0.0.
         row_max = tl.max(tl.where(mask, tl.abs(y), 0.0))
         if CLAMP_MAX:
-            row_max = tl.clamp(row_max, EPS, ub)
+            row_max = tl.clamp(row_max, EPS, ub, propagate_nan=tl.PropagateNan.ALL)
         else:
-            row_max = tl.maximum(row_max, EPS)
+            row_max = tl.maximum(row_max, EPS, propagate_nan=tl.PropagateNan.ALL)
 
         y_scale = MAX_FP8 / row_max
         tl.store(y_inv_scale_ptr + token_index, 1.0 / y_scale)
@@ -282,7 +291,9 @@ def _fbgemm_silu_mul_quant(
         # Clamp A to fp8 range to make sure there's no overflow.
         # This is required for AMD. Nvidia's default saturation
         # handles it, but it's nice to have anyway.
-        y_fp8 = tl.clamp(y, -MAX_FP8, MAX_FP8).to(TL_FP8_DTYPE)
+        y_fp8 = tl.clamp(y, -MAX_FP8, MAX_FP8, propagate_nan=tl.PropagateNan.ALL).to(
+            TL_FP8_DTYPE
+        )
 
         tl.store(
             y_ptr + token_index * D + offsets,
