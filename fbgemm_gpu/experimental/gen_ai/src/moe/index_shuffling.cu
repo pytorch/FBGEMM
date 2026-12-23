@@ -170,7 +170,14 @@ __device__ __forceinline__ void merge_top2(
   }
 }
 
-template <class DataType, class IndexType, int K>
+// Bijective 32-element XOR swizzle within each [32k, 32k+32) block.
+// Avoids shared-memory bank conflicts on 2x-strided reduction accesses
+// and NumExperts-strided token reads.
+__device__ __forceinline__ int smem_slot(int e) {
+  return e ^ (((e >> 5) ^ (e >> 7)) & 31);
+}
+
+template <class DataType, class IndexType, int K, int SlotStride>
 __device__ __forceinline__ void merge_topk(
     DataType* routing_scores,
     IndexType* expert_indices,
@@ -207,8 +214,8 @@ __device__ __forceinline__ void merge_topk(
   while (merged_idx < K) {
     // If we've exhausted the left array, take from the right
     if (lhs_idx >= max_from_one_array) {
-      merged_scores[merged_idx] = rhs_scores[rhs_idx];
-      merged_indices[merged_idx] = rhs_indices[rhs_idx];
+      merged_scores[merged_idx] = rhs_scores[rhs_idx * SlotStride];
+      merged_indices[merged_idx] = rhs_indices[rhs_idx * SlotStride];
       rhs_idx++;
       merged_idx++;
       continue;
@@ -216,30 +223,33 @@ __device__ __forceinline__ void merge_topk(
 
     // If we've exhausted the right array, take from the left
     if (rhs_idx >= max_from_one_array) {
-      merged_scores[merged_idx] = lhs_scores[lhs_idx];
-      merged_indices[merged_idx] = lhs_indices[lhs_idx];
+      merged_scores[merged_idx] = lhs_scores[lhs_idx * SlotStride];
+      merged_indices[merged_idx] = lhs_indices[lhs_idx * SlotStride];
       lhs_idx++;
       merged_idx++;
       continue;
     }
 
     // Compare the current elements from both arrays and take the larger one
-    if (lhs_scores[lhs_idx] >= rhs_scores[rhs_idx]) {
-      merged_scores[merged_idx] = lhs_scores[lhs_idx];
-      merged_indices[merged_idx] = lhs_indices[lhs_idx];
+    auto lhs_score = lhs_scores[lhs_idx * SlotStride];
+    auto rhs_score = rhs_scores[rhs_idx * SlotStride];
+    if (lhs_score >= rhs_score) {
+      merged_scores[merged_idx] = lhs_score;
+      merged_indices[merged_idx] = lhs_indices[lhs_idx * SlotStride];
       lhs_idx++;
     } else {
-      merged_scores[merged_idx] = rhs_scores[rhs_idx];
-      merged_indices[merged_idx] = rhs_indices[rhs_idx];
+      merged_scores[merged_idx] = rhs_score;
+      merged_indices[merged_idx] = rhs_indices[rhs_idx * SlotStride];
       rhs_idx++;
     }
     merged_idx++;
   }
 
   // Write the merged result back to the left-hand side positions
+#pragma unroll
   for (const auto i : c10::irange(K)) {
-    routing_scores[lhs_smem_index + i] = merged_scores[i];
-    expert_indices[lhs_smem_index + i] = merged_indices[i];
+    routing_scores[i * SlotStride + lhs_smem_index] = merged_scores[i];
+    expert_indices[i * SlotStride + lhs_smem_index] = merged_indices[i];
   }
 }
 
@@ -288,6 +298,9 @@ __global__ void index_shuffling_kernel(Params<DataType, IndexType> params) {
   const int stride_t = params.stride_t;
   const int stride_e = params.stride_e;
 
+  constexpr int kNumSlots = NumTokensPerTile * NumExperts;
+  constexpr bool kUseSoA = (TopK >= 4) && (kNumSlots % 32 == 0);
+
   const DataType zero = static_cast<DataType>(-INFINITY);
   for (int token_index_offset = token_index_start;
        token_index_offset < token_index_end;
@@ -298,13 +311,26 @@ __global__ void index_shuffling_kernel(Params<DataType, IndexType> params) {
     for (int i = tidx; i < NumTokensPerTile * NumExperts; i += kNumThreads) {
       const int token_index = token_index_offset + i / NumExperts;
       const int expert_index = i % NumExperts;
-#pragma unroll
-      for (const auto j : c10::irange(TopK)) {
-        smem.routing_scores[i * TopK + j] = (token_index < num_valid_tokens)
+      if constexpr (kUseSoA) {
+        const int slot = smem_slot(i);
+        const DataType score = (token_index < num_valid_tokens)
             ? params.routing_scores
                   [token_index * stride_t + expert_index * stride_e]
             : zero;
-        smem.expert_indices[i * TopK + j] = expert_index;
+#pragma unroll
+        for (const auto j : c10::irange(TopK)) {
+          smem.routing_scores[j * kNumSlots + slot] = score;
+          smem.expert_indices[j * kNumSlots + slot] = expert_index;
+        }
+      } else {
+#pragma unroll
+        for (const auto j : c10::irange(TopK)) {
+          smem.routing_scores[i * TopK + j] = (token_index < num_valid_tokens)
+              ? params.routing_scores
+                    [token_index * stride_t + expert_index * stride_e]
+              : zero;
+          smem.expert_indices[i * TopK + j] = expert_index;
+        }
       }
     }
     __syncthreads();
@@ -334,26 +360,41 @@ __global__ void index_shuffling_kernel(Params<DataType, IndexType> params) {
           int local_token_index =
               local_token_offset + tidx / kNumParallelReductionThreads;
           int lhs_expert_offset = (tidx % kNumParallelReductionThreads) * 2;
-          int lhs_smem_index =
-              (local_token_index * NumExperts + lhs_expert_offset) * TopK;
-
-          int rhs_smem_index = lhs_smem_index + num_reduced_threads * TopK;
           if (lhs_expert_offset + num_reduced_threads < NumExperts) {
-            if (TopK == 1) {
+            if constexpr (TopK == 1) {
+              int lhs_smem_index =
+                  (local_token_index * NumExperts + lhs_expert_offset) * TopK;
+              int rhs_smem_index = lhs_smem_index + num_reduced_threads * TopK;
               merge_top1(
                   smem.routing_scores,
                   smem.expert_indices,
                   lhs_smem_index,
                   rhs_smem_index);
-            } else if (TopK == 2) {
+            } else if constexpr (TopK == 2) {
+              int lhs_smem_index =
+                  (local_token_index * NumExperts + lhs_expert_offset) * TopK;
+              int rhs_smem_index = lhs_smem_index + num_reduced_threads * TopK;
               merge_top2(
                   smem.routing_scores,
                   smem.expert_indices,
                   lhs_smem_index,
                   rhs_smem_index,
                   num_reduced_threads == 1);
+            } else if constexpr (kUseSoA) {
+              int lhs_e = local_token_index * NumExperts + lhs_expert_offset;
+              int lhs_smem_index = smem_slot(lhs_e);
+              int rhs_smem_index = smem_slot(lhs_e + num_reduced_threads);
+              merge_topk<DataType, IndexType, TopK, kNumSlots>(
+                  smem.routing_scores,
+                  smem.expert_indices,
+                  lhs_smem_index,
+                  rhs_smem_index,
+                  num_reduced_threads);
             } else {
-              merge_topk<DataType, IndexType, TopK>(
+              int lhs_smem_index =
+                  (local_token_index * NumExperts + lhs_expert_offset) * TopK;
+              int rhs_smem_index = lhs_smem_index + num_reduced_threads * TopK;
+              merge_topk<DataType, IndexType, TopK, 1>(
                   smem.routing_scores,
                   smem.expert_indices,
                   lhs_smem_index,
@@ -388,8 +429,14 @@ __global__ void index_shuffling_kernel(Params<DataType, IndexType> params) {
       if (token_index < num_valid_tokens) {
 #pragma unroll
         for (const auto j : c10::irange(TopK)) {
-          auto expert_index =
-              smem.expert_indices[local_token_index * NumExperts * TopK + j];
+          IndexType expert_index;
+          if constexpr (kUseSoA) {
+            expert_index = smem.expert_indices
+                [j * kNumSlots + smem_slot(local_token_index * NumExperts)];
+          } else {
+            expert_index = smem.expert_indices
+                [local_token_index * NumExperts * TopK + j];
+          }
           params.buffered_expert_indices[token_index * TopK + j] = expert_index;
           if (expert_index >= expert_index_start &&
               expert_index < expert_index_end) {
