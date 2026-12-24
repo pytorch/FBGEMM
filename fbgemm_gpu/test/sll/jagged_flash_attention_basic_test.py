@@ -23,6 +23,32 @@ else:
 
 
 class JaggedFlashAttentionBasicTest(unittest.TestCase):
+    def test_cpu_truncated_attention(self) -> None:
+        # The middle sequence exceeds the cap. Its last token must neither
+        # change the softmax denominator nor shift the following sequence.
+        offsets = torch.tensor([0, 1, 4, 6])
+        q = torch.tensor([[1.0], [0.0], [1.0], [2.0], [3.0], [1.0]], requires_grad=True)
+        k = torch.arange(6.0).view(-1, 1).requires_grad_()
+        v = torch.arange(6.0).flip(0).view(-1, 1).requires_grad_()
+        for use_mask in (False, True):
+            with self.subTest(use_mask=use_mask):
+                actual = torch.ops.fbgemm.sll_jagged_flash_attention_basic(
+                    q, k, v, offsets, 2, use_mask
+                )
+                expected = torch.zeros_like(q)
+                for start, end in ((0, 1), (1, 3), (4, 6)):
+                    scores = q[start:end] @ k[start:end].T
+                    weights = scores.softmax(dim=1) / 2
+                    if use_mask:
+                        weights = weights.triu()
+                    expected[start:end] = weights @ v[start:end]
+                torch.testing.assert_close(actual, expected)
+                grad = torch.arange(1.0, 7.0).view(-1, 1)
+                torch.testing.assert_close(
+                    torch.autograd.grad(actual, (q, k, v), grad),
+                    torch.autograd.grad(expected, (q, k, v), grad),
+                )
+
     # pyre-fixme[56]: Pyre was not able to infer the type of argument
     @given(
         B=st.integers(1, 10),

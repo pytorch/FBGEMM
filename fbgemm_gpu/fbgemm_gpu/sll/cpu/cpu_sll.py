@@ -264,15 +264,15 @@ class CPUJaggedDenseElementwiseMul(torch.autograd.Function):
         offsets: torch.Tensor,
         max_seq_len: int,
     ) -> torch.Tensor:
-        out = torch.empty_like(jagged)
+        out = torch.zeros_like(jagged)
         for i in range(seq_lengths.size(0)):
-            if seq_lengths[i] == 0:
-                continue
-            a = jagged[offsets[i] : offsets[i + 1]]
-            a = a.view(int(seq_lengths[i]), int(seq_lengths[i]))
-            out[offsets[i] : offsets[i + 1]] = (
-                a * dense[0 : seq_lengths[i], 0 : seq_lengths[i]]
-            ).flatten()
+            n = int(seq_lengths[i])
+            size = min(n, max_seq_len)
+            segment = slice(offsets[i], offsets[i + 1])
+            a = jagged[segment].view(n, n)
+            out[segment].view(n, n)[:size, :size] = (
+                a[:size, :size] * dense[:size, :size]
+            )
         return out
 
     @staticmethod
@@ -418,41 +418,39 @@ class Jagged2SoftmaxCPU(torch.autograd.Function):
         B = x_offsets.size(0) - 1
         y = torch.zeros(x.size(0), device=x.device, dtype=x.dtype)
 
+        # Offsets describe full squares. Slice after reshaping to keep the
+        # original row stride while excluding truncated keys from softmax.
+        window = (slice(max_seq_len_row), slice(max_seq_len_head))
+        softmax_dim = 0 if transpose else 1
         for i in range(B):
-            submatrix = x[x_offsets[i] : x_offsets[i + 1]]
-            Ni = int(row_offsets[i + 1] - row_offsets[i])
-            softmax_dim = 0 if transpose else 1
-            y[x_offsets[i] : x_offsets[i + 1]] = torch.nn.functional.softmax(
-                submatrix.reshape((Ni, Ni)), dim=softmax_dim
-            ).view(-1)
+            segment = slice(x_offsets[i], x_offsets[i + 1])
+            n = int(row_offsets[i + 1] - row_offsets[i])
+            scores = x[segment].reshape(n, n)[window]
+            y[segment].view(n, n)[window] = scores.softmax(dim=softmax_dim)
 
-        ctx.save_for_backward(y, x_offsets, row_offsets, head_offsets)
-        ctx.max_seq_len_row = max_seq_len_row
-        ctx.max_seq_len_head = max_seq_len_head
-        ctx.transpose = transpose
+        ctx.save_for_backward(y, x_offsets, row_offsets)
+        ctx.window = window
+        ctx.softmax_dim = softmax_dim
 
         return y
 
     @staticmethod
     # pyre-fixme
     def backward(ctx, grad_output: torch.Tensor):
-        y, x_offsets, row_offsets, head_offsets = ctx.saved_tensors
+        y, x_offsets, row_offsets = ctx.saved_tensors
         B = x_offsets.size(0) - 1
-        transpose = ctx.transpose
-        softmax_dim = 0 if transpose else -1
+        softmax_dim = ctx.softmax_dim
         grad = torch.zeros(y.size(0), device=y.device, dtype=y.dtype)
 
+        window = ctx.window
         for i in range(B):
-            Ni = row_offsets[i + 1] - row_offsets[i]
-            curr_y = y[x_offsets[i] : x_offsets[i + 1]].reshape(Ni, Ni)
-            curr_grad = grad_output[x_offsets[i] : x_offsets[i + 1]].reshape(Ni, Ni)
-            grad[x_offsets[i] : x_offsets[i + 1]] = (
-                curr_y
-                * (
-                    curr_grad
-                    - torch.sum(curr_grad * curr_y, dim=softmax_dim, keepdim=True)
-                )
-            ).view(-1)
+            segment = slice(x_offsets[i], x_offsets[i + 1])
+            n = int(row_offsets[i + 1] - row_offsets[i])
+            curr_y = y[segment].view(n, n)[window]
+            curr_grad = grad_output[segment].reshape(n, n)[window]
+            grad[segment].view(n, n)[window] = curr_y * (
+                curr_grad - torch.sum(curr_grad * curr_y, dim=softmax_dim, keepdim=True)
+            )
 
         return grad, None, None, None, None, None, None
 
