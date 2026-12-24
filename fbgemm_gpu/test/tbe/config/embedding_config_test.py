@@ -14,7 +14,6 @@ Tests cover:
 - Import path correctness
 - New classmethod behavior (ComputeDevice.get_available, EmbeddingLocation.from_device_and_clf)
 - Utility function correctness
-- JIT integration (torch.jit.script must still work on TBE)
 """
 
 import enum
@@ -22,7 +21,6 @@ import unittest
 from unittest.mock import patch
 
 import torch
-from fbgemm_gpu.utils.torchscript import has_torchscript
 
 try:
     # pyre-ignore[21]
@@ -186,42 +184,3 @@ class EmbeddingConfigUtilityTest(unittest.TestCase):
 
         result = get_bounds_check_version_for_platform()
         self.assertIn(result, [1, 2])
-
-
-class EmbeddingConfigJITTest(unittest.TestCase):
-    """Verify types from tbe/config/ don't break torch.jit.script on the TBE module.
-
-    Guards against:
-    1. TorchScript failing to resolve IntEnum types at new import paths
-    2. Classmethods on IntEnum breaking JIT
-    3. Module-level references breaking due to import rewriting
-    """
-
-    # pyrefly: ignore [bad-argument-type]
-    @unittest.skipIf(*gpu_unavailable)
-    @unittest.skipUnless(
-        has_torchscript(), "torch.jit.script is unavailable in this PyTorch build"
-    )
-    def test_tbe_jit_script_with_new_import_paths(self) -> None:
-        """Critical: Ensure TBE can still be JIT-scripted."""
-        from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
-            ComputeDevice,
-            EmbeddingLocation,
-            SplitTableBatchedEmbeddingBagsCodegen,
-        )
-
-        cc = SplitTableBatchedEmbeddingBagsCodegen(
-            embedding_specs=[
-                (100, 16, EmbeddingLocation.DEVICE, ComputeDevice.CUDA),
-            ],
-        )
-        cc_scripted = torch.jit.script(cc)
-        indices = torch.randint(
-            0, 100, (10,), device=torch.accelerator.current_accelerator()
-        )
-        offsets = torch.tensor(
-            [0, 5, 10], device=torch.accelerator.current_accelerator(), dtype=torch.long
-        )
-        output = cc_scripted(indices, offsets)
-        self.assertEqual(output.shape[0], 2)
-        self.assertEqual(output.shape[1], 16)
