@@ -19,6 +19,8 @@ from fbgemm_gpu.experimental.gemm.triton_gemm.fp8_gemm import (
     MINIMUM_BLOCK_N,
     prune_configs,
     prune_configs_h100_static,
+    quantize_fp8_row,
+    quantize_fp8_row_meta,
     USED_MATMUL_NON_PERSISTENT_CONFIGS,
 )
 from fbgemm_gpu.experimental.gemm.triton_gemm.matmul_perf_model import (
@@ -42,10 +44,90 @@ if torch.cuda.is_available():
         # packed_row unpacks the values, packed_row_raw returns just the packed tensor
         quantize_fp8_packed_row,
         quantize_fp8_packed_row_raw,
-        quantize_fp8_row,
-        quantize_fp8_row_meta,
         scale_fp8_row,
     )
+
+
+class TestFp8RowFallback(unittest.TestCase):
+    def test_align_rows_to(self) -> None:
+        for width, padded_width in ((3, 8), (8, 8), (13, 16)):
+            with self.subTest(width=width):
+                x = torch.arange(6 * width, dtype=torch.float32, device="cpu").reshape(
+                    2, 3, width
+                )
+                baseline, baseline_scale = quantize_fp8_row(x)
+                actual, scale = quantize_fp8_row(x, align_rows_to=8)
+                meta, meta_scale = quantize_fp8_row_meta(x, align_rows_to=8)
+
+                self.assertEqual(actual.shape, (2, 3, padded_width))
+                self.assertEqual(actual.shape, meta.shape)
+                self.assertEqual(scale.shape, meta_scale.shape)
+                self.assertEqual(actual.dtype, meta.dtype)
+                self.assertTrue(torch.equal(scale, baseline_scale))
+                expected = torch.nn.functional.pad(
+                    baseline.float(), (0, padded_width - width)
+                )
+                self.assertTrue(torch.equal(actual.float(), expected))
+
+    def test_scale_upper_bound(self) -> None:
+        # Neither the FP32 bound nor the scaled outliers fit exactly in the
+        # lower-precision types. Both signs should saturate at the bound.
+        bound = torch.tensor([0.3], device="cpu")
+        expected = torch.tensor([[0.3, -0.3, 0.0]], device="cpu")
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            x = torch.tensor([[1.0, -2.0, 0.0]], dtype=dtype, device="cpu")
+            for alignment in (None, 8):
+                with self.subTest(dtype=dtype, alignment=alignment):
+                    actual, scale = quantize_fp8_row(
+                        x, scale_ub=bound, align_rows_to=alignment
+                    )
+                    torch.testing.assert_close(
+                        actual[:, :3].float() * scale[:, None],
+                        expected,
+                        atol=0,
+                        rtol=1e-6,
+                    )
+
+    def test_grouped_row_padding(self) -> None:
+        # Each of the four matrices has a different valid row count. Padding
+        # may contain stale values, including NaNs, when a buffer is reused.
+        counts = torch.tensor([2, 0, 1, 3], device="cpu")
+        x = torch.arange(1, 61, dtype=torch.float32, device="cpu").view(2, 2, 3, 5)
+        x[0, 0, 1].zero_()  # A valid zero row should have the same scale as padding.
+        x[0, 1].fill_(float("nan"))
+        reference = x.clone()
+        reference[0, 0, 2:] = 0
+        reference[0, 1] = 0
+        reference[1, 0, 1:] = 0
+        for alignment in (None, 8):
+            expected, expected_scale = quantize_fp8_row(
+                reference, align_rows_to=alignment
+            )
+            for dtype in (torch.float32, torch.bfloat16, torch.float16):
+                with self.subTest(dtype=dtype, alignment=alignment):
+                    actual, scale = quantize_fp8_row(
+                        x.to(dtype), zero_start_index_M=counts, align_rows_to=alignment
+                    )
+                    self.assertTrue(torch.equal(actual.float(), expected.float()))
+                    self.assertTrue(torch.equal(scale, expected_scale))
+
+    def test_output_strides(self) -> None:
+        for x in (
+            torch.randn(16, 23, device="cpu").t(),
+            torch.randn(2, 3, 4, 13, device="cpu").contiguous(
+                memory_format=torch.channels_last
+            ),
+        ):
+            for alignment in (None, 16):
+                with self.subTest(shape=x.shape, alignment=alignment):
+                    actual, scale = quantize_fp8_row(x, align_rows_to=alignment)
+                    meta, _ = quantize_fp8_row_meta(x, align_rows_to=alignment)
+                    self.assertEqual(actual.stride(), meta.stride())
+                    reference, ref_scale = quantize_fp8_row(
+                        x.contiguous(), align_rows_to=alignment
+                    )
+                    self.assertTrue(torch.equal(actual.float(), reference.float()))
+                    self.assertTrue(torch.equal(scale, ref_scale))
 
 
 @unittest.skipIf(
