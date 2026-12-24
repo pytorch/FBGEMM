@@ -4,8 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-strict
-
 import math
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -1819,12 +1817,18 @@ def _setup() -> None:
             "fbgemm::permute_2D_sparse_preallocated_out",
             permute_2D_sparse_preallocated_out_meta,
         )
-        torch.ops.fbgemm.permute_2D_sparse_preallocated_out.default.py_functionalize_impl(
-            permute_2D_sparse_preallocated_out_functionalize
-        )
-        torch.library.impl(
+        # torch.package module copies share the runtime's operator registries.
+        preallocated_op = torch.ops.fbgemm.permute_2D_sparse_preallocated_out.default
+        if torch._C.DispatchKey.Functionalize not in preallocated_op.py_kernels:
+            preallocated_op.py_functionalize_impl(
+                permute_2D_sparse_preallocated_out_functionalize
+            )
+        if not torch._C._dispatch_has_kernel_for_dispatch_key(
             "fbgemm::permute_2D_sparse_preallocated_out", "Functionalize"
-        )(permute_2D_sparse_preallocated_out_functionalize_cpp)
+        ):
+            torch.library.impl(
+                "fbgemm::permute_2D_sparse_preallocated_out", "Functionalize"
+            )(permute_2D_sparse_preallocated_out_functionalize_cpp)
         impl_abstract(
             "fbgemm::jagged_1d_to_truncated_values",
             jagged_1d_to_truncated_values_meta,
