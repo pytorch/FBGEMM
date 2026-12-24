@@ -304,6 +304,32 @@ class JaggedTensorOpsTest(unittest.TestCase):
 
         torch.testing.assert_close(values.grad, values_ref.grad)
 
+    @given(device_type=cpu_and_maybe_gpu())
+    @settings(deadline=None)
+    def test_jagged_softmax_truncated_rows(self, device_type: str) -> None:
+        # Make unwritten floating-point outputs visible even with a fresh allocator.
+        deterministic = torch.are_deterministic_algorithms_enabled()
+        warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        try:
+            torch.use_deterministic_algorithms(True)
+            # The last sequence has more truncated rows than threads in a block.
+            offsets = torch.tensor([0, 3, 3, 263], device=device_type)
+            x = torch.arange(526, device=device_type, dtype=torch.float32).view(-1, 2)
+            x.requires_grad_()
+            grad = x.detach() + 1
+            for max_L in (2, 0):
+                output, _ = torch.ops.fbgemm.jagged_softmax(x, offsets, max_L)
+                expected = torch.zeros_like(x)
+                for start in (0, 3):
+                    rows = slice(start, start + max_L)
+                    expected[rows] = x[rows].softmax(0)
+                actual_grad = torch.autograd.grad(output, x, grad)[0]
+                expected_grad = torch.autograd.grad(expected, x, grad)[0]
+                torch.testing.assert_close(output, expected)
+                torch.testing.assert_close(actual_grad, expected_grad)
+        finally:
+            torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+
     @unittest.skipIf(*gpu_unavailable)
     @unittest.skipIf(*gpu_memory_lt_gb(4))
     def test_jagged_softmax_forward_large_grid(self) -> None:
