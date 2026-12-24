@@ -1762,7 +1762,7 @@ def none_optimizer() -> dict[str, Any]:
         # Generate only GPU code
         "has_cpu_support": False,
         "has_gpu_support": True,
-        "has_vbe_support": False,
+        "has_vbe_support": True,
         "has_global_weight_decay_support": False,
         "has_ssd_support": False,
     }

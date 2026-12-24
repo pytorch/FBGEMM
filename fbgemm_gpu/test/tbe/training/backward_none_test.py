@@ -24,6 +24,7 @@ from fbgemm_gpu.split_embedding_optimizer_ops import (
 )
 from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
     ComputeDevice,
+    DenseTableBatchedEmbeddingBagsCodegen,
     SplitTableBatchedEmbeddingBagsCodegen,
 )
 from fbgemm_gpu.tbe.config.embedding_config import EmbeddingLocation, PoolingMode
@@ -480,6 +481,219 @@ class BackwardNoneTest(unittest.TestCase):
         finally:
             random.setstate(random_state)
             np.random.set_state(numpy_state)
+
+
+_ROWS: list[int] = [1000, 500, 2000]
+_DIM: int = 16
+_VBE_BATCH_SIZES: list[list[int]] = [[3, 5], [4, 2], [6, 1]]
+_FIXED_BATCH_SIZES: list[list[int]] = [[4, 4], [4, 4], [4, 4]]
+
+
+def _make_none_tbe(
+    weights_precision: SparseType,
+    fp32_gradients: bool = True,
+) -> SplitTableBatchedEmbeddingBagsCodegen:
+    torch.manual_seed(0)
+    tbe = SplitTableBatchedEmbeddingBagsCodegen(
+        [(rows, _DIM, EmbeddingLocation.DEVICE, ComputeDevice.CUDA) for rows in _ROWS],
+        optimizer=OptimType.NONE,
+        pooling_mode=PoolingMode.SUM,
+        weights_precision=weights_precision,
+    )
+    if fp32_gradients:
+        tbe.enable_none_fp32_gradients()
+    return tbe
+
+
+def _make_inputs(vbe: bool, seed: int) -> tuple[Tensor, Tensor, dict[str, Any]]:
+    """Bags of 0-3 ids, laid out feature-major and then rank-major."""
+    batch_sizes = _VBE_BATCH_SIZES if vbe else _FIXED_BATCH_SIZES
+    generator = torch.Generator().manual_seed(seed)
+    lengths, values = [], []
+    for rows, per_rank in zip(_ROWS, batch_sizes):
+        bag_lengths = torch.randint(0, 4, (sum(per_rank),), generator=generator)
+        lengths.append(bag_lengths)
+        values.append(
+            torch.randint(0, rows, (int(bag_lengths.sum()),), generator=generator)
+        )
+    offsets = torch.cat(
+        [torch.zeros(1, dtype=torch.long), torch.cat(lengths).cumsum(0)]
+    )
+    kwargs: dict[str, Any] = (
+        {"batch_size_per_feature_per_rank": batch_sizes} if vbe else {}
+    )
+    return (
+        to_device(torch.cat(values), use_cpu=False),
+        to_device(offsets, use_cpu=False),
+        kwargs,
+    )
+
+
+def _backward(
+    tbe: SplitTableBatchedEmbeddingBagsCodegen,
+    inputs: tuple[Tensor, Tensor, dict[str, Any]],
+    seed: int,
+) -> None:
+    indices, offsets, kwargs = inputs
+    output = tbe(indices, offsets, **kwargs)
+    generator = torch.Generator(device=output.device).manual_seed(seed)
+    output.backward(
+        torch.randn(output.shape, generator=generator, device=output.device)
+    )
+
+
+class BackwardNoneTrainingPathTest(unittest.TestCase):
+    """`OptimType.NONE` used as a training TBE whose gradient feeds an external
+    optimizer: no caller-provided unique count, VBE inputs, FP32 gradients."""
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_gradient_without_unique_count_matches_dense_tbe(self) -> None:
+        for vbe in (False, True):
+            for weights_precision in (SparseType.FP32, SparseType.FP16):
+                with self.subTest(vbe=vbe, weights_precision=weights_precision):
+                    none_tbe = _make_none_tbe(weights_precision)
+                    dense_tbe = DenseTableBatchedEmbeddingBagsCodegen(
+                        [(rows, _DIM) for rows in _ROWS],
+                        pooling_mode=PoolingMode.SUM,
+                        use_cpu=False,
+                    )
+                    with torch.no_grad():
+                        dense_tbe.weights.copy_(
+                            torch.cat(
+                                [
+                                    weight.float().reshape(-1)
+                                    for weight in none_tbe.split_embedding_weights()
+                                ]
+                            )
+                        )
+                    inputs = _make_inputs(vbe, seed=0)
+                    _backward(none_tbe, inputs, seed=1)
+                    _backward(dense_tbe, inputs, seed=1)
+
+                    grad = none_tbe.weights_dev.grad
+                    dense_grad = dense_tbe.weights.grad
+                    assert grad is not None and dense_grad is not None
+                    self.assertEqual(grad.dtype, torch.float32)
+                    torch.testing.assert_close(
+                        grad.to_dense().reshape(-1), dense_grad.reshape(-1)
+                    )
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_default_gradient_keeps_weight_dtype(self) -> None:
+        for vbe in (False, True):
+            with self.subTest(vbe=vbe):
+                default_tbe = _make_none_tbe(SparseType.FP16, fp32_gradients=False)
+                fp32_tbe = _make_none_tbe(SparseType.FP16)
+                inputs = _make_inputs(vbe, seed=0)
+                _backward(default_tbe, inputs, seed=1)
+                _backward(fp32_tbe, inputs, seed=1)
+
+                grad = default_tbe.weights_dev.grad
+                fp32_grad = fp32_tbe.weights_dev.grad
+                assert grad is not None and fp32_grad is not None
+                self.assertEqual(grad.dtype, torch.float16)
+                self.assertEqual(fp32_grad.dtype, torch.float32)
+                # Without the opt-in, the gradient is the FP32 gradient rounded
+                # to the weight dtype.
+                self.assertTrue(
+                    torch.equal(grad.to_dense(), fp32_grad.to_dense().half())
+                )
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_fp32_gradients_require_none_optimizer(self) -> None:
+        tbe = SplitTableBatchedEmbeddingBagsCodegen(
+            [
+                (rows, _DIM, EmbeddingLocation.DEVICE, ComputeDevice.CUDA)
+                for rows in _ROWS
+            ],
+            optimizer=OptimType.EXACT_ROWWISE_ADAGRAD,
+            pooling_mode=PoolingMode.SUM,
+        )
+        with self.assertRaisesRegex(ValueError, "OptimType.NONE"):
+            tbe.enable_none_fp32_gradients()
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_deferred_unique_count_matches_exact_count(self) -> None:
+        for vbe in (False, True):
+            with self.subTest(vbe=vbe):
+                exact = _make_none_tbe(SparseType.FP16)
+                deferred = _make_none_tbe(SparseType.FP16)
+                deferred.enable_none_deferred_unique_count()
+                # Two optimizer steps of two accumulated backwards each; the
+                # second step checks that resetting the gradient resets the trim.
+                for step in range(2):
+                    exact.weights_dev.grad = None
+                    deferred.weights_dev.grad = None
+                    deferred.discard_none_unique_counts()
+                    for micro in range(2):
+                        inputs = _make_inputs(vbe, seed=10 * step + micro)
+                        _backward(exact, inputs, seed=100 + 10 * step + micro)
+                        _backward(deferred, inputs, seed=100 + 10 * step + micro)
+                        exact_grad = exact.weights_dev.grad
+                        deferred_grad = deferred.weights_dev.grad
+                        assert exact_grad is not None and deferred_grad is not None
+                        self.assertEqual(deferred_grad._nnz(), exact_grad._nnz())
+                        exact_grad = exact_grad.coalesce()
+                        deferred_grad = deferred_grad.coalesce()
+                        self.assertTrue(
+                            torch.equal(deferred_grad.indices(), exact_grad.indices())
+                        )
+                        self.assertTrue(
+                            torch.equal(deferred_grad.values(), exact_grad.values())
+                        )
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_deferred_unique_count_with_many_lookups_in_flight(self) -> None:
+        # More lookups than any small slot pool run before the first backward;
+        # every trim must still read its own lookup's count.
+        exact = _make_none_tbe(SparseType.FP16)
+        deferred = _make_none_tbe(SparseType.FP16)
+        deferred.enable_none_deferred_unique_count()
+        for tbe in (exact, deferred):
+            outputs = []
+            for lookup in range(12):
+                indices, offsets, kwargs = _make_inputs(False, seed=200 + lookup)
+                outputs.append(tbe(indices, offsets, **kwargs))
+            for lookup, output in enumerate(outputs):
+                generator = torch.Generator(device=output.device).manual_seed(
+                    300 + lookup
+                )
+                output.backward(
+                    torch.randn(output.shape, generator=generator, device=output.device)
+                )
+        exact_grad = exact.weights_dev.grad
+        deferred_grad = deferred.weights_dev.grad
+        assert exact_grad is not None and deferred_grad is not None
+        self.assertEqual(deferred_grad._nnz(), exact_grad._nnz())
+        exact_grad = exact_grad.coalesce()
+        deferred_grad = deferred_grad.coalesce()
+        self.assertTrue(torch.equal(deferred_grad.indices(), exact_grad.indices()))
+        self.assertTrue(torch.equal(deferred_grad.values(), exact_grad.values()))
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_deferred_unique_count_requires_none_optimizer(self) -> None:
+        tbe = SplitTableBatchedEmbeddingBagsCodegen(
+            [
+                (rows, _DIM, EmbeddingLocation.DEVICE, ComputeDevice.CUDA)
+                for rows in _ROWS
+            ],
+            optimizer=OptimType.EXACT_ROWWISE_ADAGRAD,
+            pooling_mode=PoolingMode.SUM,
+        )
+        with self.assertRaisesRegex(ValueError, "OptimType.NONE"):
+            tbe.enable_none_deferred_unique_count()
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_optimizer_state_apis_report_no_state(self) -> None:
+        tbe = _make_none_tbe(SparseType.FP32)
+        self.assertEqual(tbe.get_optimizer_state(), [{} for _ in _ROWS])
+        self.assertEqual(tbe.split_optimizer_states(), [[] for _ in _ROWS])
+        weights = [weight.clone() for weight in tbe.split_embedding_weights()]
+        tbe.set_learning_rate(0.1)
+        tbe.update_hyper_parameters({"lr": 0.1})
+        tbe.set_optimizer_step(3)
+        for before, after in zip(weights, tbe.split_embedding_weights()):
+            self.assertTrue(torch.equal(before, after))
 
 
 if __name__ == "__main__":
