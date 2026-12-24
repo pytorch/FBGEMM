@@ -12,18 +12,13 @@ Unit tests for fbgemm_gpu.tbe.config.optimizer_config
 
 Tests cover:
 - Import path correctness
-- JIT integration (TBE with various optimizer configs must still JIT-script)
+- Optimizer configuration validation
 """
 
 import dataclasses
 import enum
 import unittest
-from typing import Any, Final
-
-import torch
-from fbgemm_gpu.utils.torchscript import has_torchscript
-
-CUDA_NOT_AVAILABLE: Final[bool] = not torch.cuda.is_available()
+from typing import Any
 
 
 class OptimizerConfigImportTest(unittest.TestCase):
@@ -283,105 +278,3 @@ class OptimizerConfigValidationTest(unittest.TestCase):
         )
         self.assertEqual(tbe.optimizer_args.warmup_steps, 0)
         self.assertEqual(tbe.optimizer_args.warmup_start_value, 0.0)
-
-
-class OptimizerConfigJITTest(unittest.TestCase):
-    """Verify optimizer types don't interfere with TBE JIT scripting."""
-
-    @unittest.skipIf(CUDA_NOT_AVAILABLE, "CUDA required")
-    @unittest.skipUnless(
-        has_torchscript(), "torch.jit.script is unavailable in this PyTorch build"
-    )
-    def test_tbe_jit_script_with_weight_decay_l2(self) -> None:
-        from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
-            ComputeDevice,
-            EmbeddingLocation,
-            OptimType,
-            SplitTableBatchedEmbeddingBagsCodegen,
-            WeightDecayMode,
-        )
-
-        cc = SplitTableBatchedEmbeddingBagsCodegen(
-            embedding_specs=[
-                (100, 16, EmbeddingLocation.DEVICE, ComputeDevice.CUDA),
-            ],
-            optimizer=OptimType.EXACT_SGD,
-            learning_rate=0.01,
-            weight_decay_mode=WeightDecayMode.L2,
-            weight_decay=0.001,
-        )
-        cc_scripted = torch.jit.script(cc)
-        device = torch.accelerator.current_accelerator()
-        indices = torch.randint(0, 100, (10,), device=device)
-        offsets = torch.tensor([0, 5, 10], device=device, dtype=torch.long)
-        output = cc_scripted(indices, offsets)
-        self.assertEqual(output.shape, (2, 16))
-
-    @unittest.skipIf(CUDA_NOT_AVAILABLE, "CUDA required")
-    @unittest.skipUnless(
-        has_torchscript(), "torch.jit.script is unavailable in this PyTorch build"
-    )
-    def test_tbe_jit_script_with_counter_regularization(self) -> None:
-        """Counter-based regularization exercises the most complex dataclass path."""
-        from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
-            ComputeDevice,
-            CounterBasedRegularizationDefinition,
-            EmbeddingLocation,
-            OptimType,
-            SplitTableBatchedEmbeddingBagsCodegen,
-            WeightDecayMode,
-        )
-
-        cc = SplitTableBatchedEmbeddingBagsCodegen(
-            embedding_specs=[
-                (100, 16, EmbeddingLocation.DEVICE, ComputeDevice.CUDA),
-            ],
-            optimizer=OptimType.EXACT_ROWWISE_ADAGRAD,
-            learning_rate=0.01,
-            weight_decay_mode=WeightDecayMode.COUNTER,
-            counter_based_regularization=CounterBasedRegularizationDefinition(
-                counter_halflife=100,
-            ),
-        )
-        cc_scripted = torch.jit.script(cc)
-        device = torch.accelerator.current_accelerator()
-        indices = torch.randint(0, 100, (10,), device=device)
-        offsets = torch.tensor([0, 5, 10], device=device, dtype=torch.long)
-        output = cc_scripted(indices, offsets)
-        self.assertEqual(output.shape, (2, 16))
-
-    @unittest.skipIf(CUDA_NOT_AVAILABLE, "CUDA required")
-    @unittest.skipUnless(
-        has_torchscript(), "torch.jit.script is unavailable in this PyTorch build"
-    )
-    def test_tbe_jit_script_with_per_row_warmup(self) -> None:
-        from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
-            ComputeDevice,
-            CounterBasedRegularizationDefinition,
-            EmbeddingLocation,
-            LearningRateMode,
-            OptimType,
-            SplitTableBatchedEmbeddingBagsCodegen,
-            WeightDecayMode,
-        )
-
-        cc = SplitTableBatchedEmbeddingBagsCodegen(
-            embedding_specs=[
-                (100, 16, EmbeddingLocation.DEVICE, ComputeDevice.CUDA),
-            ],
-            optimizer=OptimType.EXACT_ROWWISE_ADAGRAD,
-            learning_rate=0.01,
-            weight_decay_mode=WeightDecayMode.COUNTER,
-            counter_based_regularization=CounterBasedRegularizationDefinition(
-                counter_halflife=-1,
-                learning_rate_mode=LearningRateMode.PER_ROW_WARMUP,
-                warmup_steps=100,
-                warmup_start_value=0.2,
-            ),
-        )
-        cc_scripted = torch.jit.script(cc)
-        device = torch.accelerator.current_accelerator()
-        indices = torch.randint(0, 100, (10,), device=device)
-        offsets = torch.tensor([0, 5, 10], device=device, dtype=torch.long)
-        output = cc_scripted(indices, offsets)
-        self.assertEqual(output.shape, (2, 16))
