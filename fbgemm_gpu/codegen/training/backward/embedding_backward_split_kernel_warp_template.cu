@@ -123,7 +123,7 @@ batch_index_select_dim0_codegen_backward_kernel_warp_per_row(
     bool stochastic_rounding,
     at::PhiloxCudaState stochastic_rounding_philox_args,
     {%- else %}
-    pta::PackedTensorAccessor64<emb_t, 1, at::RestrictPtrTraits> grad_dev_weights,
+    pta::PackedTensorAccessor64<{{ "float" if optimizer == "none" else "emb_t" }}, 1, at::RestrictPtrTraits> grad_dev_weights,
     {%- endif %} // if not dense and optimizer != "none"
     {%- if not nobag and vbe %}
     const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits> B_offsets,
@@ -334,7 +334,7 @@ batch_index_select_dim0_codegen_backward_kernel_warp_per_row(
         idx = 0;
         {%- endif %}
         store_grad_sum<
-            emb_t,
+            {{ "float" if optimizer == "none" else "emb_t" }},
             cache_t,
             kFixedMaxVecsPerThread,
             kThreadGroupSize,
@@ -407,7 +407,7 @@ hip_mixed_d_split_embedding{{ ndesc }}_backward_codegen_{{ optimizer }}_{{ wdesc
     bool stochastic_rounding,
     at::PhiloxCudaState stochastic_rounding_philox_args,
     {%- else %}
-    pta::PackedTensorAccessor64<emb_t, 1, at::RestrictPtrTraits> grad_dev_weights,
+    pta::PackedTensorAccessor64<{{ "float" if optimizer == "none" else "emb_t" }}, 1, at::RestrictPtrTraits> grad_dev_weights,
     {%- endif %} // if not dense and optimizer != "none"
     {%- if not nobag and vbe %}
     const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits> B_offsets,
@@ -602,7 +602,7 @@ hip_mixed_d_split_embedding{{ ndesc }}_backward_codegen_{{ optimizer }}_{{ wdesc
             idx = 0;
             {%- endif %}
             store_grad_sum<
-                emb_t,
+                {{ "float" if optimizer == "none" else "emb_t" }},
                 cache_t,
                 kFixedMaxVecsPerThread,
                 kThreadGroupSize,
@@ -802,7 +802,7 @@ hip_mixed_d_split_embedding{{ ndesc }}_backward_codegen_{{ optimizer }}_{{ wdesc
             idx = 0;
             {%- endif %}
             store_grad_sum<
-                emb_t,
+                {{ "float" if optimizer == "none" else "emb_t" }},
                 cache_t,
                 kFixedMaxVecsPerThread,
                 kThreadGroupSize,
@@ -906,7 +906,7 @@ batch_index_select_dim0_codegen_backward_kernel_warp_per_row
     bool stochastic_rounding,
     at::PhiloxCudaState stochastic_rounding_philox_args,
     {%- else %}
-    pta::PackedTensorAccessor64<{{ emb_type }}, 1, at::RestrictPtrTraits> grad_dev_weights,
+    pta::PackedTensorAccessor64<{{ "float" if optimizer == "none" else emb_type }}, 1, at::RestrictPtrTraits> grad_dev_weights,
     {%- endif %} // if not dense and optimizer != "none"
     {%- if not nobag and vbe %}
     const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits> B_offsets,
@@ -1000,7 +1000,7 @@ hip_mixed_d_split_embedding{{ ndesc }}_backward_codegen_{{ optimizer }}_{{ wdesc
     bool stochastic_rounding,
     at::PhiloxCudaState stochastic_rounding_philox_args,
     {%- else %}
-    pta::PackedTensorAccessor64<{{ emb_type }}, 1, at::RestrictPtrTraits> grad_dev_weights,
+    pta::PackedTensorAccessor64<{{ "float" if optimizer == "none" else emb_type }}, 1, at::RestrictPtrTraits> grad_dev_weights,
     {%- endif %} // if not dense and optimizer != "none"
     {%- if not nobag and vbe %}
     const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits> B_offsets,
@@ -1189,7 +1189,7 @@ hip_split_embedding{{ ndesc }}_backward_codegen_{{ optimizer }}_{{ wdesc }}{{ vd
     bool stochastic_rounding,
     at::PhiloxCudaState stochastic_rounding_philox_args,
     {%- else %}
-    pta::PackedTensorAccessor64<emb_t, 1, at::RestrictPtrTraits> grad_dev_weights,
+    pta::PackedTensorAccessor64<{{ "float" if optimizer == "none" else "emb_t" }}, 1, at::RestrictPtrTraits> grad_dev_weights,
     {%- endif %} // if not dense and optimizer != "none"
     {%- if not nobag and vbe %}
     const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits> B_offsets,
@@ -1334,7 +1334,7 @@ hip_split_embedding{{ ndesc }}_backward_codegen_{{ optimizer }}_{{ wdesc }}{{ vd
     bool stochastic_rounding,
     at::PhiloxCudaState stochastic_rounding_philox_args,
     {%- else %}
-    pta::PackedTensorAccessor64< {{ emb_type }}, 1, at::RestrictPtrTraits> grad_dev_weights,
+    pta::PackedTensorAccessor64<{{ "float" if optimizer == "none" else emb_type }}, 1, at::RestrictPtrTraits> grad_dev_weights,
     {%- endif %} // if not dense and optimizer != "none"
     {%- if not nobag and vbe %}
     const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits> B_offsets,
