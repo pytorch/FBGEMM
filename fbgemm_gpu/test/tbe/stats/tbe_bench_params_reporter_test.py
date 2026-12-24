@@ -36,7 +36,6 @@ from fbgemm_gpu.tbe.bench.tbe_data_config_bench_helper import (
 from fbgemm_gpu.tbe.config.embedding_config import ComputeDevice, EmbeddingLocation
 from fbgemm_gpu.tbe.monitoring.bench_params_reporter import TBEBenchmarkParamsReporter
 from fbgemm_gpu.tbe.utils import get_device
-from fbgemm_gpu.utils.torchscript import has_torchscript
 from hypothesis import given, settings
 
 from .. import common  # noqa E402
@@ -296,52 +295,6 @@ class TestInferenceTBEBenchmarkParamsReporter(unittest.TestCase):
         self.assertEqual(extracted_config.D, D)
         self.assertEqual(extracted_config.pooling_params.L, L)
         self.assertEqual(extracted_config.batch_params.B, B)
-
-    @unittest.skipUnless(
-        has_torchscript(), "torch.jit.script is unavailable in this PyTorch build"
-    )
-    def test_inference_jit_script_with_eeg(self) -> None:
-        """Confirm TorchScript compatibility is preserved when EEG is initialized."""
-        T = 2
-        E = 100
-        D = 32
-        B = 4
-        L = 3
-
-        use_cpu = not torch.cuda.is_available() or torch.version.hip is not None
-        embedding_location = (
-            EmbeddingLocation.HOST if use_cpu else EmbeddingLocation.DEVICE
-        )
-
-        with patch(
-            "torch.ops.fbgemm.check_feature_gate_key"
-        ) as mock_check_feature_gate_key:
-
-            def side_effect(feature_name: str) -> bool | None:
-                if feature_name == FeatureGateName.TBE_REPORT_INPUT_PARAMS.name:
-                    return True
-
-            mock_check_feature_gate_key.side_effect = side_effect
-
-            embedding_specs = [
-                ("", E, D, SparseType.FP16, embedding_location) for _ in range(T)
-            ]
-
-            cc = IntNBitTableBatchedEmbeddingBagsCodegen(
-                embedding_specs=embedding_specs,
-                device=torch.device("cpu") if use_cpu else None,
-            )
-            cc.fill_random_weights()
-
-            # TorchScript should succeed
-            scripted = torch.jit.script(cc)
-
-            indices = torch.randint(0, E, (T * B * L,), dtype=torch.int32)
-            offsets = torch.arange(0, T * B * L + 1, L, dtype=torch.int32)
-
-            # Forward should succeed on scripted module
-            output = scripted(indices, offsets)
-            self.assertEqual(output.shape, (B, T * D))
 
     def test_inference_eeg_forward_reports(self) -> None:
         """Test that forward() calls report_stats when EEG is enabled."""

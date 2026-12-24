@@ -1259,6 +1259,12 @@ void expectHalfQuantizationMatchesFloat(
         qparams,
         thread_id,
         num_threads);
+  }
+  // The guard value 42 is also a valid result, including at partition tails.
+  for (size_t i = 0; i < expected.size(); ++i) {
+    actual[i + 8] = expected[i] == 0 ? 1 : 0;
+  }
+  for (int thread_id = 0; thread_id < num_threads; ++thread_id) {
     Quantize<T>(
         source.data(),
         actual.data() + 8,

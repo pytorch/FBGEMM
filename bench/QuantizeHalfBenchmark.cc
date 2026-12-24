@@ -144,6 +144,10 @@ void benchmark(
     std::vector<Method> order{
         Method::FloatInput, Method::Scratch64KiB, Method::DirectHalf};
     for (const auto method : order) {
+      // Detect skipped writes without priming the output before timed runs.
+      for (size_t i = 0; i < expected.size(); ++i) {
+        output[i] = expected[i] == 0 ? 1 : 0;
+      }
       run(method, source, widened, output, qparams, threads);
       if (output != expected)
         throw std::runtime_error("Warmup parity failed");
