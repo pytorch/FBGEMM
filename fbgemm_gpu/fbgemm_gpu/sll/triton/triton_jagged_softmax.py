@@ -144,6 +144,8 @@ class JaggedSoftmax(torch.autograd.Function):
     @staticmethod
     # pyre-fixme
     def forward(ctx, x: torch.Tensor, x_offsets: torch.Tensor, max_seq_len: int):
+        # Both kernels load offsets with unit stride, including in backward.
+        x_offsets = x_offsets.contiguous()
         y = jagged_softmax_(x, x_offsets, max_seq_len)
         ctx.save_for_backward(y, x_offsets)
         ctx.max_seq_len = max_seq_len
@@ -452,9 +454,11 @@ def jagged2_softmax(
     """
     GPU version of jagged2 softmax: [sum(softmax([B_i, B_i]))]
     """
+    # Share one contiguous view for the row and column offsets.
+    offsets = offsets.contiguous()
     return Jagged2Softmax.apply(
         x,
-        offsets_total,
+        offsets_total.contiguous(),
         offsets,
         offsets,
         max_seq_len,

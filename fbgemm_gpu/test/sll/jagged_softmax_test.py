@@ -24,6 +24,41 @@ else:
 # pyrefly: ignore [bad-argument-type]
 @unittest.skipIf(*gpu_unavailable)
 class JaggedSoftmaxTest(unittest.TestCase):
+    def test_triton_strided_offsets(self) -> None:
+        # The two columns describe sequences of lengths 2 and 3, and their
+        # flattened square matrices. Both views have stride two.
+        offsets = torch.tensor([[0, 0], [2, 4], [5, 13]], device="cuda")
+        seq = offsets[:, 0]
+        total = offsets[:, 1]
+        x = torch.randn(5, 2, device="cuda", requires_grad=True)
+        actual = torch.ops.fbgemm.sll_jagged_softmax(x, seq, 3, False)
+        expected = torch.cat([x[:2].softmax(0), x[2:].softmax(0)])
+        self._check_softmax(x, actual, expected)
+
+        values = torch.randn(13, device="cuda", requires_grad=True)
+        for transpose in (False, True):
+            dim = 0 if transpose else 1
+            actual = torch.ops.fbgemm.sll_jagged2_softmax(
+                values, seq, total, 3, transpose
+            )
+            expected = torch.cat(
+                [
+                    values[:4].view(2, 2).softmax(dim).flatten(),
+                    values[4:].view(3, 3).softmax(dim).flatten(),
+                ]
+            )
+            self._check_softmax(values, actual, expected)
+
+    def _check_softmax(
+        self, x: torch.Tensor, actual: torch.Tensor, expected: torch.Tensor
+    ) -> None:
+        torch.testing.assert_close(actual, expected)
+        grad = torch.randn_like(expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, x, grad)[0],
+            torch.autograd.grad(expected, x, grad)[0],
+        )
+
     # pyre-fixme[56]: Pyre was not able to infer the type of argument
     @given(
         B=st.integers(1, 512),
