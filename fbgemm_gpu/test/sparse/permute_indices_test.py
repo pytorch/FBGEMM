@@ -5,10 +5,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-strict
-
 # pyre-ignore-all-errors[56]
 
+import inspect
+import io
 import os
 import random
 import subprocess
@@ -16,9 +16,11 @@ import sys
 import unittest
 from itertools import accumulate
 
+import fbgemm_gpu.sparse_ops as sparse_ops
 import hypothesis.strategies as st
 import torch
 from hypothesis import given, settings, Verbosity
+from torch.package import PackageExporter, PackageImporter
 
 from .common import (
     extend_test_class,
@@ -37,7 +39,6 @@ if open_source:
         optests,
     )
 else:
-    import fbgemm_gpu.sparse_ops  # noqa: F401, E402
     from fbgemm_gpu.test.test_utils import (
         gpu_available,
         gpu_memory_lt_gb,
@@ -81,6 +82,30 @@ def _check_permute_1D_beyond_int32() -> None:
 
 
 class PermuteIndicesTest(unittest.TestCase):
+    @optests.dontGenerateOpCheckTests("Package import registration contract")
+    def test_torch_package_preserves_functionalization_registration(self) -> None:
+        op = torch.ops.fbgemm.permute_2D_sparse_preallocated_out.default
+        functionalize = op.py_kernels[torch._C.DispatchKey.Functionalize]
+        package = io.BytesIO()
+        with PackageExporter(package) as exporter:
+            exporter.extern("**")
+            exporter.save_source_string("fbgemm_gpu", "", is_package=True)
+            exporter.save_source_string(
+                "fbgemm_gpu.sparse_ops", inspect.getsource(sparse_ops)
+            )
+        for _ in range(2):
+            package.seek(0)
+            imported = PackageImporter(package).import_module("fbgemm_gpu.sparse_ops")
+            self.assertIsNot(imported, sparse_ops)
+            self.assertIs(
+                op.py_kernels[torch._C.DispatchKey.Functionalize], functionalize
+            )
+            self.assertTrue(
+                torch._C._dispatch_has_kernel_for_dispatch_key(
+                    "fbgemm::permute_2D_sparse_preallocated_out", "Functionalize"
+                )
+            )
+
     @unittest.skipIf(*gpu_unavailable)
     @optests.dontGenerateOpCheckTests(
         "Direct functionalization API and buffer mutation contract"
