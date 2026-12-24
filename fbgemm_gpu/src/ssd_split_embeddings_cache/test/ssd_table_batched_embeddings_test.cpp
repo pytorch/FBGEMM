@@ -48,6 +48,10 @@ struct ReadOnlyEmbeddingKVDBTestAccess {
     reader.wrap_iterator_for_test_ = std::move(wrapper);
   }
 
+  static rocksdb::DB& db(ReadOnlyEmbeddingKVDB& reader, size_t shard) {
+    return *reader.dbs_.at(shard);
+  }
+
   static auto readAsync(
       ReadOnlyEmbeddingKVDB& reader,
       const at::Tensor& indices,
@@ -1131,6 +1135,36 @@ TEST(SSDTableBatchedEmbeddingsTest, TestReadOnlyCheckpointFillsColdRows) {
   expected[1].copy_(rows[0]);
   expected[3].copy_(rows[1]);
   EXPECT_TRUE(at::equal(out, expected));
+}
+
+TEST(
+    SSDTableBatchedEmbeddingsTest,
+    TestReadOnlyCheckpointNeverSchedulesStatsDump) {
+  // RocksDB starts its periodic tasks for a read-only DB only when the DB opens
+  // as fully compacted. A checkpoint made from one flush is a single file, so
+  // this reader does.
+  const auto temp_dir = c10::make_tempdir("fbgemm-ssd-stats-dump-");
+  auto cleanup =
+      folly::makeGuard([&] { std::filesystem::remove_all(temp_dir.name); });
+  const auto db = getMockEmbeddingRocksDB(/*num_shards=*/1, temp_dir.name);
+  const auto indices = at::arange(1, at::TensorOptions().dtype(at::kLong));
+  const auto row = at::full({1, EMBEDDING_DIMENSION}, 7.0f, at::kFloat);
+  db->set_kv_db_async(indices, row, at::tensor({1L}, at::kLong)).get();
+  const auto paths = db->get_checkpoints(db->create_checkpoint(0));
+  ASSERT_EQ(paths.size(), 1);
+  ssd::ReadOnlyEmbeddingKVDB reader(
+      paths,
+      "test_uuid",
+      /*num_shards=*/1,
+      /*num_threads=*/1,
+      EMBEDDING_DIMENSION);
+  auto& opened = ssd::ReadOnlyEmbeddingKVDBTestAccess::db(reader, 0);
+
+  // Only the fully compacted reader refuses writes with this message.
+  const auto put = opened.Put(rocksdb::WriteOptions(), "key", "value");
+  ASSERT_NE(put.ToString().find("compacted db mode"), std::string::npos)
+      << put.ToString();
+  EXPECT_EQ(opened.GetDBOptions().stats_dump_period_sec, 0);
 }
 
 TEST(SSDTableBatchedEmbeddingsTest, TestReadOnlyCheckpointShardMismatchThrows) {
