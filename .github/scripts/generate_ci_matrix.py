@@ -150,6 +150,30 @@ class GitRepo:
             return result
 
 
+def _rocm_rows_from_env() -> tuple[tuple[str, str, str, str], ...]:
+    """Rows from pytorch/test-infra's generate_binary_build_matrix, if passed.
+
+    Each tuple is (gpu_arch_version, python_version, container_image, installation).
+    """
+    raw = os.environ.get("ROCM_BINARY_MATRIX", "").strip()
+    if not raw:
+        return ()
+    data = json.loads(raw)
+    seen: dict[str, tuple[str, str, str, str]] = {}
+    for row in data.get("include", []):
+        version = row["gpu_arch_version"]
+        seen[version] = (
+            version,
+            row["python_version"],
+            row["container_image"],
+            row["installation"],
+        )
+    return tuple(
+        seen[version]
+        for version in sorted(seen, key=lambda v: tuple(map(int, v.split("."))))
+    )
+
+
 @dataclass(frozen=True)
 class BuildConfigScheme:
     """
@@ -161,6 +185,13 @@ class BuildConfigScheme:
     variant: str
     jobtype: str
     repo_owner: str
+    # Optional overrides from pytorch/test-infra generate_binary_build_matrix.
+    # Empty means use the hardcoded defaults.
+    rocm_versions_override: tuple[str, ...] = ()
+    python_versions_override: tuple[str, ...] = ()
+    # (gpu_arch_version, python_version, container_image, installation)
+    # from pytorch/test-infra. Empty when the caller did not pass the matrix.
+    rocm_from_matrix: tuple[tuple[str, str, str, str], ...] = ()
 
     @classmethod
     def _create_parser(cls) -> argparse.ArgumentParser:
@@ -218,12 +249,19 @@ class BuildConfigScheme:
                     f"Invalid target: '{t}'. Allowed: {ALL_TARGETS}"
                 )
 
+        rocm_from_matrix = _rocm_rows_from_env()
+        rocm_override = tuple(row[0] for row in rocm_from_matrix)
+        python_override = tuple(dict.fromkeys(row[1] for row in rocm_from_matrix))
+
         return [
             cls(
                 target=t,
                 variant=args.variant,
                 jobtype=args.jobtype,
                 repo_owner=args.repo_owner,
+                rocm_versions_override=rocm_override,
+                python_versions_override=python_override,
+                rocm_from_matrix=rocm_from_matrix,
             ).validated()
             for t in targets
             # Filter out targets that are not relevant for the PR merge commit
@@ -280,6 +318,8 @@ class BuildConfigScheme:
         return self
 
     def python_versions(self) -> list[str]:
+        if self.python_versions_override:
+            return list(self.python_versions_override)
         if GitRepo.ref() == REFS_MAIN and GitRepo.event_name() == EVENT_NAME_PUSH:
             return ["3.14"]
         if self.repo_owner != REPO_OWNER_PYTORCH:
@@ -318,6 +358,14 @@ class BuildConfigScheme:
             return ["13.2.2", "13.4.3", "13.5.1"]
 
     def rocm_versions(self) -> list[str]:
+        # Versions from pytorch/test-infra are the nightly list. Keep every
+        # one, for build and test, the same way pytorch/ao does. Do not slice
+        # to the latest.
+        if self.rocm_versions_override:
+            return sorted(
+                self.rocm_versions_override,
+                key=lambda v: tuple(map(int, v.split("."))),
+            )
         versions = list(ROCM_CONTAINER_IMAGES)
         if GitRepo.ref() == REFS_MAIN and GitRepo.event_name() == EVENT_NAME_PUSH:
             return versions[-1:]
@@ -393,7 +441,26 @@ class BuildConfigScheme:
             table |= {"rocm-version": self.rocm_versions()}
 
         # Generate the Cartesian product matrix from the table
-        return self._dict_cartesian_product(table)
+        rows = self._dict_cartesian_product(table)
+        by_version = {row[0]: row for row in self.rocm_from_matrix}
+        if not by_version or self.variant != VARIANT_ROCM:
+            return rows
+        stamped = []
+        for row in rows:
+            info = by_version.get(row.get("rocm-version"))
+            if info is None:
+                stamped.append(row)
+                continue
+            row = dict(row)
+            # Docker image, GPU arch, and the torch install command come from
+            # the test-infra matrix. Python is already rocm_from_matrix's
+            # python_version via python_versions_override. The GPU runner is
+            # chosen in host_machines(), not from the matrix.
+            row["gpu-arch-version"] = info[0]
+            row["container-image"] = info[2]
+            row["installation"] = info[3]
+            stamped.append(row)
+        return stamped
 
 
 def main():
