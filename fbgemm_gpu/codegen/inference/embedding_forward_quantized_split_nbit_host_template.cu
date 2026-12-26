@@ -28,6 +28,9 @@ namespace nbit {
 
 {% if nobag and not weighted %}
 {% for long_l_type, long_l_dim in [("INT4", 64), ("INT8", 128)] + ([] if is_rocm else [("INT8", 64)]) %}
+{%- if not is_rocm %}
+template <int32_t kRowAlignment>
+{%- endif %}
 __launch_bounds__(4 * {{ 64 if is_rocm else 32 }})
 __global__ void
 {{ long_l_type }}_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d{{ long_l_dim }}{{ "_gfx942" if is_rocm and long_l_type == "INT4" else "" }}(
@@ -151,12 +154,17 @@ __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_no
           constexpr int32_t kLongLRowsPerBlock =
               kWarpsPerBlock * 32 / {{ lanes_per_row }};
           const int64_t num_bags = static_cast<int64_t>(T) * B;
-          if (device_only && D == {{ dimension }} && row_alignment == 16 &&
+          const int32_t long_l_base_align =
+              nbit::base_row_alignment(row_alignment);
+          const bool long_l_row_alignment_ok =
+              long_l_base_align == 16 || long_l_base_align == 4;
+          if (device_only && D == {{ dimension }} && long_l_row_alignment_ok &&
               num_bags > 0 && num_bags <= kLongLMaxBags &&
               total_L >= num_bags * kLongLMinRowsPerBag &&
-              fbgemm_gpu::config::is_feature_enabled(
-                  fbgemm_gpu::config::FeatureGateName::
-                      TBE_CUDA_INFERENCE_NOBAG_LONG_L)) {
+              (long_l_base_align == 4 ||
+               fbgemm_gpu::config::is_feature_enabled(
+                   fbgemm_gpu::config::FeatureGateName::
+                       TBE_CUDA_INFERENCE_NOBAG_LONG_L))) {
             const auto* device_properties =
                 at::cuda::getCurrentDeviceProperties();
             const int64_t requested_blocks_per_table =
@@ -167,20 +175,37 @@ __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_no
                     static_cast<int64_t>(device_properties->multiProcessorCount) *
                         kLongLTargetBlocksPerSm,
                     T);
-            FBGEMM_LAUNCH_KERNEL(
-                (nbit::{{ weight_type }}_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d{{ dimension }}),
-                dim3(std::min(requested_blocks_per_table, target_blocks_per_table), T),
-                dim3(32, kWarpsPerBlock),
-                0,
-                at::cuda::getCurrentCUDAStream(),
-                PTA_B(dev_weights, uint8_t, 1, 64),
-                PTA_B(weights_offsets, int64_t, 1, 32),
-                PTA_B(weights_tys, uint8_t, 1, 32),
-                B,
-                total_L,
-                PTA_B(indices, int32_t, 1, 32),
-                PTA_B(offsets, int32_t, 1, 32),
-                PTA_B(output, at::Half, 2, 32));
+            if (long_l_base_align == 4) {
+              FBGEMM_LAUNCH_KERNEL(
+                  (nbit::{{ weight_type }}_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d{{ dimension }}<4>),
+                  dim3(std::min(requested_blocks_per_table, target_blocks_per_table), T),
+                  dim3(32, kWarpsPerBlock),
+                  0,
+                  at::cuda::getCurrentCUDAStream(),
+                  PTA_B(dev_weights, uint8_t, 1, 64),
+                  PTA_B(weights_offsets, int64_t, 1, 32),
+                  PTA_B(weights_tys, uint8_t, 1, 32),
+                  B,
+                  total_L,
+                  PTA_B(indices, int32_t, 1, 32),
+                  PTA_B(offsets, int32_t, 1, 32),
+                  PTA_B(output, at::Half, 2, 32));
+            } else {
+              FBGEMM_LAUNCH_KERNEL(
+                  (nbit::{{ weight_type }}_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d{{ dimension }}<16>),
+                  dim3(std::min(requested_blocks_per_table, target_blocks_per_table), T),
+                  dim3(32, kWarpsPerBlock),
+                  0,
+                  at::cuda::getCurrentCUDAStream(),
+                  PTA_B(dev_weights, uint8_t, 1, 64),
+                  PTA_B(weights_offsets, int64_t, 1, 32),
+                  PTA_B(weights_tys, uint8_t, 1, 32),
+                  B,
+                  total_L,
+                  PTA_B(indices, int32_t, 1, 32),
+                  PTA_B(offsets, int32_t, 1, 32),
+                  PTA_B(output, at::Half, 2, 32));
+            }
             return;
           }
         }
@@ -348,13 +373,19 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
     }
     {%- endif %}
 
+    const int32_t base_align = nbit::base_row_alignment(row_alignment);
+    TORCH_CHECK(
+        base_align >= 4 && (base_align % 4 == 0),
+        "CUDA TBE requires base row_alignment to be a positive multiple of 4, got ",
+        row_alignment);
     constexpr int32_t kWarpsPerBlock = 4;
     const auto warp_size = kWarpSizeHost();
     const auto device_only = lxu_cache_weights.numel() == 0 && uvm_weights.numel() == 0;
-    // PackedMode is only available for ROCm devices
+    // PackedMode is only available for ROCm devices with 16B inline row alignment
     {%- if not nobag %}
     constexpr bool kIsRocm = {{ "true" if is_rocm else "false" }};
-    const static bool use_rocm_packed_bag_mode = kIsRocm && fbgemm_gpu::config::is_feature_enabled(fbgemm_gpu::config::FeatureGateName::TBE_ROCM_INFERENCE_PACKED_BAGS);
+    const static bool rocm_packed_bag_gate = kIsRocm && fbgemm_gpu::config::is_feature_enabled(fbgemm_gpu::config::FeatureGateName::TBE_ROCM_INFERENCE_PACKED_BAGS);
+    const bool use_rocm_packed_bag_mode = rocm_packed_bag_gate && base_align >= 16 && !nbit::is_split_qparams_row_alignment(row_alignment);
     {%- else %}
     constexpr bool use_rocm_packed_bag_mode = false;
     {%- endif %}
@@ -436,7 +467,10 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
       if (max_int4_D > 0) {
         const auto max_D = max_int4_D;
         constexpr auto sparse_type = SparseType::INT4;
-        auto max_int4_128b_rows = nbit::div_round_up(nbit::padded_row_size_in_bytes(max_D, sparse_type, row_alignment), 128);
+        const int32_t max_int4_row_bytes = device_only
+            ? nbit::effective_row_load_bytes(static_cast<int32_t>(max_D), sparse_type, row_alignment)
+            : nbit::padded_row_size_in_bytes(max_D, sparse_type, row_alignment);
+        auto max_int4_128b_rows = nbit::div_round_up(max_int4_row_bytes, 128);
         TORCH_CHECK(max_int4_128b_rows <= 16);
         {%- if is_rocm and nobag and not weighted %}
         if constexpr (

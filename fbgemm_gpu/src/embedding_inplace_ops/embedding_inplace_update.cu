@@ -63,6 +63,39 @@ inline __device__ void embedding_inplace_update_kernel_impl(
       nbit::padded_row_size_in_bytes(D, weight_ty, row_alignment);
 
   const int64_t weight_offset = weights_offsets[table_idx];
+  const int64_t update_weight_offset = update_offsets[i];
+  const uint8_t* update_src_row = &update_weights[update_weight_offset];
+
+  if (weights_placement == PlacementType::DEVICE &&
+      nbit::is_split_qparams_row_alignment(row_alignment) &&
+      nbit::is_split_qparams_eligible(D, weight_ty) &&
+      weight_offset + static_cast<int64_t>(nbit::kSplitQParamsHeaderBytes) <=
+          dev_weights.size(0)) {
+    uint8_t* table_base = &dev_weights[weight_offset];
+    const auto* hdr =
+        reinterpret_cast<const nbit::SplitQParamsTableHeader*>(table_base);
+    if (hdr->magic == nbit::kSplitQParamsHeaderMagic) {
+      const int32_t payload_bytes = D / 2;
+      uint32_t* dst_qp = reinterpret_cast<uint32_t*>(
+          table_base + hdr->qparams_rel_offset +
+          static_cast<int64_t>(row_idx) * 4);
+      if (threadIdx.x == 0) {
+        *dst_qp = *reinterpret_cast<const uint32_t*>(update_src_row);
+      }
+      const auto* src_payload =
+          reinterpret_cast<const uint32_t*>(update_src_row + 4);
+      auto* dst_payload = reinterpret_cast<uint32_t*>(
+          table_base + hdr->payload_rel_offset +
+          static_cast<int64_t>(row_idx) * payload_bytes);
+      const uint32_t num_words =
+          static_cast<uint32_t>(payload_bytes) / sizeof(uint32_t);
+      for (auto w = threadIdx.x; w < num_words; w += blockDim.x) {
+        dst_payload[w] = src_payload[w];
+      }
+      return;
+    }
+  }
+
   uint8_t* __restrict__ weight_row;
   if (weights_placement == PlacementType::DEVICE) {
     weight_row =
@@ -76,28 +109,37 @@ inline __device__ void embedding_inplace_update_kernel_impl(
              static_cast<int64_t>(D_bytes) * static_cast<int64_t>(row_idx)];
   }
 
-  // padded_row_size_in_bytes pad each row with row_alignment (16 bytes on GPUs)
-  // So each row will be multiple of 16 bytes (uint4 = 32bit x 4 = 16 bytes)
-  auto vec_weight_row = reinterpret_cast<uint4*>(weight_row);
-  const int64_t update_weight_offset = update_offsets[i];
-  auto update_weight_row =
-      reinterpret_cast<const uint4*>(&update_weights[update_weight_offset]);
-  // Do wider loads/stores so that each 16 Byte segment in the row can be
-  // updated in a single memory transaction
-  for (int64_t d = threadIdx.x; d * kUint4Bytes < D_bytes; d += blockDim.x) {
-    vec_weight_row[d] = update_weight_row[d];
-  }
+  const int32_t base_align = nbit::base_row_alignment(row_alignment);
+  auto copy_row = [&](uint8_t* dst) {
+    if (base_align >= kUint4Bytes && (D_bytes % kUint4Bytes == 0)) {
+      auto vec_dst = reinterpret_cast<uint4*>(dst);
+      auto vec_src = reinterpret_cast<const uint4*>(update_src_row);
+      for (int64_t d = threadIdx.x; d * kUint4Bytes < D_bytes;
+           d += blockDim.x) {
+        vec_dst[d] = vec_src[d];
+      }
+    } else if (
+        base_align >= static_cast<int32_t>(sizeof(uint32_t)) &&
+        (D_bytes % static_cast<int32_t>(sizeof(uint32_t)) == 0)) {
+      auto vec_dst = reinterpret_cast<uint32_t*>(dst);
+      auto vec_src = reinterpret_cast<const uint32_t*>(update_src_row);
+      constexpr int64_t kWordBytes = sizeof(uint32_t);
+      for (int64_t d = threadIdx.x; d * kWordBytes < D_bytes; d += blockDim.x) {
+        vec_dst[d] = vec_src[d];
+      }
+    } else {
+      for (int64_t d = threadIdx.x; d < D_bytes; d += blockDim.x) {
+        dst[d] = update_src_row[d];
+      }
+    }
+  };
+  copy_row(weight_row);
 
   bool cache_valid = (weights_placement == PlacementType::MANAGED_CACHING);
   int32_t cache_idx =
       cache_valid ? lxu_cache_locations[i] : kCacheLocationMissing;
   if (cache_valid && cache_idx != kCacheLocationMissing) {
-    auto vec_cache_row = reinterpret_cast<uint4*>(
-        &lxu_cache_weights[static_cast<int64_t>(cache_idx)][0]);
-
-    for (int64_t d = threadIdx.x; d * kUint4Bytes < D_bytes; d += blockDim.x) {
-      vec_cache_row[d] = update_weight_row[d];
-    }
+    copy_row(&lxu_cache_weights[static_cast<int64_t>(cache_idx)][0]);
   }
 }
 

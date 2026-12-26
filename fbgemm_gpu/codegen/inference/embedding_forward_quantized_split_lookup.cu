@@ -210,6 +210,7 @@ __launch_bounds__(kWarpSize* kInt4GatherWarpsPerBlock) void int4_sequence_output
     // Bytes actually handed to the caller: scale, bias and the nibbles, with
     // the padding dropped.
     const int32_t output_row_bytes,
+    const bool use_split_qparams,
     pta::PackedTensorAccessor64<uint8_t, 2, at::RestrictPtrTraits> output) {
   const bool has_cache = lxu_cache_weights.size(0) > 0;
   // Stored rows start at a multiple of row_alignment and output rows at a
@@ -271,6 +272,30 @@ __launch_bounds__(kWarpSize* kInt4GatherWarpsPerBlock) void int4_sequence_output
         }
         continue;
       }
+      if (use_split_qparams && placement == PlacementType::DEVICE &&
+          cache_idx == kCacheLocationMissing &&
+          weights_offsets[t] + static_cast<int64_t>(kSplitQParamsHeaderBytes) <=
+              dev_weights.size(0)) {
+        const auto* hdr =
+            reinterpret_cast<const SplitQParamsTableHeader*>(weights);
+        if (hdr->magic == kSplitQParamsHeaderMagic) {
+          const uint8_t* payload_src =
+              weights + hdr->payload_rel_offset + idx * hdr->payload_bytes;
+          const uint8_t* qp_src = weights + hdr->qparams_rel_offset + idx * 4;
+          if (threadIdx.x == 0) {
+            *reinterpret_cast<uint32_t*>(dst) =
+                *reinterpret_cast<const uint32_t*>(qp_src);
+          }
+          const auto payload_words = static_cast<uint32_t>(hdr->payload_bytes) /
+              static_cast<uint32_t>(sizeof(uint32_t));
+          for (auto w = threadIdx.x; w < payload_words; w += blockDim.x) {
+            reinterpret_cast<uint32_t*>(dst + 4)[w] =
+                reinterpret_cast<const uint32_t*>(payload_src)[w];
+          }
+          continue;
+        }
+      }
+
       const uint8_t* __restrict__ const src =
           (cache_idx != kCacheLocationMissing)
           ? &lxu_cache_weights[static_cast<int64_t>(cache_idx)][0]
@@ -369,6 +394,9 @@ Tensor nbit::int4_sequence_output_gather_cuda(
             T,
             input_row_bytes,
             output_row_bytes,
+            is_split_qparams_row_alignment(row_alignment) &&
+                is_split_qparams_eligible(
+                    static_cast<int32_t>(D), SparseType::INT4),
             PTA_B(output_bytes, uint8_t, 2, 64));
       });
 
