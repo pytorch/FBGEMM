@@ -135,8 +135,12 @@ for (const auto t : c10::irange(num_tables)) {
     constexpr bool use_fbgemm = std::is_same_v<scalar_t, float>
                                 && std::is_same_v<scalar_t, grad_t>;
     // || std::is_same<scalar_t, at::Half>::value;
-    if (use_fbgemm && !is_shared_table) {
+    // fbgemm's kernel supports only L2 weight decay; decoupled weight decay
+    // (modes 2 and 5) takes the generic path below.
+    if (use_fbgemm && !is_shared_table && weight_decay_mode != 2 &&
+        weight_decay_mode != 5) {
       // fbgemm handles common case of no shared table
+      const bool use_l2_weight_decay = weight_decay_mode == 1;
       using fbgemm_weight_t = typename ::internal::half2float16<scalar_t>::type;
       auto spmdm_kernel = fbgemm::GenerateEmbeddingSpMDMWithStrides<
           fbgemm_weight_t,
@@ -151,7 +155,11 @@ for (const auto t : c10::irange(num_tables)) {
           /*output_stride=*/-1,
           /*input_stride=*/grad_stride);
       auto rowwise_adagrad_kernel =
-          fbgemm::GenerateSparseAdaGrad</*IndexType=*/int>(D, /*rowwise=*/true);
+          fbgemm::GenerateSparseAdaGrad</*IndexType=*/int>(
+              D,
+              /*rowwise=*/true,
+              /*prefetch=*/16,
+              /*use_weight_decay=*/use_l2_weight_decay);
 
       constexpr int C_BLOCK = 64;
       at::parallel_for(0, num_non_zero_columns, C_BLOCK, [&](int64_t c0, int64_t c1) {
@@ -193,7 +201,7 @@ for (const auto t : c10::irange(num_tables)) {
               col_segment_indices + c,
               eps,
               -learning_rate,
-              /*weight_decay=*/0,
+              /*weight_decay=*/use_l2_weight_decay ? weight_decay : 0,
               /*counter=*/nullptr,
               /*counter_halflife=*/0);
 
