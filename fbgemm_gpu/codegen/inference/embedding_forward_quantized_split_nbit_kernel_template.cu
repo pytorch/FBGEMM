@@ -57,6 +57,9 @@ __device__ __forceinline__ int32_t find_table_for_output_row_long_l(
 {% set long_l_outputs_per_thread = 8 if long_l_int4 else 4 %}
 {% for long_l_dim in ([64] if long_l_int4 else ([128] if is_rocm else [128, 64])) %}
 
+{%- if not is_rocm %}
+template <int32_t kRowAlignment>
+{%- endif %}
 __launch_bounds__(4 * {{ 64 if is_rocm else 32 }})
 __global__ void
 {{ emb_weight_type.enum_name }}_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d{{ long_l_dim }}{{ "_gfx942" if is_rocm and long_l_int4 else "" }}(
@@ -77,15 +80,16 @@ __global__ void
   {%- if is_rocm %}
   // The host launches wave64 on gfx942/gfx950, including wave32 build passes.
   constexpr int32_t kWaveSize = 64;
+  constexpr int32_t kRowAlignment = 16;
   {%- else %}
   constexpr int32_t kWaveSize = 32;
+  static_assert(kRowAlignment == 16 || kRowAlignment == 4);
   {%- endif %}
   constexpr int32_t kD = {{ long_l_dim }};
   constexpr int32_t kOutputsPerThread = {{ long_l_outputs_per_thread }};
   constexpr int32_t kLanesPerRow = kD / kOutputsPerThread;
   constexpr int32_t kRowsPerWave = kWaveSize / kLanesPerRow;
   constexpr int32_t kRowsPerBlock = kWarpsPerBlock * kRowsPerWave;
-  constexpr int32_t kRowAlignment = 16;
   constexpr int32_t kShiftScaleBytes = sizeof(half2);
   constexpr int32_t kRowBytes =
       (kShiftScaleBytes + kD / {{ 2 if long_l_int4 else 1 }} + kRowAlignment - 1) / kRowAlignment *
@@ -93,7 +97,11 @@ __global__ void
   static_assert(kLanesPerRow * kOutputsPerThread == kD);
   static_assert(kLanesPerRow * sizeof(uint32_t) == kD / {{ 2 if long_l_int4 else 1 }});
   static_assert(kWaveSize % kLanesPerRow == 0);
-  static_assert(kRowBytes == {{ 48 if long_l_int4 else (144 if long_l_dim == 128 else 80) }});
+  static_assert(
+      kRowBytes ==
+      (kRowAlignment == 16
+           ? {{ 48 if long_l_int4 else (144 if long_l_dim == 128 else 80) }}
+           : {{ 36 if long_l_int4 else (132 if long_l_dim == 128 else 68) }}));
 
   {%- if is_rocm %}
   const int32_t T = weights_offsets.size(0);
@@ -161,6 +169,25 @@ __global__ void
         kOutputsPerThread);
   }
 }
+{%- if not is_rocm %}
+{% for long_l_align in [16, 4] %}
+template __launch_bounds__(4 * 32) __global__ void
+{{ emb_weight_type.enum_name }}_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d{{ long_l_dim }}<{{ long_l_align }}>(
+    const pta::PackedTensorAccessor64<uint8_t, 1, at::RestrictPtrTraits>
+        dev_weights,
+    const pta::PackedTensorAccessor32<int64_t, 1, at::RestrictPtrTraits>
+        weights_offsets,
+    const pta::PackedTensorAccessor32<uint8_t, 1, at::RestrictPtrTraits>
+        weights_tys,
+    const int32_t B,
+    const int32_t total_L,
+    const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits>
+        indices,
+    const pta::PackedTensorAccessor32<int32_t, 1, at::RestrictPtrTraits>
+        offsets,
+    pta::PackedTensorAccessor32<at::Half, 2, at::RestrictPtrTraits> output);
+{% endfor %}
+{%- endif %}
 {% endfor %}
 {% endif %}
 
@@ -266,8 +293,24 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
 #endif
   }
 
-  // default to 16 byte alignment for GPU TBE
-  const int32_t D_bytes = padded_row_size_in_bytes(D, weight_ty, row_alignment);
+  const int32_t base_align = base_row_alignment(row_alignment);
+  const int64_t weights_offset = weights_offsets[t];
+  {% if emb_weight_type.enum_name == "INT4" %}
+  const bool use_split_qp = DeviceOnly && !PackedMode &&
+      is_split_qparams_row_alignment(row_alignment) &&
+      is_split_qparams_eligible(D, SparseType::INT4) &&
+      weights_offset + static_cast<int64_t>(kSplitQParamsHeaderBytes) <=
+          dev_weights.size(0) &&
+      reinterpret_cast<const SplitQParamsTableHeader*>(
+          &dev_weights[weights_offset])
+              ->magic == kSplitQParamsHeaderMagic;
+  const int32_t D_bytes = use_split_qp
+      ? (D / 2)
+      : padded_row_size_in_bytes(D, weight_ty, base_align);
+  {% else %}
+  constexpr bool use_split_qp = false;
+  const int32_t D_bytes = padded_row_size_in_bytes(D, weight_ty, base_align);
+  {% endif %}
 
   if (D_bytes <= MinNum128BRows * 128 || D_bytes > MaxNum128BRows * 128) {
 #ifdef USE_ROCM
@@ -278,9 +321,8 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
   }
   // Number of requests to row during accumulate and store stages w.r.t. different warp/wave sizes
   constexpr int32_t AccumulateStoreRequests = (kWarpSize == 64) ? (MaxNum128BRows + 1) / 2 : MaxNum128BRows;
-  const int64_t weights_offset = weights_offsets[t];
   const int32_t D_total = padded_D(D, weight_ty);
-  const int32_t D_padding = D_total - D;
+  const int32_t D_padding = use_split_qp ? 0 : (D_total - D);
 
   const int32_t warp_idx = static_cast<int32_t>(threadIdx.y);
   const int32_t thread_idx = static_cast<int32_t>(threadIdx.x);
@@ -347,6 +389,18 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
   } else {
       weights = &uvm_weights[weights_offset];
   }
+  {% if emb_weight_type.enum_name == "INT4" %}
+  [[maybe_unused]] const uint8_t* __restrict__ payload_weights = weights;
+  [[maybe_unused]] const half2* __restrict__ qparams_weights = nullptr;
+  if (use_split_qp) {
+    const auto* hdr = reinterpret_cast<const SplitQParamsTableHeader*>(weights);
+    payload_weights = weights + hdr->payload_rel_offset;
+    qparams_weights =
+        reinterpret_cast<const half2*>(weights + hdr->qparams_rel_offset);
+  }
+  {% else %}
+  [[maybe_unused]] const uint8_t* __restrict__ payload_weights = weights;
+  {% endif %}
 
   {% if not nobag %}
   VecNT<{{ (32 // emb_weight_type.bit_width) }}, PrimitiveType::{{ emb_weight_type.primitive_type }}> accumulators[OutputRowsPerThread][AccumulateStoreRequests];
@@ -382,6 +436,10 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
 
     using AllBuffers = uint4[WarpsPerBlock][OutputRowsPerThread][InputRowsInFlight][NumUint4LoadsPerRow];
     __shared__ AllBuffers buffers;
+    {% if emb_weight_type.enum_name == "INT4" %}
+    using AllQParamsBuffers = half2[WarpsPerBlock][OutputRowsPerThread][InputRowsInFlight];
+    __shared__ AllQParamsBuffers buffers_qparams;
+    {% endif %}
 
     {% if weighted %}
     // In case of PackedMode, overallocate indice weights buffer to store additional per-row weights for
@@ -390,6 +448,40 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
     __shared__ AllIndiceWeights buffers_indice_weights;
     {% endif %}
 
+    if (!PackedMode && !use_split_qp && base_align < static_cast<int32_t>(sizeof(uint4))) {
+      const int32_t uint32_loads_per_row =
+          div_round_up(D_bytes, sizeof(uint32_t));
+      for (int32_t load_idx = thread_idx;
+           load_idx < input_rows_in_flight * uint32_loads_per_row;
+           load_idx += kWarpSize) {
+        const int32_t row_load_idx = load_idx % uint32_loads_per_row;
+        const int32_t input_row_idx = load_idx / uint32_loads_per_row;
+        #pragma unroll OutputRowsPerThread
+        for (int32_t i = 0; i < OutputRowsPerThread; ++i) {
+          bool valid = L_start + input_row_idx < Ls[i];
+          bool cache_valid = !DeviceOnly && (placement == PlacementType::MANAGED_CACHING && valid);
+          int32_t idx = valid ? indices_[indices_starts[i] + L_start + input_row_idx] : -1;
+          int32_t cache_idx = (!DeviceOnly && cache_valid) ? lxu_cache_locations[indices_starts[i] + L_start + input_row_idx] : -1;
+          valid = valid && (idx != -1);
+          const uint32_t* row;
+          if (!DeviceOnly && cache_valid && cache_idx != kCacheLocationMissing) {
+            row = reinterpret_cast<const uint32_t*>(&lxu_cache_weights[static_cast<int64_t>(cache_idx)][0]);
+          } else if (valid) {
+            row = reinterpret_cast<const uint32_t*>(&weights[static_cast<int64_t>(idx) * D_bytes]);
+          } else {
+            row = reinterpret_cast<const uint32_t*>(&weights[0]);
+          }
+          uint32_t* smem_row = reinterpret_cast<uint32_t*>(&buffers[warp_idx][i][input_row_idx][0]);
+          cp_async_zfill<sizeof(uint32_t)>(&smem_row[row_load_idx], &row[row_load_idx], valid);
+          {% if weighted %}
+          if (row_load_idx == 0) {
+            buffers_indice_weights[warp_idx][i][input_row_idx][0] =
+              valid ? indice_weights[indices_starts[i] + L_start + input_row_idx] : 0.0;
+          }
+          {% endif %}
+        }
+      }
+    } else
     for (int32_t load_idx = thread_idx;
          load_idx < input_rows_in_flight * NumUint4LoadsPerRow;
          load_idx += kWarpSize) {
@@ -524,15 +616,23 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
         if (!DeviceOnly && cache_valid && cache_idx != kCacheLocationMissing) {
           row = reinterpret_cast<const uint4*>(&lxu_cache_weights[static_cast<int64_t>(cache_idx)][0]);
         } else if (valid) {
-          row = reinterpret_cast<const uint4*>(&weights[static_cast<int64_t>(idx) * D_bytes]);
+          row = reinterpret_cast<const uint4*>(&payload_weights[static_cast<int64_t>(idx) * D_bytes]);
         } else {
-          row = reinterpret_cast<const uint4*>(&weights[0]);
+          row = reinterpret_cast<const uint4*>(&payload_weights[0]);
         }
         if constexpr (PackedMode) {
           // Load valid packed row data w.r.t. packed_bag offset
           cp_async_zfill_cg<sizeof(uint4)>(&buffers[warp_idx][i][input_row_idx][row_load_idx + uint4_loads_per_row * packed_bag_load_idx], &row[row_load_idx], valid);
         } else {
           cp_async_zfill_cg<sizeof(uint4)>(&buffers[warp_idx][i][input_row_idx][row_load_idx], &row[row_load_idx], valid);
+          {% if emb_weight_type.enum_name == "INT4" %}
+          if (use_split_qp && row_load_idx == 0) {
+            cp_async_zfill<sizeof(half2)>(
+                &buffers_qparams[warp_idx][i][input_row_idx],
+                valid ? &qparams_weights[idx] : qparams_weights,
+                valid);
+          }
+          {% endif %}
         }
         {% if weighted %}
         if (row_load_idx == 0) {
@@ -564,7 +664,11 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
         // scale and bias are at the beginning of each row.
         // rationale: have scale/shift at start since these get loaded first
         // and then broadcasted around so it might speed up the first cache miss.
-        {% if emb_weight_type.primitive_type == "INT" %}
+        {% if emb_weight_type.enum_name == "INT4" %}
+        half2 shift_scale = use_split_qp
+            ? buffers_qparams[warp_idx][i][input_row_idx]
+            : reinterpret_cast<const half2*>(row)[PackedMode ? packed_bag_acc_idx * uints_per_row : 0];
+        {% elif emb_weight_type.primitive_type == "INT" %}
         // In PackedMode, row pointer may contain several rows from different bags, so each thread/lane should
         // read the certain shift_scale related to the row in the packed_bag.
         half2 shift_scale = reinterpret_cast<const half2*>(row)[PackedMode ? packed_bag_acc_idx * uints_per_row : 0];
@@ -661,7 +765,11 @@ __global__ void {{ emb_weight_type.enum_name }}_split_embedding{{ "_nobag" if no
           // scale and bias are at the beginning of each row.
           // rationale: have scale/shift at start since these get loaded first
           // and then broadcasted around so it might speed up the first cache miss.
-          {% if emb_weight_type.primitive_type == "INT" %}
+          {% if emb_weight_type.enum_name == "INT4" %}
+          half2 shift_scale = use_split_qp
+              ? buffers_qparams[warp_idx][i][input_row_idx]
+              : reinterpret_cast<const half2*>(row)[PackedMode ? packed_bag_acc_idx * uints_per_row : 0];
+          {% elif emb_weight_type.primitive_type == "INT" %}
           // In PackedMode, row pointer may contain several rows from different bags, so each thread/lane should
           // read the certain shift_scale related to the row in the packed_bag.
           half2 shift_scale = reinterpret_cast<const half2*>(row)[PackedMode ? packed_bag_acc_idx * uints_per_row : 0];

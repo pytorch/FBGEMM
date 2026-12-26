@@ -332,18 +332,31 @@ cp_async_zfill(void* smem_ptr, void const* global_ptr, bool pred_guard) {
       "r"(src_in_bytes));
 
 #else
-  static_assert(SizeInBytes == 16, "");
-  using AccessType = uint4;
-  if (pred_guard) {
-    *static_cast<AccessType*>(smem_ptr) =
-        *static_cast<AccessType const*>(global_ptr);
+  static_assert(
+      SizeInBytes == 4 || SizeInBytes == 8 || SizeInBytes == 16,
+      "Size is not supported");
+  if constexpr (SizeInBytes == 4) {
+    *static_cast<uint32_t*>(smem_ptr) =
+        pred_guard ? *static_cast<uint32_t const*>(global_ptr) : 0u;
+  } else if constexpr (SizeInBytes == 8) {
+    if (pred_guard) {
+      *static_cast<uint2*>(smem_ptr) = *static_cast<uint2 const*>(global_ptr);
+    } else {
+      *static_cast<uint2*>(smem_ptr) = make_uint2(0u, 0u);
+    }
   } else {
-    AccessType zeros;
-    zeros.x = 0;
-    zeros.y = 0;
-    zeros.z = 0;
-    zeros.w = 0;
-    *static_cast<AccessType*>(smem_ptr) = zeros;
+    using AccessType = uint4;
+    if (pred_guard) {
+      *static_cast<AccessType*>(smem_ptr) =
+          *static_cast<AccessType const*>(global_ptr);
+    } else {
+      AccessType zeros;
+      zeros.x = 0;
+      zeros.y = 0;
+      zeros.z = 0;
+      zeros.w = 0;
+      *static_cast<AccessType*>(smem_ptr) = zeros;
+    }
   }
 
 #endif
