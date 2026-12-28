@@ -15,6 +15,11 @@ import triton.language as tl
 from fbgemm_gpu.experimental.gemm.triton_gemm.fp4_quantize import (
     _pack_fp4x8,
     _to_blocked,
+    mega_fp4_pack,
+    mega_fp4_quantize_kernel,
+    triton_nvfp4_quant_stacked,
+    triton_nvfp4_quant_stacked_rms,
+    triton_nvfp4_quant_stacked_silu,
     triton_quantize_mx4_unpack,
     triton_rms_quantize_mx4_unpack,
     triton_scale_nvfp4_quant,
@@ -794,6 +799,113 @@ class TestNVFp4Quantize(unittest.TestCase):
 
         _test_quantize_nvfp4((128, 1024))
         _test_quantize_nvfp4((10240, 10240))
+
+    def test_quantize_nvfp4_zero_groups(self) -> None:
+        device = torch.accelerator.current_accelerator()
+        # Group 0: +0.0, group 1: nonzero (1.5), group 2: FP8 scale underflow, group 3: -0.0.
+        x = torch.zeros((4, 64), dtype=torch.bfloat16, device=device)
+        x[0, 16:32] = 1.5
+        x[0, 32:48] = 1e-10
+        x[0, 48:64] = -0.0
+        w = torch.ones_like(x)
+        w_zero = w.clone()
+        w_zero[0, 16:32] = 0.0
+        rms_w = torch.ones(64, dtype=torch.bfloat16, device=device)
+        gs1 = torch.tensor([1.0], dtype=torch.float32, device=device)
+        gs0 = torch.tensor([0.0], dtype=torch.float32, device=device)
+        m_sizes = torch.tensor([4], dtype=torch.int32, device=device)
+        belong = torch.zeros(4, dtype=torch.int32, device=device)
+        start_row = torch.zeros(1, dtype=torch.int32, device=device)
+        row_within = torch.arange(4, dtype=torch.int32, device=device)
+
+        def assert_packed(name: str, packed: Tensor, *, zero_g1: bool = False) -> None:
+            with self.subTest(kernel=name):
+                b = packed.view(torch.uint8)
+                expected_g1 = torch.full(
+                    (8,), 0x00 if zero_g1 else 0x77, dtype=torch.uint8, device=device
+                )
+                zeros8 = torch.zeros(8, dtype=torch.uint8, device=device)
+                torch.testing.assert_close(b[0, :8], zeros8, atol=0, rtol=0)
+                torch.testing.assert_close(b[0, 8:16], expected_g1, atol=0, rtol=0)
+                torch.testing.assert_close(b[0, 16:24], zeros8, atol=0, rtol=0)
+                torch.testing.assert_close(b[0, 24:32] & 0x77, zeros8, atol=0, rtol=0)
+                torch.testing.assert_close(
+                    b[1:, :32],
+                    torch.zeros_like(b[1:, :32]),
+                    atol=0,
+                    rtol=0,
+                )
+
+        xq, xs = triton_scale_nvfp4_quant(x, gs1, group_size=16)
+        assert_packed("nvfp4_quant", xq)
+        expected_scales = torch.zeros((4, 4), dtype=torch.uint8, device=device)
+        expected_scales[0, 1] = 0x28  # float8_e4m3fn(0.25)
+        torch.testing.assert_close(xs, to_blocked(expected_scales), atol=0, rtol=0)
+
+        xq_gs0, xs_gs0 = triton_scale_nvfp4_quant(x, gs0, group_size=16)
+        assert_packed("nvfp4_quant_gs0", xq_gs0, zero_g1=True)
+        torch.testing.assert_close(xs_gs0, torch.zeros_like(xs_gs0), atol=0, rtol=0)
+
+        xq_e8, _ = triton_scale_nvfp4_quant(
+            x, gs1, group_size=16, use_e8m0_scale=True
+        )
+        assert_packed("nvfp4_quant_e8m0", xq_e8)
+
+        xq_silu, _ = triton_scale_nvfp4_quant_silu(x, w, gs1, group_size=16)
+        assert_packed("nvfp4_quant_silu", xq_silu)
+        xq_silu_w0, _ = triton_scale_nvfp4_quant_silu(x, w_zero, gs1, group_size=16)
+        assert_packed("nvfp4_quant_silu_w0", xq_silu_w0, zero_g1=True)
+
+        xq_rms, _ = triton_scale_nvfp4_quant_rms(x, rms_w, gs1, group_size=16)
+        assert_packed("nvfp4_quant_rms", xq_rms)
+
+        xq_st, _ = triton_nvfp4_quant_stacked(x, gs1, belong, start_row, row_within)
+        assert_packed("stacked", xq_st)
+        xq_st_gs0, _ = triton_nvfp4_quant_stacked(
+            x, gs0, belong, start_row, row_within
+        )
+        assert_packed("stacked_gs0", xq_st_gs0, zero_g1=True)
+
+        xq_st_silu, _ = triton_nvfp4_quant_stacked_silu(
+            x, w, gs1, belong, start_row, row_within
+        )
+        assert_packed("stacked_silu", xq_st_silu)
+
+        xq_st_rms, _ = triton_nvfp4_quant_stacked_rms(
+            x, rms_w, gs1, belong, start_row, row_within
+        )
+        assert_packed("stacked_rms", xq_st_rms)
+
+        xq_mega, _, _ = mega_fp4_quantize_kernel(m_sizes, x, gs1)
+        assert_packed("mega_fp4_quantize", xq_mega)
+        xq_mega_gs0, _, _ = mega_fp4_quantize_kernel(m_sizes, x, gs0)
+        assert_packed("mega_fp4_quantize_gs0", xq_mega_gs0, zero_g1=True)
+        xq_mega_tidx, _, _ = mega_fp4_quantize_kernel(
+            m_sizes, x, gs1, optional_tensor_idx=belong
+        )
+        assert_packed("mega_fp4_quantize_tidx", xq_mega_tidx)
+
+        for label, per_tensor, sizes in [
+            ("mega_fp4_pack", False, None),
+            ("mega_fp4_pack_per_tensor", True, m_sizes),
+        ]:
+            out = mega_fp4_pack(x, gs1, per_tensor=per_tensor, m_sizes=sizes)
+            flat = out.reshape(-1)
+            assert_packed(label, flat[: 4 * 32].reshape(4, 32))
+            torch.testing.assert_close(
+                flat[4 * 32 :].reshape(4, 4), expected_scales, atol=0, rtol=0
+            )
+            out0 = mega_fp4_pack(x, gs0, per_tensor=per_tensor, m_sizes=sizes)
+            flat0 = out0.reshape(-1)
+            assert_packed(
+                f"{label}_gs0", flat0[: 4 * 32].reshape(4, 32), zero_g1=True
+            )
+            torch.testing.assert_close(
+                flat0[4 * 32 :],
+                torch.zeros_like(flat0[4 * 32 :]),
+                atol=0,
+                rtol=0,
+            )
 
 
 @unittest.skipIf(
