@@ -118,6 +118,16 @@ __configure_fbgemm_gpu_build_nvcc () {
     -diag-suppress 20012
   )
 
+  # PyPI caps each fbgemm-gpu wheel at 600 MB.  PYPI_PUBLISH_CHANNEL is set
+  # only by fbgemm_gpu_release_cuda.yml, so other builds skip the slower
+  # size-mode compression.
+  if [[ -n "${PYPI_PUBLISH_CHANNEL:-}" ]]; then
+    nvcc_prepend_flags+=(-Xfatbin -compress-all)
+    if [[ ${cuda_version_arr[0]} -ge 13 ]]; then
+      nvcc_prepend_flags+=(-compress-mode=size)
+    fi
+  fi
+
   # NOTE: This check covers both Nova and non-Nova builds, as we set
   # BUILD_CUDA_VERSION to be CU_VERSION in the Nova build case
   if ! [[ "$BUILD_CUDA_VERSION" =~ ^12.6.*$ ]] && [[ "$BUILD_CUDA_VERSION" != "cu126" ]]; then
