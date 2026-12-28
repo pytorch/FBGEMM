@@ -195,6 +195,8 @@ __launch_bounds__(kWarpSize* kInt4GatherWarpsPerBlock) void int4_sequence_output
         weights_placements,
     const pta::PackedTensorAccessor32<int64_t, 1, at::RestrictPtrTraits>
         weights_offsets,
+    const pta::PackedTensorAccessor32<uint8_t, 1, at::RestrictPtrTraits>
+        weights_tys,
     const pta::PackedTensorAccessor32<index_t, 1, at::RestrictPtrTraits>
         indices,
     const pta::PackedTensorAccessor32<index_t, 1, at::RestrictPtrTraits>
@@ -205,11 +207,13 @@ __launch_bounds__(kWarpSize* kInt4GatherWarpsPerBlock) void int4_sequence_output
         lxu_cache_locations,
     const int32_t B,
     const int32_t T,
+    const int32_t D,
     // Stride of a stored row: includes the row_alignment padding.
     const int32_t input_row_bytes,
     // Bytes actually handed to the caller: scale, bias and the nibbles, with
     // the padding dropped.
     const int32_t output_row_bytes,
+    const bool allow_split_qparams,
     pta::PackedTensorAccessor64<uint8_t, 2, at::RestrictPtrTraits> output) {
   const bool has_cache = lxu_cache_weights.size(0) > 0;
   // Stored rows start at a multiple of row_alignment and output rows at a
@@ -228,9 +232,14 @@ __launch_bounds__(kWarpSize* kInt4GatherWarpsPerBlock) void int4_sequence_output
     const auto indices_end = static_cast<int64_t>(offsets[b_t + 1]);
 
     const auto placement = static_cast<PlacementType>(weights_placements[t]);
-    const uint8_t* __restrict__ const weights =
-        (placement == PlacementType::DEVICE) ? &dev_weights[weights_offsets[t]]
-                                             : &uvm_weights[weights_offsets[t]];
+    const int64_t weight_offset = weights_offsets[t];
+    const bool use_split_qp = allow_split_qparams &&
+        placement == PlacementType::DEVICE &&
+        is_split_qparams_eligible(D, static_cast<SparseType>(weights_tys[t]));
+    const auto* split_qp_hdr = use_split_qp
+        ? get_valid_split_qparams_header(
+              dev_weights.data(), weight_offset, dev_weights.size(0), D)
+        : nullptr;
 
     // FBGEMM_TBE_NOBAG_GPU_ROW_SPLITS: block (x, y) handles slice y of the
     // sequence. The slices partition [indices_start, indices_end) and every row
@@ -252,14 +261,10 @@ __launch_bounds__(kWarpSize* kInt4GatherWarpsPerBlock) void int4_sequence_output
           : kCacheLocationMissing;
 
       uint8_t* __restrict__ const dst = &output[l][0];
-      if (idx < 0) {
-        // Pruned index (-1): write a zero row. Zero scale, bias and nibbles
-        // dequantise to zeros, which is what the dequantising nobag kernels
-        // return for a pruned index -- they zero-fill its row buffer
-        // (cp_async_zfill_cg with valid = false) and store it like any other,
-        // even when its lxu_cache_locations entry is a hit.
-        // `output` comes from at::empty, so skipping the write would hand the
-        // caller whatever the allocator last left in this memory.
+      // Invalid split tables and pruned indices both produce a zero row.
+      if (idx < 0 ||
+          (use_split_qp &&
+           (split_qp_hdr == nullptr || idx >= split_qp_hdr->num_rows))) {
         if (word_copy) {
           for (auto w = threadIdx.x; w < num_words; w += blockDim.x) {
             reinterpret_cast<uint32_t*>(dst)[w] = 0;
@@ -271,6 +276,29 @@ __launch_bounds__(kWarpSize* kInt4GatherWarpsPerBlock) void int4_sequence_output
         }
         continue;
       }
+      const uint8_t* __restrict__ const weights =
+          (placement == PlacementType::DEVICE) ? &dev_weights[weight_offset]
+                                               : &uvm_weights[weight_offset];
+      if (split_qp_hdr != nullptr) {
+        const uint8_t* payload_src = weights +
+            split_qp_hdr->payload_rel_offset +
+            idx * static_cast<int64_t>(split_qp_hdr->payload_bytes);
+        const uint8_t* qp_src =
+            weights + split_qp_hdr->qparams_rel_offset + idx * 4;
+        if (threadIdx.x == 0) {
+          *reinterpret_cast<uint32_t*>(dst) =
+              *reinterpret_cast<const uint32_t*>(qp_src);
+        }
+        const auto payload_words =
+            static_cast<uint32_t>(split_qp_hdr->payload_bytes) /
+            static_cast<uint32_t>(sizeof(uint32_t));
+        for (auto w = threadIdx.x; w < payload_words; w += blockDim.x) {
+          reinterpret_cast<uint32_t*>(dst + 4)[w] =
+              reinterpret_cast<const uint32_t*>(payload_src)[w];
+        }
+        continue;
+      }
+
       const uint8_t* __restrict__ const src =
           (cache_idx != kCacheLocationMissing)
           ? &lxu_cache_weights[static_cast<int64_t>(cache_idx)][0]
@@ -299,6 +327,7 @@ Tensor nbit::int4_sequence_output_gather_cuda(
     const Tensor& uvm_weights,
     const Tensor& weights_placements,
     const Tensor& weights_offsets,
+    const Tensor& weights_tys,
     const int64_t D,
     const Tensor& indices,
     const Tensor& offsets,
@@ -308,6 +337,12 @@ Tensor nbit::int4_sequence_output_gather_cuda(
     Tensor& output) {
   const int32_t T = weights_offsets.numel();
   TORCH_CHECK(T > 0);
+  TORCH_CHECK(
+      weights_tys.numel() >= T,
+      "weights_tys.numel() must be at least T! weights_tys.numel(): ",
+      weights_tys.numel(),
+      ", T: ",
+      T);
   TORCH_CHECK(
       (offsets.size(0) - 1) % T == 0,
       "offsets.size() - 1 is not divisible by T! offsets.size: ",
@@ -361,14 +396,17 @@ Tensor nbit::int4_sequence_output_gather_cuda(
             PTA_B(uvm_weights, uint8_t, 1, 64),
             PTA_B(weights_placements, int32_t, 1, 32),
             PTA_B(weights_offsets, int64_t, 1, 32),
+            PTA_B(weights_tys, uint8_t, 1, 32),
             PTA_B(indices, index_t, 1, 32),
             PTA_B(offsets, index_t, 1, 32),
             PTA_B(lxu_cache_weights, uint8_t, 2, 64),
             PTA_B(lxu_cache_locations, int32_t, 1, 32),
             B,
             T,
+            static_cast<int32_t>(D),
             input_row_bytes,
             output_row_bytes,
+            is_split_qparams_row_alignment(row_alignment),
             PTA_B(output_bytes, uint8_t, 2, 64));
       });
 

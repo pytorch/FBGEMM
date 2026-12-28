@@ -28,6 +28,9 @@ namespace nbit {
 
 {% if nobag and not weighted %}
 {% for long_l_type, long_l_dim in [("INT4", 64), ("INT8", 128)] + ([] if is_rocm else [("INT8", 64)]) %}
+{%- if not is_rocm %}
+template <int32_t kRowAlignment>
+{%- endif %}
 __launch_bounds__(4 * {{ 64 if is_rocm else 32 }})
 __global__ void
 {{ long_l_type }}_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d{{ long_l_dim }}{{ "_gfx942" if is_rocm and long_l_type == "INT4" else "" }}(
@@ -55,7 +58,7 @@ __global__ void
   same generated source file.
 */
 {%- for emb_weight_type in ["FP32", "FP16", "FP8", "INT8", "INT4", "INT2"] %}
-template<typename index_t, typename output_t, size_t OutputRowsPerThread, size_t WarpsPerBlock, size_t InputRowsInFlight, size_t MinNum128BRows, size_t MaxNum128BRows, bool DeviceOnly, bool PackedMode>
+template<typename index_t, typename output_t, size_t OutputRowsPerThread, size_t WarpsPerBlock, size_t InputRowsInFlight, size_t MinNum128BRows, size_t MaxNum128BRows, bool DeviceOnly, bool PackedMode, bool Inline16>
 __launch_bounds__(WarpsPerBlock * kWarpSize)
 __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{{ wdesc }}_kernel_small_L(
   const pta::PackedTensorAccessor64<uint8_t, 1, at::RestrictPtrTraits> dev_weights,
@@ -103,42 +106,54 @@ __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_no
 {%- else %}
 {%- set grid_arg = "utils::cuda::cap_grid_dim_x( \\\n            nbit::div_round_up(T * nbit::div_round_up(B, num_packed_bags * OutputRowsPerThread), kWarpsPerBlock), \\\n            warp_size * kWarpsPerBlock, \\\n            at::cuda::getCurrentCUDAStream())" %}
 {%- endif %}
-    #define X(DeviceOnly, PackedMode, OutputRowsPerThread, InputRowsInFlight, MinNum128BRows, MaxNum128BRows) \
-      FBGEMM_LAUNCH_KERNEL( \
-        ({{ func_name }}<index_t, output_t, OutputRowsPerThread, kWarpsPerBlock, InputRowsInFlight, MinNum128BRows, MaxNum128BRows, DeviceOnly, PackedMode>), \
-        {{ grid_arg }}, \
-        dim3(warp_size, kWarpsPerBlock), \
-        0, \
-        at::cuda::getCurrentCUDAStream(), \
-        PTA_B(dev_weights, uint8_t, 1, 64), \
-        PTA_B(uvm_weights, uint8_t, 1, 64), \
-        PTA_B(weights_placements, int32_t, 1, 32), \
-        PTA_B(weights_offsets, int64_t, 1, 32), \
-        PTA_B(weights_tys, uint8_t, 1, 32), \
-        {%- if not nobag %}
-        PTA_B(D_offsets, int32_t, 1, 32), \
+    #define X(DeviceOnly, PackedMode, Inline16, OutputRowsPerThread, InputRowsInFlight, MinNum128BRows, MaxNum128BRows) \
+      do { \
+        {%- if not is_rocm and emb_weight_type == "INT4" %}
+        const size_t split_qp_smem_bytes = \
+            (!(Inline16) && (DeviceOnly) && !(PackedMode) && \
+             nbit::is_split_qparams_row_alignment(row_alignment)) \
+                ? static_cast<size_t>(kWarpsPerBlock) * (OutputRowsPerThread) * \
+                      (InputRowsInFlight) * sizeof(half2) \
+                : static_cast<size_t>(0); \
         {%- else %}
-        D, \
+        constexpr size_t split_qp_smem_bytes = 0; \
         {%- endif %}
-        FixedDivisor(div_round_up(B, num_packed_bags * OutputRowsPerThread)), \
-        PTA_B(indices, index_t, 1, 32), \
-        PTA_B(offsets, index_t, 1, 32), \
-        {%- if not nobag %}
-        pooling_mode, \
-        {%- endif %}
-        row_alignment, \
-        {%- if weighted %}
-        PTA_B(indice_weights, float, 1, 32), \
-        {%- endif %}
-        {%- if emb_weight_type == "FP8" %}
-        fp8_exponent_bits, \
-        fp8_exponent_bias, \
-        {%- endif %}
-        num_packed_bags, \
-        PTA_B(output, output_t, 2, 32), \
-        PTA_B(lxu_cache_weights, uint8_t, 2, 64), \
-        PTA_B(lxu_cache_locations, int32_t, 1, 32) \
-      );
+        FBGEMM_LAUNCH_KERNEL( \
+          ({{ func_name }}<index_t, output_t, OutputRowsPerThread, kWarpsPerBlock, InputRowsInFlight, MinNum128BRows, MaxNum128BRows, DeviceOnly, PackedMode, Inline16>), \
+          {{ grid_arg }}, \
+          dim3(warp_size, kWarpsPerBlock), \
+          split_qp_smem_bytes, \
+          at::cuda::getCurrentCUDAStream(), \
+          PTA_B(dev_weights, uint8_t, 1, 64), \
+          PTA_B(uvm_weights, uint8_t, 1, 64), \
+          PTA_B(weights_placements, int32_t, 1, 32), \
+          PTA_B(weights_offsets, int64_t, 1, 32), \
+          PTA_B(weights_tys, uint8_t, 1, 32), \
+          {%- if not nobag %}
+          PTA_B(D_offsets, int32_t, 1, 32), \
+          {%- else %}
+          D, \
+          {%- endif %}
+          FixedDivisor(div_round_up(B, num_packed_bags * OutputRowsPerThread)), \
+          PTA_B(indices, index_t, 1, 32), \
+          PTA_B(offsets, index_t, 1, 32), \
+          {%- if not nobag %}
+          pooling_mode, \
+          {%- endif %}
+          row_alignment, \
+          {%- if weighted %}
+          PTA_B(indice_weights, float, 1, 32), \
+          {%- endif %}
+          {%- if emb_weight_type == "FP8" %}
+          fp8_exponent_bits, \
+          fp8_exponent_bias, \
+          {%- endif %}
+          num_packed_bags, \
+          PTA_B(output, output_t, 2, 32), \
+          PTA_B(lxu_cache_weights, uint8_t, 2, 64), \
+          PTA_B(lxu_cache_locations, int32_t, 1, 32) \
+        ); \
+      } while (0);
 {%- endmacro %}
 
 {%- macro launch_cuda_long_l(weight_type, dimension, lanes_per_row, blocks_per_sm) %}
@@ -151,7 +166,11 @@ __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_no
           constexpr int32_t kLongLRowsPerBlock =
               kWarpsPerBlock * 32 / {{ lanes_per_row }};
           const int64_t num_bags = static_cast<int64_t>(T) * B;
-          if (device_only && D == {{ dimension }} && row_alignment == 16 &&
+          const int32_t long_l_base_align =
+              nbit::base_row_alignment(row_alignment);
+          const bool long_l_row_alignment_ok =
+              long_l_base_align == 16 || long_l_base_align == 4;
+          if (device_only && D == {{ dimension }} && long_l_row_alignment_ok &&
               num_bags > 0 && num_bags <= kLongLMaxBags &&
               total_L >= num_bags * kLongLMinRowsPerBag &&
               fbgemm_gpu::config::is_feature_enabled(
@@ -167,20 +186,37 @@ __global__ void {{ type_map[emb_weight_type].enum_name }}_split_embedding{{ "_no
                     static_cast<int64_t>(device_properties->multiProcessorCount) *
                         kLongLTargetBlocksPerSm,
                     T);
-            FBGEMM_LAUNCH_KERNEL(
-                (nbit::{{ weight_type }}_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d{{ dimension }}),
-                dim3(std::min(requested_blocks_per_table, target_blocks_per_table), T),
-                dim3(32, kWarpsPerBlock),
-                0,
-                at::cuda::getCurrentCUDAStream(),
-                PTA_B(dev_weights, uint8_t, 1, 64),
-                PTA_B(weights_offsets, int64_t, 1, 32),
-                PTA_B(weights_tys, uint8_t, 1, 32),
-                B,
-                total_L,
-                PTA_B(indices, int32_t, 1, 32),
-                PTA_B(offsets, int32_t, 1, 32),
-                PTA_B(output, at::Half, 2, 32));
+            if (long_l_base_align == 4) {
+              FBGEMM_LAUNCH_KERNEL(
+                  (nbit::{{ weight_type }}_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d{{ dimension }}<4>),
+                  dim3(std::min(requested_blocks_per_table, target_blocks_per_table), T),
+                  dim3(32, kWarpsPerBlock),
+                  0,
+                  at::cuda::getCurrentCUDAStream(),
+                  PTA_B(dev_weights, uint8_t, 1, 64),
+                  PTA_B(weights_offsets, int64_t, 1, 32),
+                  PTA_B(weights_tys, uint8_t, 1, 32),
+                  B,
+                  total_L,
+                  PTA_B(indices, int32_t, 1, 32),
+                  PTA_B(offsets, int32_t, 1, 32),
+                  PTA_B(output, at::Half, 2, 32));
+            } else {
+              FBGEMM_LAUNCH_KERNEL(
+                  (nbit::{{ weight_type }}_split_embedding_nobag_codegen_forward_unweighted_kernel_long_L_d{{ dimension }}<16>),
+                  dim3(std::min(requested_blocks_per_table, target_blocks_per_table), T),
+                  dim3(32, kWarpsPerBlock),
+                  0,
+                  at::cuda::getCurrentCUDAStream(),
+                  PTA_B(dev_weights, uint8_t, 1, 64),
+                  PTA_B(weights_offsets, int64_t, 1, 32),
+                  PTA_B(weights_tys, uint8_t, 1, 32),
+                  B,
+                  total_L,
+                  PTA_B(indices, int32_t, 1, 32),
+                  PTA_B(offsets, int32_t, 1, 32),
+                  PTA_B(output, at::Half, 2, 32));
+            }
             return;
           }
         }
@@ -338,6 +374,7 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
           uvm_weights,
           weights_placements,
           weights_offsets,
+          weights_tys,
           D,
           indices,
           offsets,
@@ -348,13 +385,19 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
     }
     {%- endif %}
 
+    const int32_t base_align = nbit::base_row_alignment(row_alignment);
+    TORCH_CHECK(
+        base_align >= 4 && (base_align % 4 == 0),
+        "CUDA TBE requires base row_alignment to be a positive multiple of 4, got ",
+        row_alignment);
     constexpr int32_t kWarpsPerBlock = 4;
     const auto warp_size = kWarpSizeHost();
     const auto device_only = lxu_cache_weights.numel() == 0 && uvm_weights.numel() == 0;
-    // PackedMode is only available for ROCm devices
-    {%- if not nobag %}
     constexpr bool kIsRocm = {{ "true" if is_rocm else "false" }};
-    const static bool use_rocm_packed_bag_mode = kIsRocm && fbgemm_gpu::config::is_feature_enabled(fbgemm_gpu::config::FeatureGateName::TBE_ROCM_INFERENCE_PACKED_BAGS);
+    // PackedMode is only available for ROCm devices with 16B inline row alignment
+    {%- if not nobag %}
+    const static bool rocm_packed_bag_gate = kIsRocm && fbgemm_gpu::config::is_feature_enabled(fbgemm_gpu::config::FeatureGateName::TBE_ROCM_INFERENCE_PACKED_BAGS);
+    const bool use_rocm_packed_bag_mode = rocm_packed_bag_gate && base_align >= 16 && !nbit::is_split_qparams_row_alignment(row_alignment);
     {%- else %}
     constexpr bool use_rocm_packed_bag_mode = false;
     {%- endif %}
@@ -382,11 +425,14 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
           num_packed_bags = std::min(num_packed_bags, std::max(1, max_bags_by_warp)); \
         } \
       } \
+      if (num_packed_bags > 1) { \
+        X(dev_only, true, false, OutputRowsPerThread, InputRowsInFlight, MinNum128BRows, MaxNum128BRows) \
+      } else \
       {%- endif %}
-      if (num_packed_bags > 1) {              \
-        X(dev_only, true, OutputRowsPerThread, InputRowsInFlight, MinNum128BRows, MaxNum128BRows)        \
-      } else {                                \
-        X(dev_only, false, OutputRowsPerThread, InputRowsInFlight, MinNum128BRows, MaxNum128BRows)       \
+      if (row_alignment == 16) { \
+        X(dev_only, false, true, OutputRowsPerThread, InputRowsInFlight, MinNum128BRows, MaxNum128BRows) \
+      } else { \
+        X(dev_only, false, false, OutputRowsPerThread, InputRowsInFlight, MinNum128BRows, MaxNum128BRows) \
       };
 
     #define Y(...) \
@@ -436,7 +482,10 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
       if (max_int4_D > 0) {
         const auto max_D = max_int4_D;
         constexpr auto sparse_type = SparseType::INT4;
-        auto max_int4_128b_rows = nbit::div_round_up(nbit::padded_row_size_in_bytes(max_D, sparse_type, row_alignment), 128);
+        const int32_t max_int4_row_bytes = (!kIsRocm && device_only)
+            ? nbit::effective_row_load_bytes(static_cast<int32_t>(max_D), sparse_type, row_alignment)
+            : nbit::padded_row_size_in_bytes(max_D, sparse_type, row_alignment);
+        auto max_int4_128b_rows = nbit::div_round_up(max_int4_row_bytes, 128);
         TORCH_CHECK(max_int4_128b_rows <= 16);
         {%- if is_rocm and nobag and not weighted %}
         if constexpr (
@@ -843,7 +892,8 @@ Tensor int_nbit_split_embedding{{ "_nobag" if nobag else "" }}_codegen_forward_{
         {%- if not nobag %}
         pooling_mode,
         {%- endif %}
-        row_alignment,
+        // The UVM caching schema uses -1 for the default GPU alignment.
+        row_alignment == -1 ? 16 : row_alignment,
         {%- if weighted %}
         indice_weights,
         {%- endif %}

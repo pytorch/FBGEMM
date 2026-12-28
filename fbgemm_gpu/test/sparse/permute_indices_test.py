@@ -15,6 +15,7 @@ import subprocess
 import sys
 import unittest
 from itertools import accumulate
+from unittest.mock import patch
 
 import fbgemm_gpu.sparse_ops as sparse_ops
 import hypothesis.strategies as st
@@ -84,12 +85,26 @@ def _check_permute_1D_beyond_int32() -> None:
 class PermuteIndicesTest(unittest.TestCase):
     @optests.dontGenerateOpCheckTests("Package import registration contract")
     def test_torch_package_preserves_functionalization_registration(self) -> None:
+        self._check_packaged_registration(is_wheel=open_source)
+
+    @optests.dontGenerateOpCheckTests("Package import registration contract")
+    def test_torch_package_wheel_reuses_loaded_ops(self) -> None:
+        with patch.object(
+            torch.ops,
+            "load_library",
+            side_effect=AssertionError("Unexpected native load"),
+        ):
+            self._check_packaged_registration(is_wheel=True)
+
+    def _check_packaged_registration(self, *, is_wheel: bool) -> None:
         op = torch.ops.fbgemm.permute_2D_sparse_preallocated_out.default
         functionalize = op.py_kernels[torch._C.DispatchKey.Functionalize]
         package = io.BytesIO()
         with PackageExporter(package) as exporter:
             exporter.extern("**")
-            exporter.save_source_string("fbgemm_gpu", "", is_package=True)
+            # sparse_ops checks for the presence of the wheel marker on import.
+            init = "open_source = True" if is_wheel else ""
+            exporter.save_source_string("fbgemm_gpu", init, is_package=True)
             exporter.save_source_string(
                 "fbgemm_gpu.sparse_ops", inspect.getsource(sparse_ops)
             )

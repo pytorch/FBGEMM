@@ -224,16 +224,32 @@ __global__ __launch_bounds__(kMaxThreads) void lru_cache_insert_byte_kernel(
       const int32_t D_insert_bytes = nbit::padded_row_size_in_bytes(
           D_insert, weight_ty_insert, row_alignment);
 
-      // insert into cache. Note that nbit::padded_row_size_in_bytes pad each
-      // row with row_alignment (16 bytes on GPUs) So each row will be multiple
-      // of 16 bytes (uint4 = 32bit x 4 = 16 bytes).
-      auto row = reinterpret_cast<const uint4*>(
-          &weights[weights_offset_insert + idx_insert * D_insert_bytes + 0]);
-      auto cache_row = reinterpret_cast<uint4*>(
-          &lxu_cache_weights[cache_set * kWarpSize + insert_slot][0]);
-      for (int64_t d = threadIdx.x; d * kUint4Bytes < D_insert_bytes;
-           d += blockDim.x) {
-        cache_row[d] = row[d];
+      const uint8_t* src_row =
+          &weights[weights_offset_insert + idx_insert * D_insert_bytes];
+      uint8_t* dst_row =
+          &lxu_cache_weights[cache_set * kWarpSize + insert_slot][0];
+      const int32_t base_align = nbit::base_row_alignment(row_alignment);
+      if (base_align >= kUint4Bytes && (D_insert_bytes % kUint4Bytes == 0)) {
+        auto row = reinterpret_cast<const uint4*>(src_row);
+        auto cache_row = reinterpret_cast<uint4*>(dst_row);
+        for (int64_t d = threadIdx.x; d * kUint4Bytes < D_insert_bytes;
+             d += blockDim.x) {
+          cache_row[d] = row[d];
+        }
+      } else if (
+          base_align >= static_cast<int32_t>(sizeof(uint32_t)) &&
+          (D_insert_bytes % static_cast<int32_t>(sizeof(uint32_t)) == 0)) {
+        auto row = reinterpret_cast<const uint32_t*>(src_row);
+        auto cache_row = reinterpret_cast<uint32_t*>(dst_row);
+        constexpr int64_t kWordBytes = sizeof(uint32_t);
+        for (int64_t d = threadIdx.x; d * kWordBytes < D_insert_bytes;
+             d += blockDim.x) {
+          cache_row[d] = row[d];
+        }
+      } else {
+        for (int64_t d = threadIdx.x; d < D_insert_bytes; d += blockDim.x) {
+          dst_row[d] = src_row[d];
+        }
       }
 
       if (threadIdx.x == 0) {
@@ -341,15 +357,31 @@ __launch_bounds__(kMaxThreads) void direct_mapped_lru_cache_insert_byte_kernel(
     const int32_t D_insert_bytes = nbit::padded_row_size_in_bytes(
         D_insert, weight_ty_insert, row_alignment);
 
-    // insert into cache. Note that nbit::padded_row_size_in_bytes pad each
-    // row with row_alignment (16 bytes on GPUs) So each row will be multiple
-    // of 16 bytes (uint4 = 32bit x 4 = 16 bytes).
-    auto row = reinterpret_cast<const uint4*>(
-        &weights[weights_offset_insert + idx_insert * D_insert_bytes + 0]);
-    auto cache_row = reinterpret_cast<uint4*>(&lxu_cache_weights[cache_set][0]);
-    for (int64_t d = threadIdx.x; d * kUint4Bytes < D_insert_bytes;
-         d += blockDim.x) {
-      cache_row[d] = row[d];
+    const uint8_t* src_row =
+        &weights[weights_offset_insert + idx_insert * D_insert_bytes];
+    uint8_t* dst_row = &lxu_cache_weights[cache_set][0];
+    const int32_t base_align = nbit::base_row_alignment(row_alignment);
+    if (base_align >= kUint4Bytes && (D_insert_bytes % kUint4Bytes == 0)) {
+      auto row = reinterpret_cast<const uint4*>(src_row);
+      auto cache_row = reinterpret_cast<uint4*>(dst_row);
+      for (int64_t d = threadIdx.x; d * kUint4Bytes < D_insert_bytes;
+           d += blockDim.x) {
+        cache_row[d] = row[d];
+      }
+    } else if (
+        base_align >= static_cast<int32_t>(sizeof(uint32_t)) &&
+        (D_insert_bytes % static_cast<int32_t>(sizeof(uint32_t)) == 0)) {
+      auto row = reinterpret_cast<const uint32_t*>(src_row);
+      auto cache_row = reinterpret_cast<uint32_t*>(dst_row);
+      constexpr int64_t kWordBytes = sizeof(uint32_t);
+      for (int64_t d = threadIdx.x; d * kWordBytes < D_insert_bytes;
+           d += blockDim.x) {
+        cache_row[d] = row[d];
+      }
+    } else {
+      for (int64_t d = threadIdx.x; d < D_insert_bytes; d += blockDim.x) {
+        dst_row[d] = src_row[d];
+      }
     }
 
     if (threadIdx.x == 0) {
