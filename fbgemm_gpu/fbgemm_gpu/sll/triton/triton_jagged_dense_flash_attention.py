@@ -113,15 +113,14 @@ def jagged_dense_flash_attention_fwd_kernel(
         )
 
         # q*k output + attn bias
-        qk = qk + abij
+        qk_mask = (offs_l[:, None] < length) & (offs_t[None, :] < T)
+        qk = tl.where(qk_mask, qk + abij, float("-inf"))
 
         # Note: softmax on axis 0
         mij_hat = tl.max(qk, axis=0)
         mi_new = tl.maximum(mi, mij_hat)
         pij_hat = tl.exp(qk - mi_new[None, :])
-        pij_hat = tl.where(
-            (offs_l[:, None] < length) & (offs_t[None, :] < T), pij_hat, 0.0
-        )
+        pij_hat = tl.where(qk_mask, pij_hat, 0.0)
         lij_hat = tl.sum(pij_hat, axis=0)
         alpha = tl.exp(mi - mi_new)
         li_new = alpha * li + lij_hat

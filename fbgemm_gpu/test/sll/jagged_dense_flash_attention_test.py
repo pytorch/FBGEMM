@@ -183,3 +183,84 @@ class JaggedDenseFlashAttentionTest(unittest.TestCase):
             assert torch.allclose(k.grad, k_clone.grad, atol=1e-2, rtol=1e-2)
         else:
             assert torch.allclose(k.grad, k_clone.grad, atol=1e-5, rtol=1e-3)
+
+    # pyrefly: ignore [bad-argument-type]
+    @unittest.skipIf(*gpu_unavailable)
+    def test_jagged_dense_flash_attention_negative_scores_unaligned_length(
+        self,
+    ) -> None:
+        device = torch.device("cuda")
+        torch.manual_seed(0)
+
+        cases = [
+            ([17], 16, 16, 0.0),
+            ([0, 17, 32, 49], 35, 16, 0.5),
+        ]
+        for lengths_list, T, D, bias_noise in cases:
+            max_L = max(lengths_list)
+            B = len(lengths_list)
+            lengths = torch.tensor(lengths_list, device=device, dtype=torch.int32)
+            offsets = torch.cat(
+                [
+                    torch.tensor([0], device=device, dtype=torch.int32),
+                    lengths.cumsum(dim=0),
+                ],
+                dim=0,
+            )
+            total_L = int(lengths.sum().item())
+            for allow_tf32 in (False, True):
+                q_base = torch.full((total_L, D), 0.5, device=device, dtype=torch.float32)
+                k_base = torch.full((B, D, T), 0.5, device=device, dtype=torch.float32)
+                v_base = torch.full((total_L, D), 2.5, device=device, dtype=torch.float32)
+                ab_base = torch.full(
+                    (B, max_L, T), -120.0, device=device, dtype=torch.float32
+                )
+                if bias_noise > 0.0:
+                    ab_base = ab_base + bias_noise * torch.randn_like(ab_base)
+                dout = torch.randn((B, T, D), device=device, dtype=torch.float32) * 0.1
+
+                q_ref = q_base.clone().requires_grad_(True)
+                k_ref = k_base.clone().requires_grad_(True)
+                v_ref = v_base.clone().requires_grad_(True)
+                ab_ref = ab_base.clone().requires_grad_(True)
+                out_chunks = []
+                for b, length in enumerate(lengths_list):
+                    if length == 0:
+                        out_chunks.append(
+                            torch.zeros((T, D), device=device, dtype=torch.float32)
+                        )
+                        continue
+                    s, e = int(offsets[b].item()), int(offsets[b + 1].item())
+                    scores = q_ref[s:e] @ k_ref[b] + ab_ref[b, :length, :]
+                    probs = torch.softmax(scores, dim=0)
+                    out_chunks.append(probs.T @ v_ref[s:e])
+                ref_out = torch.stack(out_chunks, dim=0)
+                ref_out.backward(dout)
+
+                q_test = q_base.clone().requires_grad_(True)
+                k_test = k_base.clone().requires_grad_(True)
+                v_test = v_base.clone().requires_grad_(True)
+                ab_test = ab_base.clone().requires_grad_(True)
+                test_out = torch.ops.fbgemm.sll_jagged_dense_flash_attention(
+                    q_test,
+                    k_test,
+                    v_test,
+                    ab_test,
+                    offsets,
+                    max_L,
+                    allow_tf32=allow_tf32,
+                )
+                test_out.backward(dout)
+
+                atol, rtol = (1e-2, 1e-2) if allow_tf32 else (1e-5, 1e-3)
+                assert torch.isfinite(test_out).all()
+                assert torch.allclose(ref_out, test_out, atol=atol, rtol=rtol)
+                for ref_t, test_t in (
+                    (q_ref, q_test),
+                    (k_ref, k_test),
+                    (v_ref, v_test),
+                    (ab_ref, ab_test),
+                ):
+                    assert ref_t.grad is not None and test_t.grad is not None
+                    assert torch.isfinite(test_t.grad).all()
+                    assert torch.allclose(ref_t.grad, test_t.grad, atol=atol, rtol=rtol)
