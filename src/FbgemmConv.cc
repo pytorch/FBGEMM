@@ -89,6 +89,12 @@ static bool takeDirectConvPath(const conv_param_t<SPATIAL_DIM>& conv_p) {
       ret = false;
     }
   }
+
+  // This path is switched off on purpose. fbgemmDirectConv() does not support
+  // a vertical stride of 2 or more than one image per batch yet, its column
+  // offsets are only valid for the input size of the first call, and
+  // PackWeightsForConv::unpack() does not handle its packed weights.
+  ret = false;
   return ret;
 }
 

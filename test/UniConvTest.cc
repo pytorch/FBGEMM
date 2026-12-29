@@ -144,6 +144,10 @@ GetShapes_() {
     {{1, 1}}, {{0, 0}}, true),
     conv_param_t<>(1, 512, 64, {{4, 50}}, 1,   {{2, 6}}, {{1, 1}}, {{0, 0, 0, 0}},
     {{1, 1}}, {{0, 0}}, true),
+    conv_param_t<>(1, 64, 32, {{8, 10}}, 1,   {{2, 2}}, {{2, 2}}, {{0, 0, 0, 0}},
+    {{1, 1}}, {{0, 0}}, true),
+    conv_param_t<>(3, 16, 32, {{8, 10}}, 1,   {{2, 2}}, {{1, 1}}, {{0, 0, 0, 0}},
+    {{1, 1}}, {{0, 0}}, true),
   };
   return shapes;
 }
@@ -548,6 +552,35 @@ TEST_P(uniConvTest, packUnpackTest) {
 
   ASSERT_EQ(Bint8_3d_unpacked, Bint8_3d)
       << "Original and unpacked data elements are not the same [3D]";
+}
+
+TEST(uniConvTest, packUnpackTransposedTest) {
+  for (int stride : {1, 2}) {
+    conv_param_t<2> conv_p(
+        1, // mini-batch
+        16, // input channels
+        32, // output channels
+        {{8, 10}}, // input height/width
+        1, // groups
+        {{2, 2}}, // kernel height/width
+        {{stride, stride}}, // strides
+        {{0, 0, 0, 0}}, // padding
+        {{1, 1}}, // dilation
+        {{0, 0}}, // output padding
+        true); // transposed
+
+    aligned_vector<int8_t> Bint8(
+        conv_p.K[0] * conv_p.K[1] * conv_p.IC * conv_p.OC);
+    aligned_vector<int8_t> Bint8_unpacked(Bint8.size());
+    randFill<int8_t>(Bint8, -128, 127);
+
+    PackWeightsForConv<2> packedB(conv_p, Bint8.data());
+    packedB.unpack(Bint8_unpacked.data());
+
+    ASSERT_EQ(Bint8_unpacked, Bint8)
+        << "Original and unpacked data elements are not the same, stride "
+        << stride;
+  }
 }
 
 TEST(uniConvTest, cornerCases) {
