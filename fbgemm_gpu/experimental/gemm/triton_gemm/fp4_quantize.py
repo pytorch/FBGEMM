@@ -450,6 +450,18 @@ def triton_quantize_mx4_unpack(
 
 
 @triton.jit
+def _mx4_scale_from_exp(group_exp):
+    # The shared exponent is an integer in [-127, 125]. Set the FP32 exponent
+    # field directly, except for 2^-127, which is subnormal.
+    e = group_exp.to(tl.int32)
+    return tl.where(
+        e >= -126,
+        ((e + 127) << 23).to(tl.float32, bitcast=True),
+        2.0**-127,
+    )
+
+
+@triton.jit
 def _kernel_silu_quantize_mx4_unpack(
     A,
     B,
@@ -605,7 +617,7 @@ def _kernel_silu_quantize_mx4_unpack(
         group_exp = tl.minimum(tl.maximum(group_exp, -127), 125)
 
         # Next we scale A in preparation for quantization.
-        scale_ = tl.exp2(group_exp.to(tl.float64)).to(tl.float16)
+        scale_ = _mx4_scale_from_exp(group_exp).to(tl.float16)
         # Apply scale_ to input. We do this by broadcasting scale.
         scaled_a = (
             tl.reshape(a, [GROUP_LOAD, GROUP_SIZE])
@@ -1029,7 +1041,7 @@ def _kernel_rms_quantize_mx4_unpack(
         group_exp = tl.minimum(tl.maximum(group_exp, -127), 125)
 
         # Next we scale A in preparation for quantization.
-        scale_ = tl.exp2(group_exp.to(tl.float64)).to(tl.float16)
+        scale_ = _mx4_scale_from_exp(group_exp).to(tl.float16)
         # Apply scale_ to input. We do this by broadcasting scale.
         scaled_a = (
             tl.reshape(a, [GROUP_LOAD, GROUP_SIZE])

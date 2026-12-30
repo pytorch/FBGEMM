@@ -13,6 +13,7 @@ import torch
 import triton
 import triton.language as tl
 from fbgemm_gpu.experimental.gemm.triton_gemm.fp4_quantize import (
+    _mx4_scale_from_exp,
     _pack_fp4x8,
     _to_blocked,
     triton_quantize_mx4_unpack,
@@ -39,6 +40,41 @@ else:
 if not open_source:
     from gen_ai.llm_inference.fb.llm.kernel.rms_norm import rms_norm
     from gen_ai.llm_inference.fb.llm.kernel.silu_mul import silu_mul
+
+
+@triton.jit
+def _mx4_scale_test_kernel(Exponents, Out32, Out16, N, BLOCK: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < N
+    exponents = tl.load(Exponents + offsets, mask=mask, other=0)
+    scale = _mx4_scale_from_exp(exponents)
+    tl.store(Out32 + offsets, scale, mask=mask)
+    tl.store(Out16 + offsets, scale.to(tl.float16), mask=mask)
+
+
+@unittest.skipIf(bool(gpu_unavailable[0]), str(gpu_unavailable[1]))
+class TestMx4Scale(unittest.TestCase):
+    def test_mx4_scale_from_exp(self) -> None:
+        device = torch.accelerator.current_accelerator()
+        exponents = torch.arange(-127, 126, dtype=torch.float32, device=device)
+        out32 = torch.empty_like(exponents)
+        out16 = torch.empty_like(exponents, dtype=torch.float16)
+        _mx4_scale_test_kernel[(1,)](
+            exponents, out32, out16, exponents.numel(), BLOCK=256
+        )
+
+        # Check FP32 too, since the FP16 cast rounds 2^-127 to zero.
+        expected = torch.tensor(
+            [math.ldexp(1.0, e) for e in range(-127, 126)],
+            dtype=torch.float64,
+            device="cpu",
+        )
+        torch.testing.assert_close(
+            out32.cpu().view(torch.int32), expected.float().view(torch.int32)
+        )
+        torch.testing.assert_close(
+            out16.cpu().view(torch.int16), expected.half().view(torch.int16)
+        )
 
 
 @triton.jit
