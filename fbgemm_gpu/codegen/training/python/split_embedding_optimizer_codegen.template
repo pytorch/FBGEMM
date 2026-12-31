@@ -249,12 +249,18 @@ class SplitEmbedding{{ optimizer_class_name }}(Optimizer):
                     raise NotImplementedError(
                             "SplitEmbedding{{ optimizer_class_name }} only supports weights_dev update")
 
+        grad_values = sparse_grad_dev_weights._values()
+        if grad_values.dtype != self.params.weights_dev.dtype:
+            # FP32 gradients from enable_none_fp32_gradients(); the update
+            # reads gradients in the weight dtype.
+            grad_values = grad_values.to(self.params.weights_dev.dtype)
+
         # Call {{ optimizer }}
         torch.ops.fbgemm.split_embedding_{{ optimizer }}_update(
                 dev_weights=self.params.weights_dev,
                 uvm_weights=dummy_weights_uvm,
                 lxu_cache_weights=dummy_lxu_cache_weights,
-                grad_dev_weights=sparse_grad_dev_weights._values(),
+                grad_dev_weights=grad_values,
                 grad_dev_indices=sparse_grad_dev_weights._indices(),
                 weights_placement=self.embedding_args.weights_placements,
                 weights_offsets=self.embedding_args.weights_offsets,

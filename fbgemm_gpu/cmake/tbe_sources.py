@@ -65,6 +65,7 @@ VBE_OPTIMIZERS = [
     "dense",
     "adam",
     "rowwise_rmsprop_ar",
+    "none",
 ]
 
 # Individual optimizers (not fused with SplitTBE backward)

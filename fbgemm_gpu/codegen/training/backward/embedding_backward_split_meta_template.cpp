@@ -139,8 +139,7 @@ Tensor {{ mdesc }}_embedding{{ ndesc }}_backward_codegen_{{ optimizer }}_{{ desc
     {%- endif %}
 
     {%- if optimizer == "none" %}
-    // grad_dev_weights has emb_t type
-    auto grad_dev_weights = at::empty_symint({total_unique_indices * max_D}, dev_weights.options());
+    auto grad_dev_weights = at::empty_symint({total_unique_indices * max_D}, dev_weights.options().dtype(at::kFloat));
     {%- else %}
     // Set total_unique_indices to total num indices by default
     const auto total_unique_indices = indices.sym_numel();
@@ -158,7 +157,7 @@ Tensor {{ mdesc }}_embedding{{ ndesc }}_backward_codegen_{{ optimizer }}_{{ desc
             at::empty_symint({1, 0}, indices.options()),
             grad_dev_weights.reshape_symint({0, max_D}),
             {total_hash_size, max_D},
-            dev_weights.options().layout(at::kSparse)
+            dev_weights.options().dtype(at::kFloat).layout(at::kSparse)
         );
         {%- else %}
         return Tensor();
@@ -215,7 +214,7 @@ Tensor {{ mdesc }}_embedding{{ ndesc }}_backward_codegen_{{ optimizer }}_{{ desc
         sorted_linear_indices_run.unsqueeze(0),
         grad_dev_weights.reshape_symint({total_unique_indices, max_D}),
         {total_hash_size, max_D},
-        dev_weights.options().layout(at::kSparse));
+        dev_weights.options().dtype(at::kFloat).layout(at::kSparse));
 
     {%- else %}
     return Tensor();
