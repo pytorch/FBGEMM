@@ -222,16 +222,10 @@ collect_pytorch_env_info () {
     echo ""
   fi
 
-  test_network_connection || return 1
-
-  # shellcheck disable=SC2155
-  local env_prefix=$(env_name_or_prefix "${env_name}")
-
-  # This is the script required for collecting info and reporting to https://github.com/pytorch/pytorch/issues/new
-  echo "[INFO] Downloading the PyTorch environment info collection script ..."
-  print_exec wget -q "https://raw.githubusercontent.com/pytorch/pytorch/main/torch/utils/collect_env.py"
+  local env_prefix
+  env_prefix=$(env_name_or_prefix "${env_name}") || return 1
 
   echo "[INFO] Collecting PyTorch environment info (will be needed for reporting issues to PyTorch) ..."
   # shellcheck disable=SC2086
-  (exec_with_retries 3 conda run ${env_prefix} python collect_env.py) || return 1
+  (exec_with_retries 3 conda run ${env_prefix} python -m torch.utils.collect_env) || return 1
 }
