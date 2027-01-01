@@ -269,6 +269,58 @@ class BackwardAdagradTest(unittest.TestCase):
             **kwargs,
         )
 
+    def test_backward_adagrad_fp32_cpu_weight_decay(self) -> None:
+        """
+        Weight decay on the CPU fp32 unshared-table (fbgemm) path must match
+        the closed-form row-wise Adagrad update.
+        """
+        torch.manual_seed(0)
+        E, lr, eps, wd = 10, 0.1, 1e-8, 0.5
+        indices = torch.tensor([1, 3, 1, 7])
+        offsets = torch.tensor([0, 2, 4])
+        bag_of_index = torch.tensor([0, 0, 1, 1])
+        rows = indices.unique()
+        for D in (4, 12):
+            weights = torch.randn(E, D)
+            grad_output = torch.randn(2, D)
+            for mode in (
+                WeightDecayMode.NONE,
+                WeightDecayMode.L2,
+                WeightDecayMode.DECOUPLE,
+            ):
+                with self.subTest(D=D, weight_decay_mode=mode):
+                    tbe = SplitTableBatchedEmbeddingBagsCodegen(
+                        [(E, D, EmbeddingLocation.HOST, ComputeDevice.CPU)],
+                        optimizer=OptimType.EXACT_ROWWISE_ADAGRAD,
+                        learning_rate=lr,
+                        eps=eps,
+                        weight_decay=wd,
+                        weight_decay_mode=mode,
+                        device=torch.device("cpu"),
+                    )
+                    with torch.no_grad():
+                        tbe.split_embedding_weights()[0].copy_(weights)
+                    tbe(indices, offsets).backward(grad_output)
+
+                    w = weights.double()
+                    g = torch.zeros_like(w).index_add_(
+                        0, indices, grad_output.double()[bag_of_index]
+                    )[rows]
+                    if mode == WeightDecayMode.L2:
+                        g = g + wd * w[rows]
+                    multiplier = lr / (g.pow(2).mean(dim=1, keepdim=True).sqrt() + eps)
+                    correction = (
+                        1.0 - lr * wd if mode == WeightDecayMode.DECOUPLE else 1.0
+                    )
+                    expected = w.clone()
+                    expected[rows] = correction * w[rows] - multiplier * g
+                    torch.testing.assert_close(
+                        tbe.split_embedding_weights()[0].double(),
+                        expected,
+                        atol=1.0e-6,
+                        rtol=1.0e-6,
+                    )
+
     @given(
         mixed_B=st.booleans(),
         compile=torch_compile_strategy(),
