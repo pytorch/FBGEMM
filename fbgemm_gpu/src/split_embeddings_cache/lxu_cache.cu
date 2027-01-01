@@ -373,11 +373,21 @@ __launch_bounds__(kKvDirectThreads) void kv_hbm_cache_direct_publish_kernel(
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
   __syncthreads();
   if (threadIdx.x == 0) {
+#if defined(__gfx1250__) ||                                      \
+    (!defined(__HIP_DEVICE_COMPILE__) && defined(HIP_VERSION) && \
+     HIP_VERSION >= 71800000)
+    __scoped_atomic_store_n(
+        mapped + kKvMappedSequence,
+        sequence,
+        __ATOMIC_RELEASE,
+        __MEMORY_SCOPE_SYSTEM);
+#else
     __hip_atomic_store(
         mapped + kKvMappedSequence,
         sequence,
         __ATOMIC_RELEASE,
         __HIP_MEMORY_SCOPE_SYSTEM);
+#endif
   }
 #else
   __threadfence_system();
