@@ -1387,9 +1387,6 @@ def _kernel_nvfp4_quantize(
         USE_E8M0_SCALE (bool): Whether to use E8M0 for quantization
             (set to True when we want to mimic mx4's e8m0 scaling factor in nvfp4's fp8 local scale)
     """
-    # Define Constant Expressions.
-    BF16_MIN_NORMAL: tl.constexpr = 2 ** (-126)  # type: ignore[Incompatible variable type]
-
     # Get the current thread number.
     pid = tl.program_id(0)
     # For very large inputs, we need to use int64 indexes. This is slower but necessary.
@@ -1457,17 +1454,15 @@ def _kernel_nvfp4_quantize(
         else:
             scale_fp32 = group_max / 6.0 * input_global_scale
         scale_ = scale_fp32.to(tl.float8e4nv)
-        # Prevent infinite values in log.
-        group_max = tl.where(group_max == 0, BF16_MIN_NORMAL, group_max)
-
         # Apply scale_ to input. We do this by broadcasting scale.
         # scaled_a = a * global_scale (fp32) / local_scale (fp8)
+        # Guard zero scale_ or zero/NaN denom so zero-scale groups map to 0.0 instead of NaN.
+        scale_f32 = scale_.to(tl.float32)
+        denom = tl.div_rn(scale_f32, input_global_scale.to(tl.float32))
+        safe_denom = tl.where((scale_f32 == 0.0) | (denom == 0.0), float("inf"), denom)
         scaled_a = tl.div_rn(
             tl.reshape(a, [GROUP_LOAD, GROUP_SIZE]).to(tl.float32),
-            tl.reshape(
-                tl.div_rn(scale_.to(tl.float32), input_global_scale.to(tl.float32)),
-                [GROUP_LOAD, 1],
-            ),
+            tl.reshape(safe_denom, [GROUP_LOAD, 1]),
         )
         # Reshape back to a flat array.
         scaled_a = tl.reshape(scaled_a, [GROUP_LOAD * GROUP_SIZE])
@@ -1726,9 +1721,6 @@ def _kernel_nvfp4_quantize_silu(
         GROUP_LOAD (int): Number of groups to process simultaneously.
         USE_INT64 (bool): Whether to use int64 for indexing. This is needed for large tensors.
     """
-    # Define Constant Expressions.
-    BF16_MIN_NORMAL: tl.constexpr = 2 ** (-126)  # type: ignore[Incompatible variable type]
-
     # Get the current thread number.
     pid = tl.program_id(0)
     # For very large inputs, we need to use int64 indexes. This is slower but necessary.
@@ -1805,17 +1797,15 @@ def _kernel_nvfp4_quantize_silu(
 
         # Next we scale A in preparation for quantization.
         scale_ = (group_max / 6.0 * input_global_scale).to(tl.float8e4nv)
-        # Prevent infinite values in log.
-        group_max = tl.where(group_max == 0, BF16_MIN_NORMAL, group_max)
-
         # Apply scale_ to input. We do this by broadcasting scale.
         # scaled_a = a * global_scale (fp32) / local_scale (fp8)
+        # Guard zero scale_ or zero/NaN denom so zero-scale groups map to 0.0 instead of NaN.
+        scale_f32 = scale_.to(tl.float32)
+        denom = tl.div_rn(scale_f32, input_global_scale.to(tl.float32))
+        safe_denom = tl.where((scale_f32 == 0.0) | (denom == 0.0), float("inf"), denom)
         scaled_a = tl.div_rn(
             tl.reshape(a, [GROUP_LOAD, GROUP_SIZE]).to(tl.float32),
-            tl.reshape(
-                tl.div_rn(scale_.to(tl.float32), input_global_scale.to(tl.float32)),
-                [GROUP_LOAD, 1],
-            ),
+            tl.reshape(safe_denom, [GROUP_LOAD, 1]),
         )
         # Reshape back to a flat array.
         scaled_a = tl.reshape(scaled_a, [GROUP_LOAD * GROUP_SIZE])
@@ -2073,9 +2063,6 @@ def _kernel_nvfp4_quantize_rms(
         GROUP_LOAD (int): Number of groups to process simultaneously.
         USE_INT64 (bool): Whether to use int64 for indexing. This is needed for large tensors.
     """
-    # Define Constant Expressions.
-    BF16_MIN_NORMAL: tl.constexpr = 2 ** (-126)  # type: ignore[Incompatible variable type]
-
     # Get the current thread number.
     pid = tl.program_id(0)
     # For very large inputs, we need to use int64 indexes. This is slower but necessary.
@@ -2161,17 +2148,15 @@ def _kernel_nvfp4_quantize_rms(
 
         # Next we scale A in preparation for quantization.
         scale_ = (group_max / 6.0 * input_global_scale).to(tl.float8e4nv)
-        # Prevent infinite values in log.
-        group_max = tl.where(group_max == 0, BF16_MIN_NORMAL, group_max)
-
         # Apply scale_ to input. We do this by broadcasting scale.
         # scaled_a = a * global_scale (fp32) / local_scale (fp8)
+        # Guard zero scale_ or zero/NaN denom so zero-scale groups map to 0.0 instead of NaN.
+        scale_f32 = scale_.to(tl.float32)
+        denom = tl.div_rn(scale_f32, input_global_scale.to(tl.float32))
+        safe_denom = tl.where((scale_f32 == 0.0) | (denom == 0.0), float("inf"), denom)
         scaled_a = tl.div_rn(
             tl.reshape(a, [GROUP_LOAD, GROUP_SIZE]).to(tl.float32),
-            tl.reshape(
-                tl.div_rn(scale_.to(tl.float32), input_global_scale.to(tl.float32)),
-                [GROUP_LOAD, 1],
-            ),
+            tl.reshape(safe_denom, [GROUP_LOAD, 1]),
         )
         # Reshape back to a flat array.
         scaled_a = tl.reshape(scaled_a, [GROUP_LOAD * GROUP_SIZE])
@@ -2435,9 +2420,6 @@ def _kernel_nvfp4_quantize_stacked(
         GROUP_LOAD (int): Number of groups to process simultaneously.
         USE_INT64 (bool): Whether to use int64 for indexing. This is needed for large tensors.
     """
-    # Define Constant Expressions.
-    BF16_MIN_NORMAL: tl.constexpr = 2 ** (-126)  # type: ignore[Incompatible variable type]
-
     # Get the current thread number.
     pid = tl.program_id(0)
     # For very large inputs, we need to use int64 indexes. This is slower but necessary.
@@ -2519,13 +2501,17 @@ def _kernel_nvfp4_quantize_stacked(
 
         # Next we scale A in preparation for quantization.
         scale_ = (group_max / 6.0 * input_global_scale).to(tl.float8e4nv)
-        # Prevent infinite values in log.
-        group_max = tl.where(group_max == 0, BF16_MIN_NORMAL, group_max)
-
         # Apply scale_ to input. We do this by broadcasting scale.
         # scaled_a = a * global_scale (fp32) / local_scale (fp8)
+        # Guard zero scale_ so zero-scale groups map to 0.0 instead of 0.0 * inf = NaN.
+        scale_f32 = scale_.to(tl.float32)
+        inv_scale = tl.where(
+            scale_f32 == 0.0,
+            0.0,
+            input_global_scale / tl.where(scale_f32 == 0.0, 1.0, scale_f32),
+        )
         scaled_a = tl.reshape(a, [GROUP_LOAD, GROUP_SIZE]) * tl.reshape(
-            input_global_scale / scale_, [GROUP_LOAD, 1]
+            inv_scale, [GROUP_LOAD, 1]
         )
         # Reshape back to a flat array.
         scaled_a = tl.reshape(scaled_a, [GROUP_LOAD * GROUP_SIZE])
@@ -3081,9 +3067,6 @@ def _kernel_nvfp4_quantize_stacked_silu(
         GROUP_LOAD (int): Number of groups to process simultaneously.
         USE_INT64 (bool): Whether to use int64 for indexing. This is needed for large tensors.
     """
-    # Define Constant Expressions.
-    BF16_MIN_NORMAL: tl.constexpr = 2 ** (-126)  # type: ignore[Incompatible variable type]
-
     # Get the current thread number.
     pid = tl.program_id(0)
     # For very large inputs, we need to use int64 indexes. This is slower but necessary.
@@ -3179,13 +3162,17 @@ def _kernel_nvfp4_quantize_stacked_silu(
 
         # Next we scale A in preparation for quantization.
         scale_ = (group_max / 6.0 * input_global_scale).to(tl.float8e4nv)
-        # Prevent infinite values in log.
-        group_max = tl.where(group_max == 0, BF16_MIN_NORMAL, group_max)
-
         # Apply scale_ to input. We do this by broadcasting scale.
         # scaled_a = a * global_scale (fp32) / local_scale (fp8)
+        # Guard zero scale_ so zero-scale groups map to 0.0 instead of 0.0 * inf = NaN.
+        scale_f32 = scale_.to(tl.float32)
+        inv_scale = tl.where(
+            scale_f32 == 0.0,
+            0.0,
+            input_global_scale / tl.where(scale_f32 == 0.0, 1.0, scale_f32),
+        )
         scaled_a = tl.reshape(a, [GROUP_LOAD, GROUP_SIZE]) * tl.reshape(
-            input_global_scale / scale_, [GROUP_LOAD, 1]
+            inv_scale, [GROUP_LOAD, 1]
         )
         # Reshape back to a flat array.
         scaled_a = tl.reshape(scaled_a, [GROUP_LOAD * GROUP_SIZE])
@@ -3347,9 +3334,6 @@ def _mega_fp4_quantize_kernel(
     begin quantization
     """
 
-    # Define Constant Expressions.
-    BF16_MIN_NORMAL: tl.constexpr = 2 ** (-126)  # type: ignore[Incompatible variable type]
-
     # For very large inputs, we need to use int64 indexes. This is slower but necessary.
     if USE_INT64:
         pid = pid.to(tl.int64)
@@ -3454,13 +3438,17 @@ def _mega_fp4_quantize_kernel(
         )
         # Next we scale A in preparation for quantization.
         scale_ = (group_max / 6.0 * input_global_scale).to(tl.float8e4nv)
-        # Prevent infinite values in log.
-        group_max = tl.where(group_max == 0, BF16_MIN_NORMAL, group_max)
-
         # Apply scale_ to input. We do this by broadcasting scale.
         # scaled_a = a * global_scale (fp32) / local_scale (fp8)
+        # Guard zero scale_ so zero-scale groups map to 0.0 instead of 0.0 * inf = NaN.
+        scale_f32 = scale_.to(tl.float32)
+        inv_scale = tl.where(
+            scale_f32 == 0.0,
+            0.0,
+            input_global_scale / tl.where(scale_f32 == 0.0, 1.0, scale_f32),
+        )
         scaled_a = tl.reshape(a, [GROUP_LOAD, GROUP_SIZE]) * tl.reshape(
-            input_global_scale / scale_, [GROUP_LOAD, 1]
+            inv_scale, [GROUP_LOAD, 1]
         )
         # Reshape back to a flat array.
         scaled_a = tl.reshape(scaled_a, [GROUP_LOAD * GROUP_SIZE])
@@ -3624,9 +3612,6 @@ def _mega_fp4_quantize_kernel_with_tensor_idx(
     begin quantization
     """
 
-    # Define Constant Expressions.
-    BF16_MIN_NORMAL: tl.constexpr = 2 ** (-126)  # type: ignore[Incompatible variable type]
-
     # For very large inputs, we need to use int64 indexes. This is slower but necessary.
     if USE_INT64:
         pid = pid.to(tl.int64)
@@ -3707,13 +3692,17 @@ def _mega_fp4_quantize_kernel_with_tensor_idx(
         )
         # Next we scale A in preparation for quantization.
         scale_ = (group_max / 6.0 * input_global_scale).to(tl.float8e4nv)
-        # Prevent infinite values in log.
-        group_max = tl.where(group_max == 0, BF16_MIN_NORMAL, group_max)
-
         # Apply scale_ to input. We do this by broadcasting scale.
         # scaled_a = a * global_scale (fp32) / local_scale (fp8)
+        # Guard zero scale_ so zero-scale groups map to 0.0 instead of 0.0 * inf = NaN.
+        scale_f32 = scale_.to(tl.float32)
+        inv_scale = tl.where(
+            scale_f32 == 0.0,
+            0.0,
+            input_global_scale / tl.where(scale_f32 == 0.0, 1.0, scale_f32),
+        )
         scaled_a = tl.reshape(a, [GROUP_LOAD, GROUP_SIZE]) * tl.reshape(
-            input_global_scale / scale_, [GROUP_LOAD, 1]
+            inv_scale, [GROUP_LOAD, 1]
         )
         # Reshape back to a flat array.
         scaled_a = tl.reshape(scaled_a, [GROUP_LOAD * GROUP_SIZE])
@@ -4168,9 +4157,6 @@ def _kernel_nvfp4_quantize_stacked_rms(
         GROUP_LOAD (int): Number of groups to process simultaneously.
         USE_INT64 (bool): Whether to use int64 for indexing. This is needed for large tensors.
     """
-    # Define Constant Expressions.
-    BF16_MIN_NORMAL: tl.constexpr = 2 ** (-126)  # type: ignore[Incompatible variable type]
-
     # Get the current thread number.
     pid = tl.program_id(0)
     # For very large inputs, we need to use int64 indexes. This is slower but necessary.
@@ -4274,13 +4260,17 @@ def _kernel_nvfp4_quantize_stacked_rms(
 
         # Next we scale A in preparation for quantization.
         scale_ = (group_max / 6.0 * input_global_scale).to(tl.float8e4nv)
-        # Prevent infinite values in log.
-        group_max = tl.where(group_max == 0, BF16_MIN_NORMAL, group_max)
-
         # Apply scale_ to input. We do this by broadcasting scale.
         # scaled_a = a * global_scale (fp32) / local_scale (fp8)
+        # Guard zero scale_ so zero-scale groups map to 0.0 instead of 0.0 * inf = NaN.
+        scale_f32 = scale_.to(tl.float32)
+        inv_scale = tl.where(
+            scale_f32 == 0.0,
+            0.0,
+            input_global_scale / tl.where(scale_f32 == 0.0, 1.0, scale_f32),
+        )
         scaled_a = tl.reshape(a, [GROUP_LOAD, GROUP_SIZE]) * tl.reshape(
-            input_global_scale / scale_, [GROUP_LOAD, 1]
+            inv_scale, [GROUP_LOAD, 1]
         )
         # Reshape back to a flat array.
         scaled_a = tl.reshape(scaled_a, [GROUP_LOAD * GROUP_SIZE])
@@ -4534,9 +4524,6 @@ def _mega_fp4_pack_kernel(
     begin quantization
     """
 
-    # Define Constant Expressions.
-    BF16_MIN_NORMAL: tl.constexpr = 2 ** (-126)  # type: ignore[Incompatible variable type]
-
     # For very large inputs, we need to use int64 indexes. This is slower but necessary.
     if USE_INT64:
         pid = pid.to(tl.int64)
@@ -4599,13 +4586,17 @@ def _mega_fp4_pack_kernel(
 
         # Next we scale A in preparation for quantization.
         scale_ = (group_max / 6.0 * input_global_scale).to(tl.float8e4nv)
-        # Prevent infinite values in log.
-        group_max = tl.where(group_max == 0, BF16_MIN_NORMAL, group_max)
-
         # Apply scale_ to input. We do this by broadcasting scale.
         # scaled_a = a * global_scale (fp32) / local_scale (fp8)
+        # Guard zero scale_ so zero-scale groups map to 0.0 instead of 0.0 * inf = NaN.
+        scale_f32 = scale_.to(tl.float32)
+        inv_scale = tl.where(
+            scale_f32 == 0.0,
+            0.0,
+            input_global_scale / tl.where(scale_f32 == 0.0, 1.0, scale_f32),
+        )
         scaled_a = tl.reshape(a, [GROUP_LOAD, GROUP_SIZE]) * tl.reshape(
-            input_global_scale / scale_, [GROUP_LOAD, 1]
+            inv_scale, [GROUP_LOAD, 1]
         )
         # Reshape back to a flat array.
         scaled_a = tl.reshape(scaled_a, [GROUP_LOAD * GROUP_SIZE])
@@ -4696,9 +4687,6 @@ def _mega_fp4_pack_kernel_per_tensor(
     """
     begin quantization
     """
-
-    # Define Constant Expressions.
-    BF16_MIN_NORMAL: tl.constexpr = 2 ** (-126)  # type: ignore[Incompatible variable type]
 
     # For very large inputs, we need to use int64 indexes. This is slower but necessary.
     if USE_INT64:
@@ -4794,13 +4782,17 @@ def _mega_fp4_pack_kernel_per_tensor(
         )
         # Next we scale A in preparation for quantization.
         scale_ = (group_max / 6.0 * input_global_scale).to(tl.float8e4nv)
-        # Prevent infinite values in log.
-        group_max = tl.where(group_max == 0, BF16_MIN_NORMAL, group_max)
-
         # Apply scale_ to input. We do this by broadcasting scale.
         # scaled_a = a * global_scale (fp32) / local_scale (fp8)
+        # Guard zero scale_ so zero-scale groups map to 0.0 instead of 0.0 * inf = NaN.
+        scale_f32 = scale_.to(tl.float32)
+        inv_scale = tl.where(
+            scale_f32 == 0.0,
+            0.0,
+            input_global_scale / tl.where(scale_f32 == 0.0, 1.0, scale_f32),
+        )
         scaled_a = tl.reshape(a, [GROUP_LOAD, GROUP_SIZE]) * tl.reshape(
-            input_global_scale / scale_, [GROUP_LOAD, 1]
+            inv_scale, [GROUP_LOAD, 1]
         )
         # Reshape back to a flat array.
         scaled_a = tl.reshape(scaled_a, [GROUP_LOAD * GROUP_SIZE])
