@@ -536,8 +536,6 @@ class BackwardOptimizersTest(unittest.TestCase):
                 # update in COUNTER/COWCLIP modes.
                 raw_grad = dense_cpu_grad.clone()
                 if rowwise:
-                    # We need to skip when using cpu because use_fbgemm (https://fburl.com/code/12131iub)
-                    # is true and the template code (https://fburl.com/code/1kctlup3) is not executed.
                     if weight_decay_mode == WeightDecayMode.L2:
                         dense_cpu_grad += weight_decay * bs[t].weight.cpu()
                     elif weight_decay_mode in (
@@ -2167,6 +2165,38 @@ class BackwardOptimizersTest(unittest.TestCase):
             counter_weight_decay_mode=counter_weight_decay_mode,
             use_api_v1=True,
         )
+
+    @unittest.skipIf(*running_in_oss)
+    def test_v1_cpu_rowwise_adagrad_weight_decay(self) -> None:
+        lr, eps, decay = 0.1, 0.1, 0.25
+        cases = (
+            (WeightDecayMode.L2, 1 + decay, 0.0),
+            (WeightDecayMode.DECOUPLE, 1.0, decay),
+        )
+        indices = torch.tensor([0], device="cpu")
+        offsets = torch.tensor([0, 1], device="cpu")
+        for mode, grad, decoupled_decay in cases:
+            with self.subTest(weight_decay_mode=mode):
+                tbe = SplitTableBatchedEmbeddingBagsCodegen(
+                    embedding_specs=[(2, 4, EmbeddingLocation.HOST, ComputeDevice.CPU)],
+                    optimizer=OptimType.EXACT_ROWWISE_ADAGRAD,
+                    learning_rate=lr,
+                    eps=eps,
+                    weight_decay_mode=mode,
+                    weight_decay=decay,
+                )
+                weights = tbe.split_embedding_weights()[0]
+                with torch.no_grad():
+                    weights.fill_(1.0)
+                v1_lookup(tbe, indices, offsets, use_cpu=True).sum().backward()
+
+                expected_weight = 1 - lr * (grad / (grad + eps) + decoupled_decay)
+                torch.testing.assert_close(
+                    weights[0], torch.full_like(weights[0], expected_weight)
+                )
+                torch.testing.assert_close(weights[1], torch.ones_like(weights[1]))
+                momentum = tbe.split_optimizer_states()[0][0]
+                torch.testing.assert_close(momentum, momentum.new_tensor([grad**2, 0]))
 
 
 class RowwiseRMSpropARTest(unittest.TestCase):

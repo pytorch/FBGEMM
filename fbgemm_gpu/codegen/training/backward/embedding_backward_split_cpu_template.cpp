@@ -135,8 +135,8 @@ for (const auto t : c10::irange(num_tables)) {
     constexpr bool use_fbgemm = std::is_same_v<scalar_t, float>
                                 && std::is_same_v<scalar_t, grad_t>;
     // || std::is_same<scalar_t, at::Half>::value;
-    if (use_fbgemm && !is_shared_table) {
-      // fbgemm handles common case of no shared table
+    const bool apply_weight_decay = weight_decay_mode != 0 && weight_decay != 0.0;
+    if (use_fbgemm && !is_shared_table && !apply_weight_decay) {
       using fbgemm_weight_t = typename ::internal::half2float16<scalar_t>::type;
       auto spmdm_kernel = fbgemm::GenerateEmbeddingSpMDMWithStrides<
           fbgemm_weight_t,
