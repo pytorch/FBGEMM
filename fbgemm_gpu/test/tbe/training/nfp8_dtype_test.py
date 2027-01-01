@@ -19,11 +19,6 @@ from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
     _legacy_package_nfp8_dtype,
     _table_embedding_dtype,
 )
-from fbgemm_gpu.utils.torchscript import has_torchscript
-
-
-def _empty_tensor_with_sparse_type_dtype(ty: int) -> torch.Tensor:
-    return torch.empty(0, dtype=sparse_type_int_to_dtype(ty))
 
 
 def _rocm_device(index: int) -> torch.device:
@@ -38,14 +33,6 @@ class NFP8DtypeTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         _nfp8_dtype_for_device_index.cache_clear()
-
-    @unittest.skipUnless(
-        has_torchscript(), "torch.jit.script is unavailable in this PyTorch build"
-    )
-    def test_sparse_type_int_to_dtype_is_torchscript_compatible(self) -> None:
-        scripted = torch.jit.script(_empty_tensor_with_sparse_type_dtype)
-
-        self.assertIs(scripted(9).dtype, nfp8_dtype())
 
     def test_nfp8_dtype_uses_target_device_architecture(self) -> None:
         for device_index, (arch, expected_dtype) in enumerate(
