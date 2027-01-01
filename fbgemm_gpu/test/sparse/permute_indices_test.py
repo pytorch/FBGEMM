@@ -89,7 +89,11 @@ class PermuteIndicesTest(unittest.TestCase):
         package = io.BytesIO()
         with PackageExporter(package) as exporter:
             exporter.extern("**")
-            exporter.save_source_string("fbgemm_gpu", "", is_package=True)
+            exporter.save_source_string(
+                "fbgemm_gpu",
+                "open_source = True\n" if open_source else "",
+                is_package=True,
+            )
             exporter.save_source_string(
                 "fbgemm_gpu.sparse_ops", inspect.getsource(sparse_ops)
             )
