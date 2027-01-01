@@ -843,7 +843,7 @@ EmbeddingKVDB::set_cache(
     const int64_t num_lookups = get_maybe_uvm_scalar(count);
     auto num_shards = executor_tp_->numThreads();
 
-    // std::vector<folly::coro::TaskWithExecutor<void>> tasks;
+    // std::vector<folly::coro::movable_task_with_executor<void>> tasks;
     std::vector<std::vector<int>> row_ids_per_shard(num_shards);
 
     for (size_t i = 0; i < num_shards; i++) {
@@ -901,7 +901,7 @@ folly::SemiFuture<std::vector<folly::Unit>> EmbeddingKVDB::cache_memcpy(
   std::vector<folly::Future<folly::Unit>> futures;
   FBGEMM_DISPATCH_FLOAT_HALF_AND_BYTE(
       weights.scalar_type(), "cache_memcpy", [&] {
-        // std::vector<folly::coro::TaskWithExecutor<void>> tasks;
+        // std::vector<folly::coro::movable_task_with_executor<void>> tasks;
         auto weights_data_ptr = weights.mutable_data_ptr<scalar_t>();
         auto num_shards = executor_tp_->numThreads();
         for (uint32_t shard_id = 0; shard_id < num_shards; ++shard_id) {
