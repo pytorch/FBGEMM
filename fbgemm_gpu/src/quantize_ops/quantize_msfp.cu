@@ -28,6 +28,10 @@ __host__ __device__ inline float float_to_msfp(
   const uint32_t sign_bit = X.I & 0x80000000;
   X.I = X.I & 0x7FFFFFFF; // 31 bits
 
+  if (X.I == 0) {
+    return val_fp;
+  }
+
   emin = 1 - bias;
 
   // Because the input value can be of extreme magnitude
@@ -54,6 +58,15 @@ __host__ __device__ inline float float_to_msfp(
   nbits2round += ::max(emin - expo, 0); // max(emin - expo, 0);
   // also need to right shift mantissa with the shared expoennt
   nbits2round += ::max(shared_expo - expo, 0);
+
+  // If nbits2round >= 25, half the rounding grid step (>= 2^(expo + 1))
+  // strictly exceeds |X| (< 2^(expo + 1)), so X always rounds to signed zero.
+  // This also prevents (nbits2round << 23) + (X.I & 0x7F800000) from
+  // overflowing the FP32 exponent field into Inf/NaN or the sign bit.
+  if (nbits2round >= 25) {
+    X.I = sign_bit;
+    return X.F;
+  }
 
   bouncer.I = (nbits2round << 23) + (X.I & 0x7F800000);
   X.F = X.F + bouncer.F; // Because bouncer is exactly 2^nbits2round bigger

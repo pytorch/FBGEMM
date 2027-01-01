@@ -114,6 +114,53 @@ class TestMSFPQuantizationConversion(unittest.TestCase):
         # kernel launched successfully.
         self.assertEqual(output.shape, input_data.shape)
 
+    # pyrefly: ignore [bad-argument-type]
+    @unittest.skipIf(*gpu_unavailable)
+    def test_float_to_msfp_large_box_max_underflow(self) -> None:
+        ebits = 8
+        mbits = 7
+        bias = 127
+        max_pos = (2 - 2 ** (-mbits)) * (2.0**127)
+        min_pos = 2.0 ** (1 - bias - mbits)
+        bounding_box_size = 16
+        device = torch.device(torch.accelerator.current_accelerator() or "cuda")
+
+        for exp in (10, 47, 80, 100, 120):
+            big = 2.0**exp
+            x = torch.zeros((1, bounding_box_size), dtype=torch.float32, device=device)
+            x[0, 0] = big
+            x[0, 1] = 0.0
+            x[0, 2] = -0.0
+            x[0, 3] = 0.5
+            x[0, 4] = -0.5
+            x[0, 5] = 1e-38
+            y = torch.ops.fbgemm.FloatToMSFPQuantized(
+                x, bounding_box_size, ebits, mbits, bias, min_pos, max_pos
+            ).cpu()
+            self.assertEqual(y[0, 0].item(), big)
+            self.assertEqual(y[0, 1].item(), 0.0)
+            self.assertEqual(y[0, 2].item(), 0.0)
+            # Preserve sign bit of +0.0 and -0.0
+            self.assertEqual(int(y[0, 1].view(torch.int32).item()), 0)
+            self.assertEqual(int(y[0, 2].view(torch.int32).item()), -2147483648)
+            self.assertEqual(y[0, 3].item(), 0.0)
+            self.assertEqual(y[0, 4].item(), 0.0)
+            self.assertEqual(y[0, 5].item(), 0.0)
+
+        # Boundary check at nbits2round == 24: shared_expo=8, mbits=7 -> step=2.0, half-step=1.0
+        x_tie = torch.zeros((1, bounding_box_size), dtype=torch.float32, device=device)
+        x_tie[0, 0] = 256.0  # shared_expo = 8
+        x_tie[0, 1] = 1.0  # exact tie -> rounds to even (0.0)
+        x_tie[0, 2] = 1.0001  # strictly above half-step -> rounds up to 2.0
+        x_tie[0, 3] = 0.9999  # nbits2round = 25 -> strictly below half-step -> 0.0
+        y_tie = torch.ops.fbgemm.FloatToMSFPQuantized(
+            x_tie, bounding_box_size, ebits, mbits, bias, min_pos, max_pos
+        ).cpu()
+        self.assertEqual(y_tie[0, 0].item(), 256.0)
+        self.assertEqual(y_tie[0, 1].item(), 0.0)
+        self.assertEqual(y_tie[0, 2].item(), 2.0)
+        self.assertEqual(y_tie[0, 3].item(), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
