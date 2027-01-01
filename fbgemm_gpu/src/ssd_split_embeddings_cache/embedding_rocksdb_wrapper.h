@@ -98,7 +98,7 @@ class EmbeddingRocksDBWrapper : public torch::jit::CustomClassHolder {
       at::Tensor count,
       int64_t timestep,
       bool is_bwd) {
-    return impl_->set_cuda(indices, weights, count, timestep, is_bwd);
+    impl_->set_cuda(indices, weights, count, timestep, is_bwd);
   }
 
   void stream_cuda(
@@ -106,7 +106,7 @@ class EmbeddingRocksDBWrapper : public torch::jit::CustomClassHolder {
       const at::Tensor& weights,
       const at::Tensor& count,
       bool blocking_tensor_copy = true) {
-    return impl_->stream_cuda(indices, weights, count, blocking_tensor_copy);
+    impl_->stream_cuda(indices, weights, count, blocking_tensor_copy);
   }
 
   void set_feature_score_metadata_cuda(
@@ -127,26 +127,26 @@ class EmbeddingRocksDBWrapper : public torch::jit::CustomClassHolder {
   }
 
   void stream_sync_cuda() {
-    return impl_->stream_sync_cuda();
+    impl_->stream_sync_cuda();
   }
 
   void get_cuda(at::Tensor indices, at::Tensor weights, at::Tensor count) {
-    return impl_->get_cuda(indices, weights, count);
+    impl_->get_cuda(indices, weights, count);
   }
 
   void set(at::Tensor indices, at::Tensor weights, at::Tensor count) {
-    return impl_->set(indices, weights, count);
+    impl_->set(indices, weights, count);
   }
 
   void set_kv_to_storage(const at::Tensor& ids, const at::Tensor& weights) {
-    return impl_->set_kv_to_storage(ids, weights);
+    impl_->set_kv_to_storage(ids, weights);
   }
 
   void set_range_to_storage(
       const at::Tensor& weights,
       const int64_t start,
       const int64_t length) {
-    return impl_->set_range_to_storage(weights, start, length);
+    impl_->set_range_to_storage(weights, start, length);
   }
 
   at::Tensor get_keys_in_range_by_snapshot(
@@ -188,7 +188,7 @@ class EmbeddingRocksDBWrapper : public torch::jit::CustomClassHolder {
       at::Tensor weights,
       at::Tensor count,
       int64_t sleep_ms) {
-    return impl_->get(indices, weights, count, sleep_ms);
+    impl_->get(indices, weights, count, sleep_ms);
   }
 
   std::vector<int64_t> get_mem_usage() {
@@ -208,19 +208,19 @@ class EmbeddingRocksDBWrapper : public torch::jit::CustomClassHolder {
   }
 
   void compact() {
-    return impl_->compact();
+    impl_->compact();
   }
 
   void flush() {
-    return impl_->flush();
+    impl_->flush();
   }
 
   void reset_l2_cache() {
-    return impl_->reset_l2_cache();
+    impl_->reset_l2_cache();
   }
 
   void wait_util_filling_work_done() {
-    return impl_->wait_util_filling_work_done();
+    impl_->wait_util_filling_work_done();
   }
 
   double get_l2_cache_hit_rate() {
