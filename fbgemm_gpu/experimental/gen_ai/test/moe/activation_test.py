@@ -173,6 +173,43 @@ class ActivationTests(unittest.TestCase):
             y[:num_valid_tokens], y_ref[:num_valid_tokens], rtol=1e-1, atol=1e-3
         )
 
+    @unittest.skipIf(
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_properties(torch.cuda.current_device()).major < 9,
+        "Skip when H100 is not available",
+    )
+    def test_silu_mul_quant_overflow_and_nan_propagation(self) -> None:
+        D = 128
+        x0 = torch.ones((4, D), device="cuda", dtype=torch.bfloat16)
+        x1 = torch.ones((4, D), device="cuda", dtype=torch.bfloat16)
+        # Row 0: finite BF16 positive overflow (+2e20 * +2e20 > FLT_MAX)
+        x0[0, 0] = 2.0e20
+        x1[0, 0] = 2.0e20
+        # Row 1: finite BF16 negative overflow (+2e20 * -2e20 < -FLT_MAX)
+        x0[1, 0] = 2.0e20
+        x1[1, 0] = -2.0e20
+        # Row 2: single NaN lane with clean neighbors
+        x0[2, 0] = float("nan")
+        # Row 3: all-NaN row
+        x0[3, :] = float("nan")
+
+        for scale_ub in (
+            None,
+            torch.tensor([1200.0], device="cuda", dtype=torch.float32),
+        ):
+            y_fp8, y_inv_scale = silu_mul_quant(x0, x1, scale_ub=scale_ub)
+            dequant = y_fp8.to(torch.float32) * y_inv_scale[:, None]
+
+            # Finite overflows must stay finite, preserve sign, and not poison neighbors.
+            self.assertTrue(torch.isfinite(y_inv_scale[:2]).all())
+            self.assertTrue(torch.isfinite(dequant[:2]).all())
+            self.assertGreater(y_fp8[0, 0].to(torch.float32).item(), 0.0)
+            self.assertLess(y_fp8[1, 0].to(torch.float32).item(), 0.0)
+
+            # Real NaN inputs must propagate instead of silently saturating to +MAX_FP8.
+            self.assertTrue(torch.isnan(y_fp8[2, 0].to(torch.float32)).item())
+            self.assertTrue(torch.isnan(y_fp8[3].to(torch.float32)).all())
+
 
 if __name__ == "__main__":
 
